@@ -1,0 +1,527 @@
+//! [`BedrockConverseProvider`] implementing [`oms_sdk::Provider`] (OMS v2 Slot 1)
+//! over brokered AWS SigV4 ([`AwsSigningBroker`]) or brokered Bedrock Bearer Token
+//! ([`HttpCredentialBroker`]) transport (RFC-0001 v5 §4.3, §4.4 Slot 1, R9–R11, R19, B4, B5).
+
+use crate::config::{
+    BedrockAuthMode, BedrockConfig, Clock, EpochProvider, LogicalCallIdAllocator,
+    StaticEpochProvider, SystemClock, PROVIDER_MODULE_ID,
+};
+use crate::encode::{
+    encode_converse_request_with_options, ContributionResolver, EncodeOptions,
+    EncodedConverseRequest,
+};
+use crate::error::{is_retryable_status, BedrockError};
+use crate::parse::{parse_converse_stream_bytes, ParseContext};
+use crate::replay::{InMemoryReplayPayloadStore, ReplayPayloadStore};
+use crate::sigv4::{AwsSignedHttpRequest, AwsSigningBroker, BEDROCK_SERVICE_NAME};
+use async_trait::async_trait;
+use oms_contracts::{
+    ContentBlock, ExecutionOwner, HttpBrokerRequest, LogicalCallId, MessageRole,
+    ProjectionConstraints, ProviderEvent, ProviderRequestPlan, ProviderTurnResult, ReplayMode,
+    SpanRange,
+};
+use oms_sdk::{HttpCredentialBroker, Provider, SdkError};
+use serde_json::Value;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
+use tokio::sync::mpsc;
+
+enum TransportBroker {
+    SigV4(Arc<dyn AwsSigningBroker>),
+    Bearer(Arc<dyn HttpCredentialBroker>),
+}
+
+/// Amazon Bedrock Converse Stream provider (OMS v2 Slot 1).
+///
+/// # Security Boundaries (RFC-0001 R19, B5)
+/// - Holds ONLY an opaque [`oms_contracts::SecretHandleId`] inside [`BedrockConfig`].
+/// - NEVER holds, inspects, or logs raw AWS secret keys, session tokens, or bearer tokens.
+/// - Enforces [`oms_contracts::RedirectPolicy::DenyAll`] (default) through the broker.
+pub struct BedrockConverseProvider {
+    config: BedrockConfig,
+    broker: TransportBroker,
+    epoch_provider: Arc<dyn EpochProvider>,
+    clock: Arc<dyn Clock>,
+    contribution_resolver: Option<Arc<dyn ContributionResolver>>,
+    replay_store: Arc<dyn ReplayPayloadStore>,
+    logical_call_ids: LogicalCallIdAllocator,
+}
+
+impl BedrockConverseProvider {
+    /// Construct a [`BedrockConverseProvider`] authenticated via brokered AWS SigV4.
+    pub fn new_with_sigv4(
+        config: BedrockConfig,
+        aws_broker: Arc<dyn AwsSigningBroker>,
+    ) -> Result<Self, BedrockError> {
+        config.validate()?;
+        if !matches!(config.auth, BedrockAuthMode::SigV4 { .. }) {
+            return Err(BedrockError::InvalidConfig(
+                "new_with_sigv4 requires BedrockAuthMode::SigV4".to_owned(),
+            ));
+        }
+        Ok(Self {
+            config,
+            broker: TransportBroker::SigV4(aws_broker),
+            epoch_provider: Arc::new(StaticEpochProvider::default()),
+            clock: Arc::new(SystemClock),
+            contribution_resolver: None,
+            replay_store: Arc::new(InMemoryReplayPayloadStore::new()),
+            logical_call_ids: LogicalCallIdAllocator::default(),
+        })
+    }
+
+    /// Construct a [`BedrockConverseProvider`] authenticated via brokered
+    /// `AWS_BEARER_TOKEN_BEDROCK` (`Authorization: Bearer <secret>`).
+    pub fn new_with_bearer(
+        config: BedrockConfig,
+        http_broker: Arc<dyn HttpCredentialBroker>,
+    ) -> Result<Self, BedrockError> {
+        config.validate()?;
+        if !matches!(config.auth, BedrockAuthMode::BearerToken { .. }) {
+            return Err(BedrockError::InvalidConfig(
+                "new_with_bearer requires BedrockAuthMode::BearerToken".to_owned(),
+            ));
+        }
+        Ok(Self {
+            config,
+            broker: TransportBroker::Bearer(http_broker),
+            epoch_provider: Arc::new(StaticEpochProvider::default()),
+            clock: Arc::new(SystemClock),
+            contribution_resolver: None,
+            replay_store: Arc::new(InMemoryReplayPayloadStore::new()),
+            logical_call_ids: LogicalCallIdAllocator::default(),
+        })
+    }
+
+    pub fn with_epoch_provider(mut self, epoch_provider: Arc<dyn EpochProvider>) -> Self {
+        self.epoch_provider = epoch_provider;
+        self
+    }
+
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    pub fn with_contribution_resolver(mut self, resolver: Arc<dyn ContributionResolver>) -> Self {
+        self.contribution_resolver = Some(resolver);
+        self
+    }
+
+    pub fn with_replay_store(mut self, store: Arc<dyn ReplayPayloadStore>) -> Self {
+        self.replay_store = store;
+        self
+    }
+
+    pub fn with_initial_logical_call_id(mut self, first_id: LogicalCallId) -> Self {
+        self.logical_call_ids = LogicalCallIdAllocator::new(first_id);
+        self
+    }
+
+    pub fn config(&self) -> &BedrockConfig {
+        &self.config
+    }
+
+    pub fn replay_store(&self) -> &Arc<dyn ReplayPayloadStore> {
+        &self.replay_store
+    }
+
+    /// Build the brokered [`AwsSignedHttpRequest`] for SigV4 mode.
+    pub fn build_sigv4_request(
+        &self,
+        encoded: &EncodedConverseRequest,
+    ) -> Result<AwsSignedHttpRequest, BedrockError> {
+        let mut headers = self.config.sanitized_custom_headers();
+        headers.insert("content-type".to_owned(), "application/json".to_owned());
+        headers.insert(
+            "accept".to_owned(),
+            "application/vnd.amazon.eventstream".to_owned(),
+        );
+        let epochs = self.epoch_provider.current_epochs();
+
+        Ok(AwsSignedHttpRequest {
+            method: "POST".to_owned(),
+            url: encoded.endpoint_url.clone(),
+            headers,
+            body: encoded.body_bytes.clone(),
+            secret_handle: self.config.auth.secret_handle().clone(),
+            region: self.config.region.clone(),
+            service: BEDROCK_SERVICE_NAME.to_owned(),
+            timestamp_unix_secs: self.clock.now_unix_secs(),
+            redirect_policy: self.config.redirect_policy.clone(),
+            timeout_ms: self.config.timeout_ms,
+            lease_epoch: epochs.lease_epoch,
+            policy_epoch: epochs.policy_epoch,
+            capability_epoch: epochs.capability_epoch,
+        })
+    }
+
+    /// Build the brokered [`HttpBrokerRequest`] for Bedrock Bearer Token mode.
+    pub fn build_bearer_http_request(
+        &self,
+        encoded: &EncodedConverseRequest,
+    ) -> Result<HttpBrokerRequest, BedrockError> {
+        let mut headers = self.config.sanitized_custom_headers();
+        headers.insert("content-type".to_owned(), "application/json".to_owned());
+        headers.insert(
+            "accept".to_owned(),
+            "application/vnd.amazon.eventstream".to_owned(),
+        );
+        let epochs = self.epoch_provider.current_epochs();
+
+        Ok(HttpBrokerRequest {
+            method: "POST".to_owned(),
+            url: encoded.endpoint_url.clone(),
+            headers,
+            body: encoded.body_bytes.clone(),
+            secret_handle: Some(self.config.auth.secret_handle().clone()),
+            credential_header: Some("authorization".to_owned()),
+            credential_prefix: Some("Bearer ".to_owned()),
+            redirect_policy: self.config.redirect_policy.clone(),
+            timeout_ms: self.config.timeout_ms,
+            lease_epoch: epochs.lease_epoch,
+            policy_epoch: epochs.policy_epoch,
+            capability_epoch: epochs.capability_epoch,
+        })
+    }
+
+    /// Compute provider-specific [`ProjectionConstraints`] preserving atomic
+    /// `(toolUse, toolResult)` exchange groups, signed reasoning spans, and cache boundaries.
+    pub fn compute_projection_constraints(
+        &self,
+        plan: &ProviderRequestPlan,
+    ) -> ProjectionConstraints {
+        let messages = &plan.messages;
+        let mut atomic_exchange_groups: Vec<Vec<u64>> = Vec::new();
+        let mut entry_to_group_idx: HashMap<u64, usize> = HashMap::new();
+        let mut call_logical_to_group: HashMap<LogicalCallId, usize> = HashMap::new();
+        let mut call_native_to_group: HashMap<String, usize> = HashMap::new();
+
+        for msg in messages {
+            if msg.role == MessageRole::Assistant {
+                let host_calls: Vec<_> = msg
+                    .content
+                    .iter()
+                    .filter_map(|b| match b {
+                        ContentBlock::ToolCall(spec)
+                            if spec.execution_owner == ExecutionOwner::Host =>
+                        {
+                            Some(spec)
+                        }
+                        _ => None,
+                    })
+                    .collect();
+
+                if !host_calls.is_empty() {
+                    let group_idx = atomic_exchange_groups.len();
+                    atomic_exchange_groups.push(vec![msg.entry_id]);
+                    entry_to_group_idx.insert(msg.entry_id, group_idx);
+                    for spec in host_calls {
+                        call_logical_to_group.insert(spec.logical_call_id, group_idx);
+                        if let Some(ref pid) = spec.provider_call_id {
+                            call_native_to_group.insert(pid.as_str().to_owned(), group_idx);
+                        }
+                    }
+                }
+            } else {
+                let mut matched_groups: BTreeSet<usize> = BTreeSet::new();
+                for block in &msg.content {
+                    if let ContentBlock::ToolResult(res) = block {
+                        if let Some(&g_idx) = call_logical_to_group.get(&res.logical_call_id) {
+                            matched_groups.insert(g_idx);
+                        } else if let Some(ref pid) = res.provider_call_id {
+                            if let Some(&g_idx) = call_native_to_group.get(pid.as_str()) {
+                                matched_groups.insert(g_idx);
+                            }
+                        }
+                    }
+                }
+                for g_idx in matched_groups {
+                    if let Some(group) = atomic_exchange_groups.get_mut(g_idx) {
+                        if !group.contains(&msg.entry_id) {
+                            group.push(msg.entry_id);
+                        }
+                        entry_to_group_idx.insert(msg.entry_id, g_idx);
+                    }
+                }
+            }
+        }
+
+        let mut protected_spans: Vec<SpanRange> = Vec::new();
+        let mut protected_indices: HashSet<usize> = HashSet::new();
+
+        // Protect leading system/developer prefix.
+        let mut leading_sys_end: Option<usize> = None;
+        for (idx, msg) in messages.iter().enumerate() {
+            if matches!(msg.role, MessageRole::System | MessageRole::Developer) {
+                leading_sys_end = Some(idx);
+                protected_indices.insert(idx);
+            } else {
+                break;
+            }
+        }
+        if let Some(end_idx) = leading_sys_end {
+            protected_spans.push(SpanRange {
+                start_entry: messages[0].entry_id,
+                end_entry: messages[end_idx].entry_id,
+            });
+        }
+
+        // Protect any messages covered by compatible signed reasoning attachments.
+        let entry_to_index: HashMap<u64, usize> = messages
+            .iter()
+            .enumerate()
+            .map(|(i, m)| (m.entry_id, i))
+            .collect();
+        for att in &plan.replay_attachments {
+            if att.owner.as_str() == PROVIDER_MODULE_ID && att.replay_mode == ReplayMode::SignedBlock
+            {
+                if let (Some(&first), Some(&last)) =
+                    (att.covered_entries.first(), att.covered_entries.last())
+                {
+                    let span = SpanRange {
+                        start_entry: first,
+                        end_entry: last,
+                    };
+                    if !protected_spans.contains(&span) {
+                        protected_spans.push(span);
+                    }
+                    for entry_id in &att.covered_entries {
+                        if let Some(&idx) = entry_to_index.get(entry_id) {
+                            protected_indices.insert(idx);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Protect active tail entry or atomic group.
+        if let Some(last_msg) = messages.last() {
+            if let Some(&g_idx) = entry_to_group_idx.get(&last_msg.entry_id) {
+                if let Some(group) = atomic_exchange_groups.get(g_idx) {
+                    if let (Some(&first), Some(&last)) = (group.first(), group.last()) {
+                        let span = SpanRange {
+                            start_entry: first,
+                            end_entry: last,
+                        };
+                        if !protected_spans.contains(&span) {
+                            protected_spans.push(span);
+                        }
+                        for entry_id in group {
+                            if let Some(&idx) = entry_to_index.get(entry_id) {
+                                protected_indices.insert(idx);
+                            }
+                        }
+                    }
+                }
+            } else {
+                let last_idx = messages.len() - 1;
+                if !protected_indices.contains(&last_idx) {
+                    protected_indices.insert(last_idx);
+                    protected_spans.push(SpanRange {
+                        start_entry: last_msg.entry_id,
+                        end_entry: last_msg.entry_id,
+                    });
+                }
+            }
+        }
+
+        let mut warm_boundaries = BTreeSet::new();
+        let mut cacheable_positions = BTreeSet::new();
+        if let Some(end_idx) = leading_sys_end {
+            let pos = u32::try_from(end_idx).unwrap_or(u32::MAX);
+            warm_boundaries.insert(pos);
+            cacheable_positions.insert(pos);
+        }
+        if !messages.is_empty() {
+            let tail = u32::try_from(messages.len() - 1).unwrap_or(u32::MAX);
+            warm_boundaries.insert(tail);
+            cacheable_positions.insert(tail);
+        }
+
+        let mut permitted_rewrite_regions = Vec::new();
+        let mut region_start: Option<u64> = None;
+        let mut region_end: Option<u64> = None;
+        for (idx, msg) in messages.iter().enumerate() {
+            if protected_indices.contains(&idx) {
+                if let (Some(start_entry), Some(end_entry)) =
+                    (region_start.take(), region_end.take())
+                {
+                    permitted_rewrite_regions.push(SpanRange {
+                        start_entry,
+                        end_entry,
+                    });
+                }
+            } else {
+                if region_start.is_none() {
+                    region_start = Some(msg.entry_id);
+                }
+                region_end = Some(msg.entry_id);
+            }
+        }
+        if let (Some(start_entry), Some(end_entry)) = (region_start, region_end) {
+            permitted_rewrite_regions.push(SpanRange {
+                start_entry,
+                end_entry,
+            });
+        }
+
+        ProjectionConstraints {
+            protected_spans,
+            atomic_exchange_groups,
+            cacheable_block_positions: cacheable_positions.into_iter().collect(),
+            warm_prefix_boundaries: warm_boundaries.into_iter().collect(),
+            permitted_rewrite_regions,
+            native_replay_requirements: vec![
+                "preserve_atomic_tool_use_result_pairs".to_owned(),
+                "preserve_verbatim_signed_reasoning_content".to_owned(),
+                "require_unique_non_empty_tool_use_ids".to_owned(),
+            ],
+            estimated_input_cost: estimate_input_tokens(plan),
+        }
+    }
+
+    /// Execute a streaming Bedrock Converse turn returning strongly typed [`BedrockError`].
+    pub async fn stream_turn_typed(
+        &self,
+        plan: ProviderRequestPlan,
+        event_tx: mpsc::Sender<ProviderEvent>,
+    ) -> Result<ProviderTurnResult, BedrockError> {
+        let mut encode_opts = EncodeOptions::new().with_replay_store(self.replay_store.as_ref());
+        if let Some(ref resolver) = self.contribution_resolver {
+            encode_opts = encode_opts.with_contribution_resolver(resolver.as_ref());
+        }
+
+        let encoded = encode_converse_request_with_options(&self.config, &plan, &encode_opts)?;
+
+        let http_resp = match &self.broker {
+            TransportBroker::SigV4(aws_broker) => {
+                let req = self.build_sigv4_request(&encoded)?;
+                aws_broker
+                    .sign_and_execute(req)
+                    .await
+                    .map_err(BedrockError::Broker)?
+            }
+            TransportBroker::Bearer(http_broker) => {
+                let req = self.build_bearer_http_request(&encoded)?;
+                http_broker
+                    .execute_http(req)
+                    .await
+                    .map_err(BedrockError::Broker)?
+            }
+        };
+
+        if !(200..300).contains(&http_resp.status) {
+            let (provider_code, body_excerpt) = parse_http_error_excerpt(&http_resp.body);
+            return Err(BedrockError::HttpStatus {
+                status: http_resp.status,
+                provider_code,
+                body_excerpt,
+                retryable: is_retryable_status(http_resp.status),
+            });
+        }
+
+        let response_id = http_resp
+            .headers
+            .get("x-amzn-requestid")
+            .or_else(|| http_resp.headers.get("x-amzn-request-id"))
+            .cloned();
+
+        let parse_ctx = ParseContext {
+            turn_id: plan.turn_id,
+            covered_entries: encoded.covered_entries,
+            base_projection_digest: encoded.next_projection_digest,
+            compatibility_key: encoded.compatibility_key,
+            now_unix_ms: self.clock.now_unix_ms(),
+            response_id,
+        };
+
+        parse_converse_stream_bytes(
+            &http_resp.body,
+            &parse_ctx,
+            &self.logical_call_ids,
+            Some(self.replay_store.as_ref()),
+            &event_tx,
+        )
+        .await
+    }
+}
+
+#[async_trait]
+impl Provider for BedrockConverseProvider {
+    fn provider_id(&self) -> &str {
+        PROVIDER_MODULE_ID
+    }
+
+    async fn projection_constraints(
+        &self,
+        plan: &ProviderRequestPlan,
+    ) -> Result<ProjectionConstraints, SdkError> {
+        Ok(self.compute_projection_constraints(plan))
+    }
+
+    async fn stream_turn(
+        &self,
+        plan: ProviderRequestPlan,
+        event_tx: mpsc::Sender<ProviderEvent>,
+    ) -> Result<ProviderTurnResult, SdkError> {
+        self.stream_turn_typed(plan, event_tx)
+            .await
+            .map_err(SdkError::from)
+    }
+}
+
+fn estimate_input_tokens(plan: &ProviderRequestPlan) -> u64 {
+    let mut chars = 0usize;
+    for msg in &plan.messages {
+        for block in &msg.content {
+            match block {
+                ContentBlock::Text { text } | ContentBlock::Reasoning { text, .. } => {
+                    chars = chars.saturating_add(text.len());
+                }
+                ContentBlock::ToolCall(spec) => {
+                    chars = chars
+                        .saturating_add(spec.tool_name.len())
+                        .saturating_add(spec.arguments_json.to_string().len());
+                }
+                ContentBlock::ToolResult(res) => {
+                    chars = chars.saturating_add(res.tool_name.len() + 32);
+                }
+                _ => {}
+            }
+        }
+    }
+    ((chars / 4) as u64).max(1)
+}
+
+fn parse_http_error_excerpt(body: &[u8]) -> (Option<String>, String) {
+    if let Ok(val) = serde_json::from_slice::<Value>(body) {
+        let code = val
+            .get("__type")
+            .or_else(|| val.get("code"))
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        if let Some(msg) = val
+            .get("message")
+            .or_else(|| val.get("Message"))
+            .and_then(Value::as_str)
+        {
+            return (code, truncate_utf8(msg, 512));
+        }
+    }
+    let text = String::from_utf8_lossy(body);
+    (None, truncate_utf8(text.trim(), 512))
+}
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = s[..end].to_owned();
+    out.push_str("...");
+    out
+}

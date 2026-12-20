@@ -1,0 +1,167 @@
+//! Error definitions and in-stream exception HTTP status mapping for
+//! `oms-provider-bedrock` (RFC-0001 v5 §4.4 Slot 1, R9–R11, R19, B4, B5).
+
+use oms_contracts::{ContractError, LogicalCallId};
+use oms_sdk::SdkError;
+use std::fmt;
+use thiserror::Error;
+
+/// Classification of an RFC-0001 B4 malformed native correlation failure for
+/// Amazon Bedrock Converse `toolUse` blocks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MalformedCorrelationKind {
+    /// Host-owned `toolUse` omitted or sent an empty/whitespace native `toolUseId`.
+    MissingOrEmptyToolUseId,
+    /// Two or more host-owned `toolUse` blocks in the same batch shared a native `toolUseId`.
+    DuplicateToolUseId,
+    /// Host-owned `toolUse` omitted or sent an empty/whitespace tool `name`.
+    MissingToolName,
+}
+
+impl fmt::Display for MalformedCorrelationKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MissingOrEmptyToolUseId => f.write_str("missing_or_empty_tool_use_id"),
+            Self::DuplicateToolUseId => f.write_str("duplicate_tool_use_id"),
+            Self::MissingToolName => f.write_str("missing_tool_name"),
+        }
+    }
+}
+
+/// Map an Amazon Bedrock in-stream `:exception-type` / `:error-code` shape name
+/// to its authoritative bedrock-runtime service-model HTTP status code.
+///
+/// Mirrors upstream `bedrockStreamExceptionStatus` in `amazon-bedrock.ts`:
+/// frame headers carry bare shape names in camelCase (`internalServerException`)
+/// or PascalCase (`InternalServerException`); unknown shapes default to `400`
+/// so unrecognized rejections are never retried by accident.
+pub fn bedrock_stream_exception_status(code: &str) -> u16 {
+    match code.trim().to_ascii_lowercase().as_str() {
+        "accessdeniedexception" => 403,
+        "conflictexception" => 400,
+        "internalserverexception" => 500,
+        "modelerrorexception" => 424,
+        "modelnotreadyexception" => 429,
+        "modelstreamerrorexception" => 424,
+        "modeltimeoutexception" => 408,
+        "resourcenotfoundexception" => 404,
+        "servicequotaexceededexception" => 400,
+        "serviceunavailableexception" => 503,
+        "throttlingexception" => 429,
+        "validationexception" => 400,
+        _ => 400,
+    }
+}
+
+/// Returns `true` when an HTTP status code represents a transient / retryable
+/// Bedrock Runtime failure rather than a deterministic client rejection.
+pub const fn is_retryable_status(status: u16) -> bool {
+    matches!(status, 408 | 424 | 429 | 500 | 502 | 503 | 504)
+}
+
+/// Typed errors produced by `oms-provider-bedrock` across SigV4 signing, binary
+/// `application/vnd.amazon.eventstream` framing, Converse request encoding,
+/// response parsing, and brokered HTTP transport.
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum BedrockError {
+    /// RFC-0001 B4: Provider batch contained duplicate, missing, or empty `toolUseId`s
+    /// (or empty tool names). Rejected fail-closed BEFORE emitting `ToolCallProposed`.
+    #[error("MalformedNativeCorrelation ({kind}): {detail}")]
+    MalformedNativeCorrelation {
+        kind: MalformedCorrelationKind,
+        logical_call_ids: Vec<LogicalCallId>,
+        native_call_id: Option<String>,
+        detail: String,
+    },
+
+    /// Binary `application/vnd.amazon.eventstream` framing, CRC-32, bounds, or
+    /// truncation violation.
+    #[error("eventstream frame error: {0}")]
+    EventStreamFrame(String),
+
+    /// In-stream `:message-type = "exception"` or `"error"` frame emitted inside
+    /// an HTTP 200 Converse Stream response.
+    #[error("Bedrock stream exception {code} (status={status}, retryable={retryable}): {message}")]
+    StreamException {
+        code: String,
+        status: u16,
+        message: String,
+        retryable: bool,
+    },
+
+    /// HTTP credential/signing broker returned a non-2xx status code.
+    #[error("Bedrock HTTP error {status} (code={provider_code:?}, retryable={retryable}): {body_excerpt}")]
+    HttpStatus {
+        status: u16,
+        provider_code: Option<String>,
+        body_excerpt: String,
+        retryable: bool,
+    },
+
+    /// AWS SigV4 canonicalization or signing failure.
+    #[error("AWS SigV4 error: {0}")]
+    SigV4(String),
+
+    /// Invalid provider configuration or forbidden redirect policy.
+    #[error("invalid Bedrock provider config: {0}")]
+    InvalidConfig(String),
+
+    /// Converse response stream or JSON event payload was malformed or incomplete.
+    #[error("malformed Bedrock Converse response: {0}")]
+    MalformedResponse(String),
+
+    /// Verbatim signed reasoning replay payload failed SHA-256 integrity verification.
+    #[error("replay payload integrity error: {0}")]
+    ReplayIntegrityError(String),
+
+    /// Checked non-wrapping identifier counter overflowed `u64::MAX`.
+    #[error("checked identifier overflow: {0}")]
+    IdOverflow(String),
+
+    /// JSON encoding or decoding failure.
+    #[error("JSON codec error: {0}")]
+    Json(String),
+
+    /// Downstream `mpsc::Sender<ProviderEvent>` receiver was dropped mid-stream.
+    #[error("provider event stream receiver dropped")]
+    StreamReceiverClosed,
+
+    /// Underlying `oms-contracts` validation failure.
+    #[error("contract error: {0}")]
+    Contract(#[from] ContractError),
+
+    /// Underlying `oms-sdk` / HTTP / AWS credential broker failure.
+    #[error("broker error: {0}")]
+    Broker(#[from] SdkError),
+}
+
+impl BedrockError {
+    /// Returns `true` if this error is an RFC-0001 B4 malformed native correlation rejection.
+    pub const fn is_malformed_native_correlation(&self) -> bool {
+        matches!(self, Self::MalformedNativeCorrelation { .. })
+    }
+
+    /// Returns `true` if this failure is classified as transient and retryable.
+    pub const fn is_retryable(&self) -> bool {
+        match self {
+            Self::StreamException { retryable, .. } | Self::HttpStatus { retryable, .. } => {
+                *retryable
+            }
+            _ => false,
+        }
+    }
+}
+
+impl From<BedrockError> for SdkError {
+    fn from(err: BedrockError) -> Self {
+        match err {
+            BedrockError::Broker(sdk_err) => sdk_err,
+            BedrockError::Contract(contract_err) => Self::Contract(contract_err),
+            BedrockError::InvalidConfig(msg) => Self::InvalidArgument(msg),
+            BedrockError::StreamReceiverClosed => {
+                Self::Cancelled("provider event receiver dropped".to_owned())
+            }
+            other => Self::Internal(other.to_string()),
+        }
+    }
+}

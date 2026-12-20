@@ -1,0 +1,42 @@
+manifest_schema_version = "0.1.0"
+module_id = "oms/provider-bedrock"
+publisher_id = "pub-oms-dev"
+module_package_version = "0.1.0"
+rust_sdk_version = "0.1.0"
+target_triple = "x86_64-unknown-linux-gnu"
+transport = "static_rust"
+trust_class = "trusted_static"
+description = "Amazon Bedrock Converse Stream API provider (Slot 1, brokered AWS SigV4/Bearer auth, binary EventStream decoder, verbatim signed reasoning replay)"
+
+[[interfaces]]
+slot = "provider"
+version_range = "^0.1.0"
+protocol_range = "^0.1.0"
+negotiated_features = [
+    "streaming_eventstream",
+    "aws_sigv4_brokered",
+    "aws_bearer_token",
+    "parallel_tool_calls",
+    "prompt_cache_points",
+    "signed_reasoning_replay",
+    "redacted_reasoning_replay",
+    "refusal_isolation",
+]
+
+[[interfaces.capabilities]]
+cap = "network_connect"
+origin = "https://bedrock-runtime.us-east-1.amazonaws.com"
+protocol = "https"
+redirect_policy = { mode = "deny_all" }
+
+[[interfaces.capabilities]]
+cap = "secret_use"
+secret_handle = "aws-bedrock-sigv4"
+destination_origin = "https://bedrock-runtime.us-east-1.amazonaws.com"
+operation = "aws_sigv4_sign"
+
+[[interfaces.capabilities]]
+cap = "secret_use"
+secret_handle = "aws-bedrock-bearer-token"
+destination_origin = "https://bedrock-runtime.us-east-1.amazonaws.com"
+operation = "http_bearer_auth"
