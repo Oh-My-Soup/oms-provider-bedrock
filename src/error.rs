@@ -59,9 +59,9 @@ pub const fn is_retryable_status(status: u16) -> bool {
     matches!(status, 408 | 424 | 429 | 500 | 502 | 503 | 504)
 }
 
-/// Typed errors produced by `oms-provider-bedrock` across SigV4 signing, binary
-/// `application/vnd.amazon.eventstream` framing, Converse request encoding,
-/// response parsing, and brokered HTTP transport.
+/// Typed errors produced by `oms-provider-bedrock` across AWS credential resolution,
+/// SigV4 signing, binary `application/vnd.amazon.eventstream` framing, Converse
+/// request encoding, response parsing, and brokered HTTP transport.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum BedrockError {
     /// RFC-0001 B4: Provider batch contained duplicate, missing, or empty `toolUseId`s
@@ -78,6 +78,10 @@ pub enum BedrockError {
     /// truncation violation.
     #[error("eventstream frame error: {0}")]
     EventStreamFrame(String),
+
+    /// Stream closed cleanly at TCP/EOF before a terminal `messageStop` event arrived.
+    #[error("incomplete Bedrock stream: {0}")]
+    IncompleteStream(String),
 
     /// In-stream `:message-type = "exception"` or `"error"` frame emitted inside
     /// an HTTP 200 Converse Stream response.
@@ -98,6 +102,10 @@ pub enum BedrockError {
         retryable: bool,
     },
 
+    /// AWS credential chain resolution failure (env, web identity, profile, SSO, STS, ECS, IMDSv2).
+    #[error("AWS credential resolution error: {0}")]
+    CredentialResolution(String),
+
     /// AWS SigV4 canonicalization or signing failure.
     #[error("AWS SigV4 error: {0}")]
     SigV4(String),
@@ -106,7 +114,7 @@ pub enum BedrockError {
     #[error("invalid Bedrock provider config: {0}")]
     InvalidConfig(String),
 
-    /// Converse response stream or JSON event payload was malformed or incomplete.
+    /// Converse response stream or JSON event payload was malformed.
     #[error("malformed Bedrock Converse response: {0}")]
     MalformedResponse(String),
 
@@ -147,8 +155,35 @@ impl BedrockError {
             Self::StreamException { retryable, .. } | Self::HttpStatus { retryable, .. } => {
                 *retryable
             }
+            Self::IncompleteStream(_) => true,
             _ => false,
         }
+    }
+
+    /// Returns `true` if this HTTP 400 error indicates an Anthropic thinking-block
+    /// prefix-binding / signature mismatch that can be recovered once by stripping
+    /// historical `reasoningContent` blocks.
+    pub fn is_thinking_prefix_binding_error(&self) -> bool {
+        let Self::HttpStatus {
+            status: 400,
+            body_excerpt,
+            ..
+        } = self
+        else {
+            return false;
+        };
+        let lower = body_excerpt.to_ascii_lowercase();
+        let mentions_thinking = lower.contains("thinking")
+            || lower.contains("reasoningcontent")
+            || lower.contains("reasoning_content")
+            || lower.contains("redacted_thinking");
+        let mentions_mismatch = lower.contains("prefix")
+            || lower.contains("signature")
+            || lower.contains("modified")
+            || lower.contains("block_binding")
+            || lower.contains("mismatch")
+            || lower.contains("invalid_thinking");
+        mentions_thinking && mentions_mismatch
     }
 }
 
@@ -158,6 +193,7 @@ impl From<BedrockError> for SdkError {
             BedrockError::Broker(sdk_err) => sdk_err,
             BedrockError::Contract(contract_err) => Self::Contract(contract_err),
             BedrockError::InvalidConfig(msg) => Self::InvalidArgument(msg),
+            BedrockError::CredentialResolution(msg) => Self::CapabilityDenied(msg),
             BedrockError::StreamReceiverClosed => {
                 Self::Cancelled("provider event receiver dropped".to_owned())
             }

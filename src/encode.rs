@@ -2,24 +2,31 @@
 //!
 //! Encodes a frozen [`ProviderRequestPlan`] into a Bedrock Converse JSON body:
 //! - `system`: text blocks + optional `{ "cachePoint": { "type": "default" } }`
-//! - `messages`: alternating `user`/`assistant` Converse turns with `text`, `toolUse`,
-//!   merged `toolResult` (ordered canonically by `toolUseId`, enforcing non-empty content
-//!   on error statuses), verbatim signed/redacted `reasoningContent` replayed from
-//!   compatible [`oms_contracts::ReplayAttachment`]s, and optional final-user `cachePoint`
-//! - `toolConfig`: `{ "tools": [{ "toolSpec": { "name", "description", "inputSchema": { "json" } } }] }`
+//! - `messages`: strictly alternating `user`/`assistant` Converse turns (merging consecutive
+//!   `user` turns automatically), `text`, multimodal `image` blocks, `toolUse`, merged
+//!   `toolResult` (ordered canonically by `toolUseId`, enforcing non-empty content on error
+//!   statuses, and hoisting images out of error/unsupported `toolResult`s), verbatim
+//!   signed/redacted `reasoningContent` replayed from compatible [`oms_contracts::ReplayAttachment`]s
+//!   with dual-form redacted-over-summary preference, and prioritized cache checkpoints
+//! - `toolConfig`: `{ "tools": [...], "toolChoice"?: ... }` plus per-request `__no_tools__`
+//!   sentinel injection when history contains tools but the current turn disables tools
+//! - `guardrailConfig`: optional Amazon Bedrock Guardrails (`guardrailIdentifier`, `guardrailVersion`, `trace`)
+//! - `requestMetadata`: AWS-sanitized key-value metadata (max 16 entries, <=256 chars)
 //! - `inferenceConfig`: `maxTokens`, `temperature`, `topP`
-//! - `additionalModelRequestFields`: Anthropic adaptive thinking / fixed-budget thinking
-//!   and `interleaved-thinking-2025-05-14` beta when configured.
+//! - `additionalModelRequestFields` & `additionalModelResponseFieldPaths`: Anthropic adaptive /
+//!   fixed-budget / prefix-binding thinking, interleaved beta, and OpenAI/Ergo `reasoning.effort`.
 
 use crate::config::{
-    BedrockConfig, BedrockPromptCacheTtl, BedrockThinkingConfig, BEDROCK_INTERLEAVED_THINKING_BETA,
-    PROVIDER_MODULE_ID,
+    sanitize_request_metadata, BedrockConfig, BedrockPrefixMismatchBehavior,
+    BedrockPromptCacheTtl, BedrockThinkingConfig, BedrockToolChoice,
+    BEDROCK_INTERLEAVED_THINKING_BETA, BEDROCK_NO_TOOLS_SENTINEL, PROVIDER_MODULE_ID,
 };
 use crate::error::BedrockError;
 use crate::replay::{
     load_verified_payload, BedrockReasoningBlockKind, BedrockSignedReasoningPayload,
     ReplayPayloadStore,
 };
+use base64::Engine as _;
 use oms_contracts::{
     BlobRef, CanonicalMessage, ContentBlock, ContentDigest, ExecutionOwner, InjectionReceipt,
     LogicalCallId, MessageRole, PromptRegion, ProviderRequestPlan, ReplayCompatibilityKey,
@@ -55,11 +62,39 @@ impl ContributionResolver for InMemoryContributionResolver {
     }
 }
 
+/// Optional resolver loading raw image bytes for [`ContentBlock::ImageRef`] attachments.
+pub trait ImageBlobResolver: Send + Sync {
+    fn resolve_image(&self, blob_ref: &BlobRef, media_type: &str) -> Option<Vec<u8>>;
+}
+
+/// Simple in-memory [`ImageBlobResolver`] keyed by [`BlobRef`].
+#[derive(Debug, Default, Clone)]
+pub struct InMemoryImageBlobResolver {
+    blobs: BTreeMap<BlobRef, Vec<u8>>,
+}
+
+impl InMemoryImageBlobResolver {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn insert(&mut self, blob_ref: BlobRef, bytes: Vec<u8>) {
+        self.blobs.insert(blob_ref, bytes);
+    }
+}
+
+impl ImageBlobResolver for InMemoryImageBlobResolver {
+    fn resolve_image(&self, blob_ref: &BlobRef, _media_type: &str) -> Option<Vec<u8>> {
+        self.blobs.get(blob_ref).cloned()
+    }
+}
+
 /// Options controlling Bedrock Converse request encoding.
 #[derive(Default)]
 pub struct EncodeOptions<'a> {
     pub contribution_resolver: Option<&'a dyn ContributionResolver>,
     pub replay_store: Option<&'a dyn ReplayPayloadStore>,
+    pub image_resolver: Option<&'a dyn ImageBlobResolver>,
 }
 
 impl<'a> EncodeOptions<'a> {
@@ -67,6 +102,7 @@ impl<'a> EncodeOptions<'a> {
         Self {
             contribution_resolver: None,
             replay_store: None,
+            image_resolver: None,
         }
     }
 
@@ -80,6 +116,11 @@ impl<'a> EncodeOptions<'a> {
 
     pub const fn with_replay_store(mut self, store: &'a dyn ReplayPayloadStore) -> Self {
         self.replay_store = Some(store);
+        self
+    }
+
+    pub const fn with_image_resolver(mut self, resolver: &'a dyn ImageBlobResolver) -> Self {
+        self.image_resolver = Some(resolver);
         self
     }
 }
@@ -103,6 +144,10 @@ pub struct EncodedConverseRequest {
     pub compatibility_key: ReplayCompatibilityKey,
     /// Number of foreign or compatibility-mismatched replay attachments safely ignored.
     pub stripped_foreign_attachments: usize,
+    /// `true` when `__no_tools__` placeholder `toolConfig` was injected for tool-bearing history.
+    pub sentinel_injected: bool,
+    /// `true` when Anthropic thinking prefix-binding controls were attached to this request.
+    pub thinking_prefix_binding_active: bool,
 }
 
 /// Resolve effective Bedrock model identifier (`plan.model` falls back to `config.model`).
@@ -113,6 +158,44 @@ pub fn effective_model<'a>(config: &'a BedrockConfig, plan: &'a ProviderRequestP
     } else {
         trimmed
     }
+}
+
+/// Map a MIME media type to a Bedrock Converse `image.format` string.
+pub fn bedrock_image_format(media_type: &str) -> Option<&'static str> {
+    let normalized = media_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    match normalized.as_str() {
+        "image/jpeg" | "image/jpg" => Some("jpeg"),
+        "image/png" => Some("png"),
+        "image/gif" => Some("gif"),
+        "image/webp" => Some("webp"),
+        _ => None,
+    }
+}
+
+fn encode_image_block(
+    blob_ref: &BlobRef,
+    media_type: &str,
+    resolver: Option<&dyn ImageBlobResolver>,
+) -> Option<Value> {
+    let format = bedrock_image_format(media_type)?;
+    let bytes = resolver?.resolve_image(blob_ref, media_type)?;
+    if bytes.is_empty() {
+        return None;
+    }
+    let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+    Some(json!({
+        "image": {
+            "format": format,
+            "source": {
+                "bytes": encoded
+            }
+        }
+    }))
 }
 
 /// Compute a deterministic projection digest covering canonical messages and tools.
@@ -155,12 +238,32 @@ pub fn encode_tool_spec(desc: &ToolDescriptor) -> Value {
 /// Encode a canonical [`ToolOutcome`] into `(content_text, is_error)` enforcing the
 /// non-empty text invariant whenever `status == "error"`.
 pub fn encode_tool_outcome(outcome: &ToolOutcome) -> (String, bool) {
+    let (text, _images, is_error) = encode_tool_outcome_multimodal(outcome, None);
+    (text, is_error)
+}
+
+fn encode_tool_outcome_multimodal(
+    outcome: &ToolOutcome,
+    image_resolver: Option<&dyn ImageBlobResolver>,
+) -> (String, Vec<Value>, bool) {
     match outcome {
         ToolOutcome::Completed { output } => {
             let mut parts = Vec::new();
+            let mut images = Vec::new();
             for block in &output.content_blocks {
                 match block {
                     ContentBlock::Text { text } if !text.is_empty() => parts.push(text.clone()),
+                    ContentBlock::ImageRef {
+                        blob_ref,
+                        media_type,
+                    } => {
+                        if let Some(img) = encode_image_block(blob_ref, media_type, image_resolver)
+                        {
+                            images.push(img);
+                        } else {
+                            parts.push(format!("[image: {media_type} ({blob_ref})]"));
+                        }
+                    }
                     ContentBlock::ArtifactRef {
                         blob_ref,
                         media_type,
@@ -178,18 +281,26 @@ pub fn encode_tool_outcome(outcome: &ToolOutcome) -> (String, bool) {
             let joined = parts.join("\n");
             if output.is_error {
                 let text = if joined.trim().is_empty() {
-                    "Tool execution returned an error.".to_owned()
+                    if !images.is_empty() {
+                        "(see attached image)".to_owned()
+                    } else {
+                        "Tool execution returned an error.".to_owned()
+                    }
                 } else {
                     joined
                 };
-                (text, true)
+                (text, images, true)
             } else {
                 let text = if joined.is_empty() {
-                    "(ok)".to_owned()
+                    if !images.is_empty() {
+                        "(see attached image)".to_owned()
+                    } else {
+                        "(ok)".to_owned()
+                    }
                 } else {
                     joined
                 };
-                (text, false)
+                (text, images, false)
             }
         }
         ToolOutcome::Failed {
@@ -202,7 +313,7 @@ pub fn encode_tool_outcome(outcome: &ToolOutcome) -> (String, bool) {
             } else {
                 format!("Tool failed [{error_code}] (retryable={retryable}): {message}")
             };
-            (detail, true)
+            (detail, Vec::new(), true)
         }
         ToolOutcome::Denied {
             reason,
@@ -213,7 +324,7 @@ pub fn encode_tool_outcome(outcome: &ToolOutcome) -> (String, bool) {
             } else {
                 format!("Tool execution denied (hard_denial={hard_denial}): {reason}")
             };
-            (detail, true)
+            (detail, Vec::new(), true)
         }
         ToolOutcome::Cancelled {
             reason,
@@ -226,7 +337,7 @@ pub fn encode_tool_outcome(outcome: &ToolOutcome) -> (String, bool) {
                     "Tool execution cancelled (non_execution_proven={non_execution_proven}): {reason}"
                 )
             };
-            (detail, true)
+            (detail, Vec::new(), true)
         }
         ToolOutcome::OutcomeUnknown {
             reason,
@@ -241,7 +352,7 @@ pub fn encode_tool_outcome(outcome: &ToolOutcome) -> (String, bool) {
                     "Tool execution outcome unknown (last_observed_state={last_observed_state:?}): {reason}"
                 )
             };
-            (detail, true)
+            (detail, Vec::new(), true)
         }
     }
 }
@@ -255,13 +366,36 @@ fn cache_point_block(ttl: Option<BedrockPromptCacheTtl>) -> Value {
     json!({ "cachePoint": Value::Object(cp) })
 }
 
-fn build_additional_model_request_fields(config: &BedrockConfig) -> Option<Value> {
-    let thinking = config.thinking.as_ref()?;
+fn push_or_merge_user_message(wire_messages: &mut Vec<Value>, mut content: Vec<Value>) {
+    if content.is_empty() {
+        return;
+    }
+    if let Some(last) = wire_messages.last_mut() {
+        if last.get("role").and_then(Value::as_str) == Some("user") {
+            if let Some(arr) = last.get_mut("content").and_then(Value::as_array_mut) {
+                arr.append(&mut content);
+                return;
+            }
+        }
+    }
+    wire_messages.push(json!({ "role": "user", "content": content }));
+}
+
+fn build_additional_model_request_fields(
+    thinking: Option<&BedrockThinkingConfig>,
+    prefix_mismatch: Option<BedrockPrefixMismatchBehavior>,
+) -> (Option<Value>, bool) {
+    let Some(thinking) = thinking else {
+        return (None, false);
+    };
     match thinking {
-        BedrockThinkingConfig::Disabled => Some(json!({
-            "thinking": { "type": "disabled" },
-            "output_config": { "effort": "low" }
-        })),
+        BedrockThinkingConfig::Disabled => (
+            Some(json!({
+                "thinking": { "type": "disabled" },
+                "output_config": { "effort": "low" }
+            })),
+            false,
+        ),
         BedrockThinkingConfig::Enabled {
             budget_tokens,
             display,
@@ -273,6 +407,15 @@ fn build_additional_model_request_fields(config: &BedrockConfig) -> Option<Value
             if let Some(d) = display {
                 thinking_obj.insert("display".to_owned(), Value::String(d.as_str().to_owned()));
             }
+            let prefix_binding = if let Some(behavior) = prefix_mismatch {
+                thinking_obj.insert(
+                    "block_binding".to_owned(),
+                    json!({ "prefix_mismatch_behavior": behavior.as_str() }),
+                );
+                true
+            } else {
+                false
+            };
             let mut fields = Map::new();
             fields.insert("thinking".to_owned(), Value::Object(thinking_obj));
             if *interleaved {
@@ -281,7 +424,7 @@ fn build_additional_model_request_fields(config: &BedrockConfig) -> Option<Value
                     json!([BEDROCK_INTERLEAVED_THINKING_BETA]),
                 );
             }
-            Some(Value::Object(fields))
+            (Some(Value::Object(fields)), prefix_binding)
         }
         BedrockThinkingConfig::Adaptive { effort, display } => {
             let mut thinking_obj = Map::new();
@@ -289,12 +432,80 @@ fn build_additional_model_request_fields(config: &BedrockConfig) -> Option<Value
             if let Some(d) = display {
                 thinking_obj.insert("display".to_owned(), Value::String(d.as_str().to_owned()));
             }
-            Some(json!({
-                "thinking": Value::Object(thinking_obj),
-                "output_config": { "effort": effort.as_str() }
-            }))
+            let prefix_binding = if let Some(behavior) = prefix_mismatch {
+                thinking_obj.insert(
+                    "block_binding".to_owned(),
+                    json!({ "prefix_mismatch_behavior": behavior.as_str() }),
+                );
+                true
+            } else {
+                false
+            };
+            (
+                Some(json!({
+                    "thinking": Value::Object(thinking_obj),
+                    "output_config": { "effort": effort.as_str() }
+                })),
+                prefix_binding,
+            )
+        }
+        BedrockThinkingConfig::ReasoningEffort { effort, summary } => {
+            let mut reasoning = Map::new();
+            reasoning.insert("effort".to_owned(), Value::String(effort.clone()));
+            if let Some(sum) = summary {
+                reasoning.insert("summary".to_owned(), Value::String(sum.as_str().to_owned()));
+            }
+            (Some(json!({ "reasoning": Value::Object(reasoning) })), false)
         }
     }
+}
+
+fn wire_messages_contain_tools(wire_messages: &[Value]) -> bool {
+    wire_messages.iter().any(|msg| {
+        msg.get("content")
+            .and_then(Value::as_array)
+            .map(|blocks| {
+                blocks
+                    .iter()
+                    .any(|b| b.get("toolUse").is_some() || b.get("toolResult").is_some())
+            })
+            .unwrap_or(false)
+    })
+}
+
+fn encode_tool_choice(choice: &BedrockToolChoice) -> Option<Value> {
+    match choice {
+        BedrockToolChoice::Auto => Some(json!({ "auto": {} })),
+        BedrockToolChoice::Any => Some(json!({ "any": {} })),
+        BedrockToolChoice::None => None,
+        BedrockToolChoice::Tool { name } => Some(json!({ "tool": { "name": name } })),
+    }
+}
+
+/// Strip every `reasoningContent` block from a serialized Bedrock Converse request body
+/// (used for a single recovery retry when Bedrock rejects historical thinking prefix bindings).
+///
+/// Returns `(stripped_body, removed_any)`. If removing `reasoningContent` would leave a
+/// message's `content` array empty, inserts a minimal placeholder text block so Bedrock's
+/// strict alternating turn validation remains satisfied.
+pub fn strip_reasoning_content_from_body(body: &Value) -> (Value, bool) {
+    let mut cloned = body.clone();
+    let mut removed_any = false;
+    if let Some(messages) = cloned.get_mut("messages").and_then(Value::as_array_mut) {
+        for msg in messages.iter_mut() {
+            if let Some(content) = msg.get_mut("content").and_then(Value::as_array_mut) {
+                let before = content.len();
+                content.retain(|block| block.get("reasoningContent").is_none());
+                if content.len() < before {
+                    removed_any = true;
+                    if content.is_empty() {
+                        content.push(json!({ "text": "(reasoning omitted)" }));
+                    }
+                }
+            }
+        }
+    }
+    (cloned, removed_any)
 }
 
 /// Encode a frozen [`ProviderRequestPlan`] into a Bedrock Converse Stream request.
@@ -306,7 +517,7 @@ pub fn encode_converse_request(
 }
 
 /// Encode a frozen [`ProviderRequestPlan`] into a Bedrock Converse Stream request with
-/// optional contribution resolution and durable [`ReplayPayloadStore`] lookup.
+/// optional contribution resolution, image blob resolution, and durable [`ReplayPayloadStore`] lookup.
 pub fn encode_converse_request_with_options(
     config: &BedrockConfig,
     plan: &ProviderRequestPlan,
@@ -318,8 +529,9 @@ pub fn encode_converse_request_with_options(
     let mut compat_key = config.compatibility_key();
     compat_key.endpoint = endpoint_url.clone();
 
-    // Load compatible signed reasoning ReplayAttachments indexed by TurnId.
-    let mut signed_by_turn: HashMap<TurnId, Vec<BedrockReasoningBlockKind>> = HashMap::new();
+    // Load compatible signed/redacted reasoning ReplayAttachments indexed by TurnId -> block_index.
+    let mut signed_by_turn: HashMap<TurnId, BTreeMap<usize, Vec<BedrockReasoningBlockKind>>> =
+        HashMap::new();
     let mut stripped_foreign_attachments = 0usize;
     for att in &plan.replay_attachments {
         if att.owner.as_str() != PROVIDER_MODULE_ID || att.compatibility_key != compat_key {
@@ -336,12 +548,10 @@ pub fn encode_converse_request_with_options(
                                 att.payload_ref
                             ))
                         })?;
-                    let blocks: Vec<BedrockReasoningBlockKind> =
-                        payload.blocks.into_iter().map(|b| b.kind).collect();
-                    signed_by_turn
-                        .entry(payload.turn_id)
-                        .or_default()
-                        .extend(blocks);
+                    let by_idx = signed_by_turn.entry(payload.turn_id).or_default();
+                    for rec in payload.blocks {
+                        by_idx.entry(rec.block_index).or_default().push(rec.kind);
+                    }
                 }
             }
         }
@@ -402,43 +612,68 @@ pub fn encode_converse_request_with_options(
                         ContentBlock::Text { text } if !text.trim().is_empty() => {
                             content.push(json!({ "text": text }));
                         }
+                        ContentBlock::ImageRef {
+                            blob_ref,
+                            media_type,
+                        } => {
+                            if let Some(img) =
+                                encode_image_block(blob_ref, media_type, opts.image_resolver)
+                            {
+                                content.push(img);
+                            } else {
+                                content.push(json!({
+                                    "text": format!("[image: {media_type} ({blob_ref})]")
+                                }));
+                            }
+                        }
                         ContentBlock::Redacted { reason, .. } => {
                             content.push(json!({ "text": format!("[redacted: {reason}]") }));
                         }
                         _ => {}
                     }
                 }
-                if !content.is_empty() {
-                    wire_messages.push(json!({ "role": "user", "content": content }));
-                }
+                push_or_merge_user_message(&mut wire_messages, content);
                 idx += 1;
             }
             MessageRole::Assistant => {
                 let mut content = Vec::new();
                 last_assistant_call_order.clear();
 
-                // Replay verbatim signed/redacted reasoning blocks from durable ReplayAttachment first.
+                // Replay verbatim signed/redacted reasoning blocks from durable ReplayAttachment.
+                // Per block_index: when dual-form reasoning produced both redactedContent and
+                // summary text on the same block, prefer canonical `redactedContent` exclusively.
                 let mut replayed_from_attachment = false;
-                if let Some(att_blocks) = signed_by_turn.remove(&msg.turn_id) {
-                    replayed_from_attachment = !att_blocks.is_empty();
-                    for rb in att_blocks {
-                        match rb {
-                            BedrockReasoningBlockKind::SignedText { text, signature } => {
-                                content.push(json!({
-                                    "reasoningContent": {
-                                        "reasoningText": {
-                                            "text": text,
-                                            "signature": signature
+                if let Some(by_idx) = signed_by_turn.remove(&msg.turn_id) {
+                    for (_b_idx, kinds) in by_idx {
+                        let has_redacted = kinds.iter().any(|k| {
+                            matches!(k, BedrockReasoningBlockKind::Redacted { redacted_content } if !redacted_content.is_empty())
+                        });
+                        for rb in kinds {
+                            match rb {
+                                BedrockReasoningBlockKind::Redacted { redacted_content }
+                                    if !redacted_content.is_empty() =>
+                                {
+                                    replayed_from_attachment = true;
+                                    content.push(json!({
+                                        "reasoningContent": {
+                                            "redactedContent": redacted_content
                                         }
-                                    }
-                                }));
-                            }
-                            BedrockReasoningBlockKind::Redacted { redacted_content } => {
-                                content.push(json!({
-                                    "reasoningContent": {
-                                        "redactedContent": redacted_content
-                                    }
-                                }));
+                                    }));
+                                }
+                                BedrockReasoningBlockKind::SignedText { text, signature }
+                                    if !has_redacted =>
+                                {
+                                    replayed_from_attachment = true;
+                                    content.push(json!({
+                                        "reasoningContent": {
+                                            "reasoningText": {
+                                                "text": text,
+                                                "signature": signature
+                                            }
+                                        }
+                                    }));
+                                }
+                                _ => {}
                             }
                         }
                     }
@@ -511,14 +746,25 @@ pub fn encode_converse_request_with_options(
             MessageRole::Tool => {
                 // Merge all consecutive Tool messages into one Bedrock `user` message.
                 let mut tool_results: Vec<(String, Value)> = Vec::new();
-                collect_tool_results_from_msg(msg, &logical_to_native_id, &mut tool_results);
+                let mut hoisted_images: Vec<Value> = Vec::new();
+                collect_tool_results_from_msg(
+                    msg,
+                    &logical_to_native_id,
+                    opts.image_resolver,
+                    config.requires_tool_result_image_hoisting,
+                    &mut tool_results,
+                    &mut hoisted_images,
+                );
                 let mut next = idx + 1;
                 while next < plan.messages.len() && plan.messages[next].role == MessageRole::Tool {
                     covered_entries.push(plan.messages[next].entry_id);
                     collect_tool_results_from_msg(
                         &plan.messages[next],
                         &logical_to_native_id,
+                        opts.image_resolver,
+                        config.requires_tool_result_image_hoisting,
                         &mut tool_results,
+                        &mut hoisted_images,
                     );
                     next += 1;
                 }
@@ -535,28 +781,94 @@ pub fn encode_converse_request_with_options(
                     });
                 }
 
-                let content: Vec<Value> = tool_results.into_iter().map(|(_, v)| v).collect();
-                if !content.is_empty() {
-                    wire_messages.push(json!({ "role": "user", "content": content }));
-                }
+                let mut content: Vec<Value> = tool_results.into_iter().map(|(_, v)| v).collect();
+                content.extend(hoisted_images);
+                push_or_merge_user_message(&mut wire_messages, content);
                 idx = next;
             }
         }
     }
 
-    // Apply prompt cache checkpoints (final user message first, then system).
-    if config.enable_prompt_caching {
+    // Apply prompt cache checkpoints (final user message first, then system), capped by budget.
+    let caching_enabled = config.enable_prompt_caching || config.force_prompt_caching;
+    let mut cache_budget = if config.force_prompt_caching && config.max_cache_checkpoints == 0 {
+        2
+    } else {
+        config.max_cache_checkpoints
+    };
+    if caching_enabled && cache_budget > 0 {
         if let Some(last_msg) = wire_messages.last_mut() {
             if last_msg.get("role").and_then(Value::as_str) == Some("user") {
                 if let Some(arr) = last_msg.get_mut("content").and_then(Value::as_array_mut) {
                     arr.push(cache_point_block(config.cache_ttl));
+                    cache_budget = cache_budget.saturating_sub(1);
                 }
             }
         }
-        if !system_blocks.is_empty() {
+        if cache_budget > 0 && !system_blocks.is_empty() {
             system_blocks.push(cache_point_block(config.cache_ttl));
         }
     }
+
+    // Resolve toolChoice + thinking conflicts & `__no_tools__` sentinel injection.
+    let history_has_tools = wire_messages_contain_tools(&wire_messages);
+    let mut effective_thinking = config.thinking.clone();
+    let mut effective_tool_choice = config.tool_choice.clone();
+    let tools_disabled_for_turn = plan.tools.is_empty()
+        || matches!(effective_tool_choice, Some(BedrockToolChoice::None));
+
+    let mut sentinel_injected = false;
+    let tool_config_val = if tools_disabled_for_turn {
+        if history_has_tools {
+            sentinel_injected = true;
+            Some(json!({
+                "tools": [{
+                    "toolSpec": {
+                        "name": BEDROCK_NO_TOOLS_SENTINEL,
+                        "description": "Placeholder schema required for tool-bearing conversation history; do not invoke.",
+                        "inputSchema": {
+                            "json": {
+                                "type": "object",
+                                "properties": {}
+                            }
+                        }
+                    }
+                }]
+            }))
+        } else {
+            None
+        }
+    } else {
+        if effective_tool_choice
+            .as_ref()
+            .is_some_and(BedrockToolChoice::is_forced)
+        {
+            let thinking_active = matches!(
+                effective_thinking,
+                Some(
+                    BedrockThinkingConfig::Enabled { .. }
+                        | BedrockThinkingConfig::Adaptive { .. }
+                        | BedrockThinkingConfig::ReasoningEffort { .. }
+                )
+            );
+            let prefix_binding_configured = config.prefix_mismatch_behavior.is_some();
+            if !config.supports_forced_tool_choice
+                || (thinking_active && prefix_binding_configured)
+            {
+                effective_tool_choice = Some(BedrockToolChoice::Auto);
+            } else if thinking_active {
+                effective_thinking = None;
+            }
+        }
+
+        let tools: Vec<Value> = plan.tools.iter().map(encode_tool_spec).collect();
+        let mut tc = Map::new();
+        tc.insert("tools".to_owned(), Value::Array(tools));
+        if let Some(choice_val) = effective_tool_choice.as_ref().and_then(encode_tool_choice) {
+            tc.insert("toolChoice".to_owned(), choice_val);
+        }
+        Some(Value::Object(tc))
+    };
 
     let mut root = Map::new();
     root.insert("messages".to_owned(), Value::Array(wire_messages));
@@ -578,13 +890,47 @@ pub fn encode_converse_request_with_options(
         root.insert("inferenceConfig".to_owned(), Value::Object(inference));
     }
 
-    if !plan.tools.is_empty() {
-        let tools: Vec<Value> = plan.tools.iter().map(encode_tool_spec).collect();
-        root.insert("toolConfig".to_owned(), json!({ "tools": tools }));
+    if let Some(tc) = tool_config_val {
+        root.insert("toolConfig".to_owned(), tc);
     }
 
-    if let Some(extra) = build_additional_model_request_fields(config) {
+    if let Some(ref guardrail) = config.guardrail {
+        let mut gc = Map::new();
+        gc.insert(
+            "guardrailIdentifier".to_owned(),
+            Value::String(guardrail.guardrail_identifier.clone()),
+        );
+        gc.insert(
+            "guardrailVersion".to_owned(),
+            Value::String(guardrail.guardrail_version.clone()),
+        );
+        if let Some(trace) = guardrail.trace {
+            gc.insert("trace".to_owned(), Value::String(trace.as_str().to_owned()));
+        }
+        root.insert("guardrailConfig".to_owned(), Value::Object(gc));
+    }
+
+    let sanitized_meta = sanitize_request_metadata(&config.request_metadata);
+    if !sanitized_meta.is_empty() {
+        let meta_obj: Map<String, Value> = sanitized_meta
+            .into_iter()
+            .map(|(k, v)| (k, Value::String(v)))
+            .collect();
+        root.insert("requestMetadata".to_owned(), Value::Object(meta_obj));
+    }
+
+    let (extra_fields, thinking_prefix_binding_active) = build_additional_model_request_fields(
+        effective_thinking.as_ref(),
+        config.prefix_mismatch_behavior,
+    );
+    if let Some(extra) = extra_fields {
         root.insert("additionalModelRequestFields".to_owned(), extra);
+    }
+    if thinking_prefix_binding_active {
+        root.insert(
+            "additionalModelResponseFieldPaths".to_owned(),
+            json!(["/input_transformations"]),
+        );
     }
 
     let body = Value::Object(root);
@@ -600,13 +946,18 @@ pub fn encode_converse_request_with_options(
         covered_entries,
         compatibility_key: compat_key,
         stripped_foreign_attachments,
+        sentinel_injected,
+        thinking_prefix_binding_active,
     })
 }
 
 fn collect_tool_results_from_msg(
     msg: &CanonicalMessage,
     logical_to_native_id: &HashMap<LogicalCallId, String>,
+    image_resolver: Option<&dyn ImageBlobResolver>,
+    force_hoist_images: bool,
     out: &mut Vec<(String, Value)>,
+    hoisted_images: &mut Vec<Value>,
 ) {
     for block in &msg.content {
         if let ContentBlock::ToolResult(ToolResultBlock {
@@ -621,14 +972,27 @@ fn collect_tool_results_from_msg(
                 .map(|id| id.as_str().to_owned())
                 .or_else(|| logical_to_native_id.get(logical_call_id).cloned())
                 .unwrap_or_else(|| format!("call_{}", logical_call_id.as_u64()));
-            let (text, is_error) = encode_tool_outcome(outcome);
+            let (text, images, is_error) = encode_tool_outcome_multimodal(outcome, image_resolver);
             let status = if is_error { "error" } else { "success" };
+
+            let mut content_blocks = vec![json!({ "text": text })];
+            if !images.is_empty() {
+                if is_error || force_hoist_images {
+                    // Bedrock rejects or mishandles images embedded inside error toolResults
+                    // (and non-Claude models reject images in all toolResults): hoist them to
+                    // sibling user message blocks.
+                    hoisted_images.extend(images);
+                } else {
+                    content_blocks.extend(images);
+                }
+            }
+
             out.push((
                 tool_use_id.clone(),
                 json!({
                     "toolResult": {
                         "toolUseId": tool_use_id,
-                        "content": [{ "text": text }],
+                        "content": content_blocks,
                         "status": status
                     }
                 }),

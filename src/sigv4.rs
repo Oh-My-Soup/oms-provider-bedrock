@@ -564,6 +564,114 @@ pub trait AwsSigningBroker: Send + Sync {
         &self,
         req: AwsSignedHttpRequest,
     ) -> Result<HttpBrokerResponse, SdkError>;
+
+    /// Optionally invalidate cached dynamic AWS credentials (e.g., on HTTP 401/403).
+    /// Returns `true` when cached dynamic credentials were evicted and retrying once
+    /// with refreshed credentials is warranted; static brokers return `false`.
+    async fn invalidate_credentials(
+        &self,
+        _secret_handle: &SecretHandleId,
+        _region: &str,
+    ) -> bool {
+        false
+    }
+}
+
+/// Scrub AWS access keys (`AKIA*`/`ASIA*`/`ABIA*`/`ACCA*`), `Bearer` tokens,
+/// SigV4 `Credential=`/`Signature=` clauses, and `x-amz-security-token` header
+/// values from error excerpts or diagnostic strings.
+pub fn scrub_aws_secrets_in_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let rest = &text[i..];
+
+        // 1. AWS Access Key IDs (20-char prefix AKIA/ASIA/ABIA/ACCA followed by 16 upper alnum).
+        if rest.len() >= 20
+            && (rest.starts_with("AKIA")
+                || rest.starts_with("ASIA")
+                || rest.starts_with("ABIA")
+                || rest.starts_with("ACCA"))
+            && rest.as_bytes()[4..20]
+                .iter()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        {
+            out.push_str("[REDACTED_AWS_KEY]");
+            i += 20;
+            continue;
+        }
+
+        // 2. Bearer <token> (case-insensitive prefix)
+        if rest.len() >= 7 && rest[..7].eq_ignore_ascii_case("bearer ") {
+            out.push_str(&rest[..7]);
+            out.push_str("[REDACTED]");
+            i += 7;
+            while i < bytes.len()
+                && !bytes[i].is_ascii_whitespace()
+                && !matches!(bytes[i], b'"' | b'\'' | b',' | b'}' | b')')
+            {
+                i += 1;
+            }
+            continue;
+        }
+
+        // 3. SigV4 Signature=<hex>
+        if rest.len() >= 10 && rest[..10].eq_ignore_ascii_case("signature=") {
+            out.push_str(&rest[..10]);
+            out.push_str("[REDACTED]");
+            i += 10;
+            while i < bytes.len() && bytes[i].is_ascii_hexdigit() {
+                i += 1;
+            }
+            continue;
+        }
+
+        // 4. SigV4 Credential=<akid>/...
+        if rest.len() >= 11 && rest[..11].eq_ignore_ascii_case("credential=") {
+            out.push_str(&rest[..11]);
+            out.push_str("[REDACTED]");
+            i += 11;
+            while i < bytes.len()
+                && bytes[i] != b'/'
+                && !bytes[i].is_ascii_whitespace()
+                && !matches!(bytes[i], b',' | b'"' | b'\'')
+            {
+                i += 1;
+            }
+            continue;
+        }
+
+        // 5. x-amz-security-token: <val> or x-amz-security-token=<val>
+        if rest.len() >= 20 && rest[..20].eq_ignore_ascii_case("x-amz-security-token") {
+            let after = &rest[20..];
+            if let Some(sep) = after.chars().next() {
+                if sep == ':' || sep == '=' {
+                    out.push_str(&rest[..21]);
+                    i += 21;
+                    while i < bytes.len() && bytes[i] == b' ' {
+                        out.push(' ');
+                        i += 1;
+                    }
+                    out.push_str("[REDACTED]");
+                    while i < bytes.len()
+                        && !bytes[i].is_ascii_whitespace()
+                        && !matches!(bytes[i], b'"' | b'\'' | b',' | b'&' | b'}')
+                    {
+                        i += 1;
+                    }
+                    continue;
+                }
+            }
+        }
+
+        let ch = rest.chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out
 }
 
 /// Scoped AWS credential entry registered inside [`ScopedAwsCredentialBroker`].

@@ -4,10 +4,13 @@
 //! Decodes binary `application/vnd.amazon.eventstream` frames via [`EventStreamDecoder`],
 //! maps in-stream `:message-type = "exception"` / `"error"` frames using
 //! [`bedrock_stream_exception_status`], enforces RFC-0001 B4 `toolUseId` uniqueness
-//! BEFORE emitting `ToolCallProposed` or `Completed`, and persists verbatim signed
-//! `reasoningContent` (`signature` / `redactedContent`) into durable `ReplayAttachment`s.
+//! BEFORE emitting `ToolCallProposed` or `Completed`, suppresses `__no_tools__`
+//! sentinel tool calls when injected, supports dual-form summary+redacted reasoning
+//! on the same `contentBlockIndex`, parses `input_transformations` on `messageStop`,
+//! tracks `cacheWriteInputTokens`, and persists verbatim signed `reasoningContent`
+//! (`signature` / `redactedContent`) into durable `ReplayAttachment`s.
 
-use crate::config::{LogicalCallIdAllocator, PROVIDER_MODULE_ID};
+use crate::config::{LogicalCallIdAllocator, BEDROCK_NO_TOOLS_SENTINEL, PROVIDER_MODULE_ID};
 use crate::error::{
     bedrock_stream_exception_status, is_retryable_status, BedrockError, MalformedCorrelationKind,
 };
@@ -38,6 +41,24 @@ pub struct ParseContext {
     pub response_id: Option<String>,
 }
 
+/// Optional per-request stream parsing knobs (backwards-compatible with [`ParseContext`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ParseOptions {
+    /// `true` when the encoder injected the `__no_tools__` placeholder `toolConfig`.
+    pub sentinel_injected: bool,
+}
+
+/// Detailed parse output pairing the canonical [`oms_contracts::ProviderTurnResult`] with
+/// Bedrock-specific telemetry (`cache_write_input_tokens`, `input_transformations`, and
+/// whether any incremental delta had already been forwarded downstream).
+#[derive(Debug, Clone)]
+pub struct ParseStreamOutcome {
+    pub turn_result: oms_contracts::ProviderTurnResult,
+    pub cache_write_input_tokens: u64,
+    pub input_transformations: Option<Value>,
+    pub emitted_any_delta: bool,
+}
+
 enum InProgressBlock {
     Text {
         text: String,
@@ -63,7 +84,37 @@ pub async fn parse_converse_stream_bytes(
     replay_store: Option<&dyn ReplayPayloadStore>,
     event_tx: &mpsc::Sender<ProviderEvent>,
 ) -> Result<oms_contracts::ProviderTurnResult, BedrockError> {
-    parse_converse_stream_chunks(std::iter::once(body), ctx, call_ids, replay_store, event_tx).await
+    parse_converse_stream_bytes_with_options(
+        body,
+        ctx,
+        &ParseOptions::default(),
+        call_ids,
+        replay_store,
+        event_tx,
+    )
+    .await
+    .map(|o| o.turn_result)
+}
+
+/// Parse a complete binary `application/vnd.amazon.eventstream` response body with explicit
+/// [`ParseOptions`], returning full [`ParseStreamOutcome`] telemetry.
+pub async fn parse_converse_stream_bytes_with_options(
+    body: &[u8],
+    ctx: &ParseContext,
+    options: &ParseOptions,
+    call_ids: &LogicalCallIdAllocator,
+    replay_store: Option<&dyn ReplayPayloadStore>,
+    event_tx: &mpsc::Sender<ProviderEvent>,
+) -> Result<ParseStreamOutcome, BedrockError> {
+    parse_converse_stream_chunks_with_options(
+        std::iter::once(body),
+        ctx,
+        options,
+        call_ids,
+        replay_store,
+        event_tx,
+    )
+    .await
 }
 
 /// Incrementally parse arbitrary chunk splits of a binary `application/vnd.amazon.eventstream`
@@ -78,27 +129,90 @@ pub async fn parse_converse_stream_chunks<'a, I>(
 where
     I: IntoIterator<Item = &'a [u8]>,
 {
+    parse_converse_stream_chunks_with_options(
+        chunks,
+        ctx,
+        &ParseOptions::default(),
+        call_ids,
+        replay_store,
+        event_tx,
+    )
+    .await
+    .map(|o| o.turn_result)
+}
+
+/// Incrementally parse arbitrary chunk splits with explicit [`ParseOptions`].
+pub async fn parse_converse_stream_chunks_with_options<'a, I>(
+    chunks: I,
+    ctx: &ParseContext,
+    options: &ParseOptions,
+    call_ids: &LogicalCallIdAllocator,
+    replay_store: Option<&dyn ReplayPayloadStore>,
+    event_tx: &mpsc::Sender<ProviderEvent>,
+) -> Result<ParseStreamOutcome, BedrockError>
+where
+    I: IntoIterator<Item = &'a [u8]>,
+{
+    let mut emitted_flag = false;
+    parse_converse_stream_chunks_tracked(
+        chunks,
+        ctx,
+        options,
+        call_ids,
+        replay_store,
+        event_tx,
+        &mut emitted_flag,
+    )
+    .await
+}
+
+/// Internal entry point that also sets `emitted_any_delta` before returning an error so the
+/// provider transport layer knows whether a pre-delta retry is safe.
+pub(crate) async fn parse_converse_stream_chunks_tracked<'a, I>(
+    chunks: I,
+    ctx: &ParseContext,
+    options: &ParseOptions,
+    call_ids: &LogicalCallIdAllocator,
+    replay_store: Option<&dyn ReplayPayloadStore>,
+    event_tx: &mpsc::Sender<ProviderEvent>,
+    emitted_any_delta: &mut bool,
+) -> Result<ParseStreamOutcome, BedrockError>
+where
+    I: IntoIterator<Item = &'a [u8]>,
+{
     let mut decoder = EventStreamDecoder::new();
     let mut state = ConverseStreamState::default();
 
     for chunk in chunks {
         let frames = decoder.push(chunk)?;
         for frame in frames {
-            state.handle_frame(frame, ctx, event_tx).await?;
+            let res = state.handle_frame(frame, ctx, event_tx).await;
+            *emitted_any_delta = state.emitted_any_delta;
+            res?;
         }
     }
     decoder.finish()?;
 
-    state.finalize(ctx, call_ids, replay_store, event_tx).await
+    let outcome = state
+        .finalize(ctx, options, call_ids, replay_store, event_tx)
+        .await;
+    if let Ok(ref o) = outcome {
+        *emitted_any_delta = o.emitted_any_delta;
+    }
+    outcome
 }
 
 #[derive(Default)]
 struct ConverseStreamState {
     acknowledged: bool,
+    emitted_any_delta: bool,
     saw_message_stop: bool,
     stop_reason: Option<String>,
+    input_transformations: Option<Value>,
+    guardrail_trace_note: Option<String>,
     blocks: BTreeMap<usize, InProgressBlock>,
     usage: TokenUsage,
+    cache_write_input_tokens: u64,
 }
 
 impl ConverseStreamState {
@@ -231,6 +345,7 @@ impl ConverseStreamState {
                         buf.push_str(text);
                     }
                     if !text.is_empty() {
+                        self.emitted_any_delta = true;
                         send_event(
                             event_tx,
                             ProviderEvent::TextDelta {
@@ -268,6 +383,7 @@ impl ConverseStreamState {
                         if let Some(t) = rc.get("text").and_then(Value::as_str) {
                             text.push_str(t);
                             if !t.is_empty() {
+                                self.emitted_any_delta = true;
                                 send_event(
                                     event_tx,
                                     ProviderEvent::ReasoningDelta {
@@ -295,6 +411,12 @@ impl ConverseStreamState {
                     .get("stopReason")
                     .and_then(Value::as_str)
                     .map(ToOwned::to_owned);
+                if let Some(transforms) = payload
+                    .get("additionalModelResponseFields")
+                    .and_then(|v| v.get("input_transformations"))
+                {
+                    self.input_transformations = Some(transforms.clone());
+                }
             }
             "metadata" => {
                 if let Some(usage) = payload.get("usage").and_then(Value::as_object) {
@@ -310,7 +432,19 @@ impl ConverseStreamState {
                         .get("cacheReadInputTokens")
                         .and_then(Value::as_u64)
                         .unwrap_or(self.usage.cached_input_tokens);
+                    if let Some(cw) = usage.get("cacheWriteInputTokens").and_then(Value::as_u64) {
+                        self.cache_write_input_tokens = cw;
+                    }
                     send_event(event_tx, ProviderEvent::UsageUpdate(self.usage)).await?;
+                }
+                if let Some(g_trace) = payload.get("trace").and_then(|t| t.get("guardrail")) {
+                    if let Some(action) = g_trace
+                        .get("actionReason")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        self.guardrail_trace_note = Some(action.to_owned());
+                    }
                 }
             }
             _ => {
@@ -324,12 +458,13 @@ impl ConverseStreamState {
     async fn finalize(
         self,
         ctx: &ParseContext,
+        options: &ParseOptions,
         call_ids: &LogicalCallIdAllocator,
         replay_store: Option<&dyn ReplayPayloadStore>,
         event_tx: &mpsc::Sender<ProviderEvent>,
-    ) -> Result<oms_contracts::ProviderTurnResult, BedrockError> {
+    ) -> Result<ParseStreamOutcome, BedrockError> {
         if !self.saw_message_stop {
-            return Err(BedrockError::MalformedResponse(
+            return Err(BedrockError::IncompleteStream(
                 "Bedrock stream closed before a terminal messageStop event was received".to_owned(),
             ));
         }
@@ -337,10 +472,16 @@ impl ConverseStreamState {
         let finish_reason = map_stop_reason(self.stop_reason.as_deref());
         if finish_reason == ProviderFinishReason::ContentFilter {
             let reason = self.stop_reason.as_deref().unwrap_or("content_filtered");
+            let detail = match self.guardrail_trace_note.as_deref() {
+                Some(note) => {
+                    format!("Amazon Bedrock filtered or blocked response ({reason}): {note}")
+                }
+                None => format!("Amazon Bedrock filtered or blocked response ({reason})"),
+            };
             send_event(
                 event_tx,
                 ProviderEvent::RefusalDiagnostic {
-                    message: format!("Amazon Bedrock filtered or blocked response ({reason})"),
+                    message: detail,
                     provider_code: Some(reason.to_owned()),
                 },
             )
@@ -351,6 +492,7 @@ impl ConverseStreamState {
         let mut signed_reasoning_records: Vec<BedrockReasoningBlockRecord> = Vec::new();
         let mut pending_tool_calls: Vec<(ToolCallSpec, String)> = Vec::new();
         let mut seen_native_tool_ids: HashMap<String, LogicalCallId> = HashMap::new();
+        let mut suppressed_sentinel_tool = false;
 
         // Phase 1: Validate all blocks & enforce RFC-0001 B4 BEFORE emitting any ToolCallProposed!
         for (block_idx, block) in self.blocks {
@@ -365,7 +507,8 @@ impl ConverseStreamState {
                     signature,
                     redacted_chunks,
                 } => {
-                    if !redacted_chunks.is_empty() {
+                    let has_redacted = !redacted_chunks.is_empty();
+                    if has_redacted {
                         let joined_b64 = join_redacted_base64_chunks(&redacted_chunks)?;
                         signed_reasoning_records.push(BedrockReasoningBlockRecord {
                             block_index: block_idx,
@@ -379,16 +522,22 @@ impl ConverseStreamState {
                         });
                     }
                     if !text.is_empty() || !signature.is_empty() {
+                        // Dual-form sibling: when redactedContent is present on the same
+                        // block_index, keep the readable text in assistant_content for UX but
+                        // store ONLY the canonical redactedContent in ReplayAttachment (unless
+                        // a distinct non-empty signature was also supplied).
                         let sig_opt = if signature.is_empty() {
                             None
                         } else {
-                            signed_reasoning_records.push(BedrockReasoningBlockRecord {
-                                block_index: block_idx,
-                                kind: BedrockReasoningBlockKind::SignedText {
-                                    text: text.clone(),
-                                    signature: signature.clone(),
-                                },
-                            });
+                            if !has_redacted {
+                                signed_reasoning_records.push(BedrockReasoningBlockRecord {
+                                    block_index: block_idx,
+                                    kind: BedrockReasoningBlockKind::SignedText {
+                                        text: text.clone(),
+                                        signature: signature.clone(),
+                                    },
+                                });
+                            }
                             Some(signature)
                         };
                         assistant_content.push(ContentBlock::Reasoning {
@@ -402,6 +551,13 @@ impl ConverseStreamState {
                     name,
                     input_json_buf,
                 } => {
+                    // When the `__no_tools__` sentinel was injected on this turn, silently drop
+                    // any hallucinated `__no_tools__` toolUse without affecting real user tools.
+                    if options.sentinel_injected && name == BEDROCK_NO_TOOLS_SENTINEL {
+                        suppressed_sentinel_tool = true;
+                        continue;
+                    }
+
                     let logical_call_id = call_ids.allocate()?;
 
                     if name.trim().is_empty() {
@@ -479,7 +635,9 @@ impl ConverseStreamState {
         // Phase 2: All B4 checks succeeded — emit ToolCallProposed + ToolCallArgumentsDelta.
         let mut tool_calls = Vec::with_capacity(pending_tool_calls.len());
         let mut correlations = Vec::with_capacity(pending_tool_calls.len());
+        let mut emitted_any_delta = self.emitted_any_delta;
         for (spec, raw_args) in pending_tool_calls {
+            emitted_any_delta = true;
             let logical_id = spec.logical_call_id;
             if let Some(ref pid) = spec.provider_call_id {
                 correlations.push(BedrockCallCorrelation {
@@ -563,8 +721,12 @@ impl ConverseStreamState {
             replay_attachments.push(attachment);
         }
 
-        let effective_finish = if finish_reason == ProviderFinishReason::Stop && !tool_calls.is_empty()
+        let effective_finish = if suppressed_sentinel_tool
+            && tool_calls.is_empty()
+            && finish_reason == ProviderFinishReason::ToolCalls
         {
+            ProviderFinishReason::Stop
+        } else if finish_reason == ProviderFinishReason::Stop && !tool_calls.is_empty() {
             ProviderFinishReason::ToolCalls
         } else {
             finish_reason
@@ -581,7 +743,12 @@ impl ConverseStreamState {
         };
 
         send_event(event_tx, ProviderEvent::Completed(result.clone())).await?;
-        Ok(result)
+        Ok(ParseStreamOutcome {
+            turn_result: result,
+            cache_write_input_tokens: self.cache_write_input_tokens,
+            input_transformations: self.input_transformations,
+            emitted_any_delta,
+        })
     }
 }
 
