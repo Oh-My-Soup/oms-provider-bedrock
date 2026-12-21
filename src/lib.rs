@@ -63,8 +63,8 @@ pub use credentials::{
 };
 pub use discovery::{
     parse_foundation_models_json, parse_inference_profiles_json, BedrockDiscoveredModel,
-    BedrockDiscoveryAuth, BedrockDiscoveryClient, DEFAULT_DISCOVERY_TIMEOUT_MS,
-    MAX_DISCOVERY_PAGES,
+    BedrockDiscoveryAuth, BedrockDiscoveryClient, BedrockDiscoveryResult,
+    BedrockInferenceProfilesPage, DEFAULT_DISCOVERY_TIMEOUT_MS, MAX_DISCOVERY_PAGES,
 };
 pub use encode::{
     bedrock_image_format, compute_projection_digest, effective_model, encode_converse_request,
@@ -84,17 +84,18 @@ pub use eventstream::{
 };
 pub use parse::{
     parse_converse_stream_bytes, parse_converse_stream_bytes_with_options,
-    parse_converse_stream_chunks, parse_converse_stream_chunks_with_options, ParseContext,
-    ParseOptions, ParseStreamOutcome,
+    parse_converse_stream_chunks, parse_converse_stream_chunks_with_options,
+    parse_converse_stream_receiver, ParseContext, ParseOptions, ParseStreamOutcome,
 };
 pub use profile::{
     aws_shared_file_paths, aws_shared_file_paths_with_env, has_configured_aws_profile,
-    has_configured_aws_profile_with_env, load_aws_profile_with_env, parse_aws_ini,
-    resolve_aws_ambient_region, resolve_aws_ambient_region_with_env, resolve_aws_profile,
-    resolve_aws_profile_region, resolve_aws_profile_region_with_env, resolve_aws_profile_with_env,
-    resolve_aws_region, resolve_aws_region_with_env, should_load_aws_shared_config,
-    should_load_aws_shared_config_with_env, AwsEnv, AwsIniFile, AwsSharedFilePaths,
-    LoadedAwsProfile, MapAwsEnv, ProcessAwsEnv,
+    has_configured_aws_profile_with_env, has_configured_aws_profile_with_options,
+    load_aws_profile_with_env, parse_aws_ini, resolve_aws_ambient_region,
+    resolve_aws_ambient_region_with_env, resolve_aws_profile, resolve_aws_profile_region,
+    resolve_aws_profile_region_with_env, resolve_aws_profile_with_env, resolve_aws_region,
+    resolve_aws_region_with_env, should_load_aws_shared_config,
+    should_load_aws_shared_config_with_env, AwsEnv, AwsIniFile, AwsProfileProbeOptions,
+    AwsSharedFilePaths, LoadedAwsProfile, MapAwsEnv, ProcessAwsEnv,
 };
 pub use profiles::{
     bedrock_foundation_key, bedrock_foundation_name, bedrock_profile_name, bedrock_profile_rank,

@@ -1764,3 +1764,559 @@ async fn test_dynamic_broker_403_refresh_and_prefix_binding_and_transient_retrie
     assert!(matches!(err3, BedrockError::StreamException { status: 429, .. }));
     assert_eq!(req_count3.load(Ordering::SeqCst), 1, "post-delta exception must NEVER retry");
 }
+
+// ============================================================================
+// 7. Astra 6.3 Regression Suite (Findings #1-#15 + AtomicEpochProvider)
+// ============================================================================
+
+#[tokio::test]
+async fn test_astra_findings_cache_key_sso_lock_probe_capabilities_and_discovery() {
+    let tmp = tempfile::tempdir().unwrap();
+    let aws_dir = tmp.path().join(".aws");
+    let sso_cache_dir = aws_dir.join("sso").join("cache");
+    std::fs::create_dir_all(&sso_cache_dir).unwrap();
+
+    std::fs::write(
+        aws_dir.join("config"),
+        r#"
+[profile dev]
+region = us-west-2
+
+[profile sso-a]
+sso_session = shared-corp
+sso_account_id = 111111111111
+sso_role_name = RoleA
+
+[profile sso-b]
+sso_session = shared-corp
+sso_account_id = 222222222222
+sso_role_name = RoleB
+
+[sso-session shared-corp]
+sso_start_url = https://shared.awsapps.com/start
+sso_region = us-east-1
+
+[profile proc-only]
+credential_process = /bin/true
+
+[profile mfa-and-web]
+role_arn = arn:aws:iam::1:role/Both
+web_identity_token_file = /tmp/tok
+mfa_serial = arn:aws:iam::1:mfa/user
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        aws_dir.join("credentials"),
+        "[dev]\naws_access_key_id = AKIADEVPROFILE000001\naws_secret_access_key = dev-sec\n",
+    )
+    .unwrap();
+
+    // Finding #15: probe matches resolver on credential_process gating & mfa_serial precedence
+    let env_probe = MapAwsEnv::new().with_home(tmp.path());
+    assert!(!has_configured_aws_profile_with_env(Some("proc-only"), &env_probe));
+    assert!(oms_provider_bedrock::has_configured_aws_profile_with_options(
+        Some("proc-only"),
+        oms_provider_bedrock::AwsProfileProbeOptions::default()
+            .with_allow_credential_process(true),
+        &env_probe,
+    ));
+    assert!(!has_configured_aws_profile_with_env(
+        Some("mfa-and-web"),
+        &env_probe
+    ));
+
+    // Finding #1: resolve(None, ...) vs resolve(Some("dev"), ...) with AWS_PROFILE=dev + static env
+    let env_both = Arc::new(
+        MapAwsEnv::new()
+            .with_home(tmp.path())
+            .with_var("AWS_PROFILE", "dev")
+            .with_var("AWS_ACCESS_KEY_ID", "AKIAENVSTATIC0000001")
+            .with_var("AWS_SECRET_ACCESS_KEY", "env-sec"),
+    );
+    let (noop, _) = MockAwsTransport::new(|_| panic!("no HTTP expected"));
+    let chain = AwsCredentialChain::new(
+        env_both,
+        Arc::new(noop),
+        Arc::new(FixedClock::new(1_781_000_000_000)),
+        AwsCredentialChainOptions::default(),
+    );
+    let ambient = chain.resolve(None, Some("us-east-1")).await.unwrap();
+    let explicit = chain.resolve(Some("dev"), Some("us-east-1")).await.unwrap();
+    assert_eq!(ambient.credentials.access_key_id, "AKIAENVSTATIC0000001");
+    assert_eq!(explicit.credentials.access_key_id, "AKIADEVPROFILE000001");
+
+    // Finding #2: concurrent SSO refreshes from two different profiles sharing [sso-session]
+    // serialize on the SSO cache file and invoke OIDC /token ONLY ONCE!
+    let sso_hash = hex::encode(Sha1::digest(b"shared-corp"));
+    let cache_path = sso_cache_dir.join(format!("{sso_hash}.json"));
+    std::fs::write(
+        &cache_path,
+        serde_json::to_string(&json!({
+            "accessToken": "stale-tok",
+            "expiresAt": "2026-01-01T00:00:00Z",
+            "clientId": "c1",
+            "clientSecret": "s1",
+            "refreshToken": "rt-once"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let oidc_hits = Arc::new(AtomicUsize::new(0));
+    let oidc_hits_c = Arc::clone(&oidc_hits);
+    let (sso_t, _) = MockAwsTransport::new(move |req| {
+        if req.url == "https://oidc.us-east-1.amazonaws.com/token" {
+            oidc_hits_c.fetch_add(1, Ordering::SeqCst);
+            return Ok(ok_response(
+                serde_json::to_vec(&json!({
+                    "accessToken": "fresh-shared-bearer",
+                    "expiresIn": 3600,
+                    "refreshToken": "rt-rotated"
+                }))
+                .unwrap(),
+            ));
+        }
+        if req.url.contains("account_id=111111111111") {
+            return Ok(ok_response(
+                serde_json::to_vec(&json!({
+                    "roleCredentials": {
+                        "accessKeyId": "ASIASSOA000000000001",
+                        "secretAccessKey": "sa",
+                        "sessionToken": "ta",
+                        "expiration": 1_785_000_000_000u64
+                    }
+                }))
+                .unwrap(),
+            ));
+        }
+        if req.url.contains("account_id=222222222222") {
+            return Ok(ok_response(
+                serde_json::to_vec(&json!({
+                    "roleCredentials": {
+                        "accessKeyId": "ASIASSOB000000000002",
+                        "secretAccessKey": "sb",
+                        "sessionToken": "tb",
+                        "expiration": 1_785_000_000_000u64
+                    }
+                }))
+                .unwrap(),
+            ));
+        }
+        panic!("unexpected SSO URL: {}", req.url);
+    });
+    let sso_chain = Arc::new(AwsCredentialChain::new(
+        Arc::new(MapAwsEnv::new().with_home(tmp.path())),
+        Arc::new(sso_t),
+        Arc::new(FixedClock::new(1_781_000_000_000)),
+        AwsCredentialChainOptions::default(),
+    ));
+    let (ra, rb) = tokio::join!(
+        sso_chain.resolve(Some("sso-a"), Some("us-east-1")),
+        sso_chain.resolve(Some("sso-b"), Some("us-west-2")),
+    );
+    assert_eq!(ra.unwrap().credentials.access_key_id, "ASIASSOA000000000001");
+    assert_eq!(rb.unwrap().credentials.access_key_id, "ASIASSOB000000000002");
+    assert_eq!(
+        oidc_hits.load(Ordering::SeqCst),
+        1,
+        "shared SSO session must serialize OIDC refresh to 1 call"
+    );
+
+    // Findings #10 & #13: Claude 3.7 thinking/effort gating & model-specific context windows
+    let c37 = BedrockModelCapabilities::for_model("us.anthropic.claude-3-7-sonnet-20250219-v1:0");
+    assert!(!c37.supports_interleaved_thinking_beta);
+    assert!(!c37.supports_output_config_effort);
+    let c37_cfg = BedrockConfig::new(
+        "us-east-1",
+        "us.anthropic.claude-3-7-sonnet-20250219-v1:0",
+        ProviderAccountAffinity::new("acct-37").unwrap(),
+        BedrockAuthMode::BearerToken {
+            secret_handle: SecretHandleId::new("h37").unwrap(),
+        },
+    )
+    .apply_model_capabilities(&c37)
+    .with_thinking(BedrockThinkingConfig::Disabled);
+    let enc37 = encode_converse_request(
+        &c37_cfg,
+        &mk_plan(
+            1,
+            "us.anthropic.claude-3-7-sonnet-20250219-v1:0",
+            vec![mk_msg(
+                1,
+                None,
+                1,
+                MessageRole::User,
+                vec![ContentBlock::Text {
+                    text: "hi".to_owned(),
+                }],
+            )],
+            Vec::new(),
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        enc37.body["additionalModelRequestFields"],
+        json!({ "thinking": { "type": "disabled" } }),
+        "Claude 3.7 must not receive unsupported output_config.effort"
+    );
+    assert_eq!(
+        BedrockModelCapabilities::for_model("openai.gpt-oss-120b-1:0").default_context_window,
+        128_000
+    );
+    assert_eq!(
+        BedrockModelCapabilities::for_model("amazon.nova-micro-v1:0").default_context_window,
+        128_000
+    );
+
+    // Findings #12 & #14: Opaque application inference profile resolves capabilities from models[].modelArn
+    // and discover_all_detailed surfaces partial failure warnings explicitly.
+    let (disc_t, _) = MockAwsTransport::new(|req| {
+        if req.url.ends_with("/inference-profiles") {
+            return Ok(ok_response(
+                serde_json::to_vec(&json!({
+                    "inferenceProfileSummaries": [{
+                        "inferenceProfileId": "app-profile-opaque-99",
+                        "inferenceProfileName": "My App Profile",
+                        "models": [{
+                            "modelArn": "arn:aws:bedrock:us-east-1::foundation-model/anthropic.claude-opus-4-7-v1:0"
+                        }]
+                    }]
+                }))
+                .unwrap(),
+            ));
+        }
+        Ok(AwsHttpResponse {
+            status: 403,
+            headers: BTreeMap::new(),
+            body: b"AccessDeniedException".to_vec(),
+        })
+    });
+    let disc_client = BedrockDiscoveryClient::new(
+        BedrockDiscoveryAuth::BearerToken("tok".to_owned()),
+        Arc::new(disc_t),
+        Arc::new(FixedClock::new(1_781_000_000_000)),
+    );
+    let detailed = disc_client.discover_all_detailed("us-east-1").await.unwrap();
+    assert!(detailed.incomplete);
+    assert!(!detailed.warnings.is_empty());
+    assert_eq!(detailed.models.len(), 1);
+    assert_eq!(
+        detailed.models[0].underlying_model_id.as_deref(),
+        Some("anthropic.claude-opus-4-7-v1:0")
+    );
+    assert_eq!(
+        detailed.models[0].capabilities.reasoning_api,
+        BedrockReasoningApiKind::AnthropicAdaptive
+    );
+    assert!(detailed.models[0].capabilities.supports_thinking_display);
+    assert!(!detailed.models[0].response_streaming_supported);
+}
+
+#[tokio::test]
+async fn test_astra_findings_interleaved_reasoning_order_truncated_tool_live_stream_and_no_dup_ack() {
+    // Finding #3: Interleaved [SignedReasoning_0, Text_1, SignedReasoning_2, ToolCall_3] preserves exact order!
+    let store = oms_provider_bedrock::InMemoryReplayPayloadStore::new();
+    let model_id = "us.anthropic.claude-sonnet-4-20250514-v1:0";
+    let handle = SecretHandleId::new("interleaved-h").unwrap();
+    let cfg = BedrockConfig::new(
+        "us-east-1",
+        model_id,
+        ProviderAccountAffinity::new("acct-order").unwrap(),
+        BedrockAuthMode::BearerToken {
+            secret_handle: handle,
+        },
+    );
+    let mut compat = cfg.compatibility_key();
+    compat.endpoint = cfg.endpoint_url_for_model(model_id).unwrap();
+
+    let mut interleaved_wire = Vec::new();
+    for frame in [
+        encode_eventstream_json_event("messageStart", &json!({ "role": "assistant" })).unwrap(),
+        encode_eventstream_json_event(
+            "contentBlockDelta",
+            &json!({ "contentBlockIndex": 0, "delta": { "reasoningContent": { "text": "Thought A", "signature": "sig-A" } } }),
+        )
+        .unwrap(),
+        encode_eventstream_json_event("contentBlockStop", &json!({ "contentBlockIndex": 0 })).unwrap(),
+        encode_eventstream_json_event(
+            "contentBlockDelta",
+            &json!({ "contentBlockIndex": 1, "delta": { "text": "Between text" } }),
+        )
+        .unwrap(),
+        encode_eventstream_json_event("contentBlockStop", &json!({ "contentBlockIndex": 1 })).unwrap(),
+        encode_eventstream_json_event(
+            "contentBlockDelta",
+            &json!({ "contentBlockIndex": 2, "delta": { "reasoningContent": { "text": "Thought B", "signature": "sig-B" } } }),
+        )
+        .unwrap(),
+        encode_eventstream_json_event("contentBlockStop", &json!({ "contentBlockIndex": 2 })).unwrap(),
+        encode_eventstream_json_event(
+            "contentBlockStart",
+            &json!({ "contentBlockIndex": 3, "start": { "toolUse": { "toolUseId": "tu_after_b", "name": "search" } } }),
+        )
+        .unwrap(),
+        encode_eventstream_json_event(
+            "contentBlockDelta",
+            &json!({ "contentBlockIndex": 3, "delta": { "toolUse": { "input": "{\"q\":\"x\"}" } } }),
+        )
+        .unwrap(),
+        encode_eventstream_json_event("contentBlockStop", &json!({ "contentBlockIndex": 3 })).unwrap(),
+        encode_eventstream_json_event("messageStop", &json!({ "stopReason": "tool_use" })).unwrap(),
+    ] {
+        interleaved_wire.extend(frame);
+    }
+
+    let ctx = ParseContext {
+        turn_id: TurnId::new(1),
+        covered_entries: vec![1],
+        base_projection_digest: ContentDigest::sha256_of(b"d1"),
+        compatibility_key: compat,
+        now_unix_ms: 1_781_000_000_000,
+        response_id: Some("resp-order".to_owned()),
+    };
+    let (tx, _rx) = mpsc::channel(32);
+    let alloc = LogicalCallIdAllocator::default();
+    let parsed = parse_converse_stream_bytes_with_options(
+        &interleaved_wire,
+        &ctx,
+        &ParseOptions::default(),
+        &alloc,
+        Some(&store),
+        &tx,
+    )
+    .await
+    .unwrap();
+
+    let mut replay_plan = mk_plan(
+        2,
+        model_id,
+        vec![
+            mk_msg(1, None, 1, MessageRole::User, vec![ContentBlock::Text { text: "go".to_owned() }]),
+            mk_msg(2, Some(1), 1, MessageRole::Assistant, parsed.turn_result.assistant_content.clone()),
+            mk_msg(
+                3,
+                Some(2),
+                1,
+                MessageRole::Tool,
+                vec![ContentBlock::ToolResult(ToolResultBlock {
+                    logical_call_id: parsed.turn_result.tool_calls[0].logical_call_id,
+                    provider_call_id: parsed.turn_result.tool_calls[0].provider_call_id.clone(),
+                    provider_item_id: None,
+                    tool_name: "search".to_owned(),
+                    outcome: ToolOutcome::Completed {
+                        output: ToolOutput {
+                            content_blocks: vec![ContentBlock::Text { text: "done".to_owned() }],
+                            is_error: false,
+                            details_json: Value::Null,
+                            artifacts: Vec::new(),
+                        },
+                    },
+                })],
+            ),
+        ],
+        vec![sample_tool("search")],
+    );
+    replay_plan.replay_attachments = parsed.turn_result.replay_attachments.clone();
+
+    let encoded = encode_converse_request_with_options(
+        &cfg,
+        &replay_plan,
+        &EncodeOptions::new().with_replay_store(&store),
+    )
+    .unwrap();
+    let blocks = encoded.body["messages"][1]["content"].as_array().unwrap();
+    assert_eq!(blocks.len(), 4);
+    assert_eq!(blocks[0]["reasoningContent"]["reasoningText"]["signature"], "sig-A");
+    assert_eq!(blocks[1]["text"], "Between text");
+    assert_eq!(blocks[2]["reasoningContent"]["reasoningText"]["signature"], "sig-B");
+    assert_eq!(blocks[3]["toolUse"]["toolUseId"], "tu_after_b");
+
+    // Finding #4: Truncated tool call under stopReason="max_tokens" returns Length with 0 tool calls
+    let mut truncated_tool_wire = Vec::new();
+    for frame in [
+        encode_eventstream_json_event("messageStart", &json!({ "role": "assistant" })).unwrap(),
+        encode_eventstream_json_event(
+            "contentBlockStart",
+            &json!({ "contentBlockIndex": 0, "start": { "toolUse": { "toolUseId": "tu_trunc", "name": "search" } } }),
+        )
+        .unwrap(),
+        encode_eventstream_json_event(
+            "contentBlockDelta",
+            &json!({ "contentBlockIndex": 0, "delta": { "toolUse": { "input": "{\"q\":\"unterminated" } } }),
+        )
+        .unwrap(),
+        encode_eventstream_json_event("messageStop", &json!({ "stopReason": "max_tokens" })).unwrap(),
+    ] {
+        truncated_tool_wire.extend(frame);
+    }
+    let (tx_trunc, _rx_trunc) = mpsc::channel(16);
+    let trunc_res = parse_converse_stream_bytes_with_options(
+        &truncated_tool_wire,
+        &ctx,
+        &ParseOptions::default(),
+        &alloc,
+        None,
+        &tx_trunc,
+    )
+    .await
+    .unwrap();
+    assert_eq!(trunc_res.turn_result.finish_reason, ProviderFinishReason::Length);
+    assert!(trunc_res.turn_result.tool_calls.is_empty());
+
+    // Findings #6 & #7: True live incremental streaming (delta 1 arrives BEFORE server sends delta 2!)
+    // + messageStart -> throttlingException retry emits RequestAcknowledged EXACTLY ONCE!
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+    let endpoint = resolve_bedrock_converse_endpoint("us-east-1", model_id, Some(&base_url)).unwrap();
+    let (release_chunk2_tx, release_chunk2_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let srv = tokio::spawn(async move {
+        // Attempt 0: messageStart immediately followed by retryable throttlingException
+        {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _ = read_http_request(&mut sock).await;
+            let mut body = Vec::new();
+            body.extend(
+                encode_eventstream_json_event("messageStart", &json!({ "role": "assistant" }))
+                    .unwrap(),
+            );
+            body.extend(
+                encode_eventstream_exception("throttlingException", "try again").unwrap(),
+            );
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.amazon.eventstream\r\nx-amzn-requestid: req-attempt-0\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            sock.write_all(head.as_bytes()).await.unwrap();
+            sock.write_all(&body).await.unwrap();
+            let _ = sock.shutdown().await;
+        }
+        // Attempt 1: Chunked HTTP response that pauses between Frame 1 and Frame 2 until client
+        // confirms it ALREADY received TextDelta("live-1 ")!
+        {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _ = read_http_request(&mut sock).await;
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.amazon.eventstream\r\nx-amzn-requestid: req-attempt-1\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+            sock.write_all(head.as_bytes()).await.unwrap();
+
+            let mut part1 = Vec::new();
+            part1.extend(
+                encode_eventstream_json_event("messageStart", &json!({ "role": "assistant" }))
+                    .unwrap(),
+            );
+            part1.extend(
+                encode_eventstream_json_event(
+                    "contentBlockDelta",
+                    &json!({ "contentBlockIndex": 0, "delta": { "text": "live-1 " } }),
+                )
+                .unwrap(),
+            );
+            let chunk1 = format!("{:x}\r\n", part1.len());
+            sock.write_all(chunk1.as_bytes()).await.unwrap();
+            sock.write_all(&part1).await.unwrap();
+            sock.write_all(b"\r\n").await.unwrap();
+            sock.flush().await.unwrap();
+
+            // Wait until the consumer task actually received "live-1 " mid-stream!
+            release_chunk2_rx.await.expect("consumer should receive live-1 before chunk 2");
+
+            let mut part2 = Vec::new();
+            part2.extend(
+                encode_eventstream_json_event(
+                    "contentBlockDelta",
+                    &json!({ "contentBlockIndex": 0, "delta": { "text": "live-2" } }),
+                )
+                .unwrap(),
+            );
+            part2.extend(
+                encode_eventstream_json_event("messageStop", &json!({ "stopReason": "end_turn" }))
+                    .unwrap(),
+            );
+            let chunk2 = format!("{:x}\r\n", part2.len());
+            sock.write_all(chunk2.as_bytes()).await.unwrap();
+            sock.write_all(&part2).await.unwrap();
+            sock.write_all(b"\r\n0\r\n\r\n").await.unwrap();
+            let _ = sock.shutdown().await;
+        }
+    });
+
+    let h_live = SecretHandleId::new("live-stream-h").unwrap();
+    let broker = Arc::new(ScopedHttpCredentialBroker::new(LiveEpochFence::initial()).unwrap());
+    broker
+        .register_secret(
+            BrokerSecretEntry::new(
+                h_live.clone(),
+                "live-tok",
+                vec![canonical_origin(&Url::parse(&endpoint).unwrap()).unwrap()],
+                vec!["/model/".to_owned()],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let live_cfg = BedrockConfig::new(
+        "us-east-1",
+        model_id,
+        ProviderAccountAffinity::new("acct-live").unwrap(),
+        BedrockAuthMode::BearerToken {
+            secret_handle: h_live,
+        },
+    )
+    .with_base_url(&base_url)
+    .with_max_retries(2)
+    .with_retry_base_delay_ms(5);
+    let prov = BedrockConverseProvider::new_with_bearer(live_cfg, broker).unwrap();
+
+    let (ev_tx, mut ev_rx) = mpsc::channel(32);
+    let consumer = tokio::spawn(async move {
+        let mut release = Some(release_chunk2_tx);
+        let mut ack_ids = Vec::new();
+        let mut deltas = Vec::new();
+        while let Some(ev) = ev_rx.recv().await {
+            match ev {
+                ProviderEvent::RequestAcknowledged { response_id, .. } => {
+                    ack_ids.push(response_id);
+                }
+                ProviderEvent::TextDelta { delta } => {
+                    if delta == "live-1 " {
+                        if let Some(tx) = release.take() {
+                            let _ = tx.send(());
+                        }
+                    }
+                    deltas.push(delta);
+                }
+                _ => {}
+            }
+        }
+        (ack_ids, deltas)
+    });
+
+    let res = prov
+        .stream_turn_typed(
+            mk_plan(
+                1,
+                model_id,
+                vec![mk_msg(
+                    1,
+                    None,
+                    1,
+                    MessageRole::User,
+                    vec![ContentBlock::Text {
+                        text: "stream please".to_owned(),
+                    }],
+                )],
+                Vec::new(),
+            ),
+            ev_tx,
+        )
+        .await
+        .unwrap();
+    let (ack_ids, deltas) = consumer.await.unwrap();
+    srv.await.unwrap();
+
+    assert_eq!(res.finish_reason, ProviderFinishReason::Stop);
+    assert_eq!(deltas, vec!["live-1 ", "live-2"]);
+    // Finding #7: ONLY 1 RequestAcknowledged (from attempt 1), NEVER duplicated from retried attempt 0!
+    assert_eq!(ack_ids, vec![Some("req-attempt-1".to_owned())]);
+}

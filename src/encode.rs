@@ -33,7 +33,7 @@ use oms_contracts::{
     ReplayMode, ToolDescriptor, ToolOutcome, ToolResultBlock, TurnId,
 };
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 
 /// Optional resolver for frozen [`InjectionReceipt`] payloads stored outside `messages`.
 pub trait ContributionResolver: Send + Sync {
@@ -384,18 +384,20 @@ fn push_or_merge_user_message(wire_messages: &mut Vec<Value>, mut content: Vec<V
 fn build_additional_model_request_fields(
     thinking: Option<&BedrockThinkingConfig>,
     prefix_mismatch: Option<BedrockPrefixMismatchBehavior>,
+    supports_output_config_effort: bool,
 ) -> (Option<Value>, bool) {
     let Some(thinking) = thinking else {
         return (None, false);
     };
     match thinking {
-        BedrockThinkingConfig::Disabled => (
-            Some(json!({
-                "thinking": { "type": "disabled" },
-                "output_config": { "effort": "low" }
-            })),
-            false,
-        ),
+        BedrockThinkingConfig::Disabled => {
+            let mut fields = Map::new();
+            fields.insert("thinking".to_owned(), json!({ "type": "disabled" }));
+            if supports_output_config_effort {
+                fields.insert("output_config".to_owned(), json!({ "effort": "low" }));
+            }
+            (Some(Value::Object(fields)), false)
+        }
         BedrockThinkingConfig::Enabled {
             budget_tokens,
             display,
@@ -639,10 +641,11 @@ pub fn encode_converse_request_with_options(
                 let mut content = Vec::new();
                 last_assistant_call_order.clear();
 
-                // Replay verbatim signed/redacted reasoning blocks from durable ReplayAttachment.
-                // Per block_index: when dual-form reasoning produced both redactedContent and
-                // summary text on the same block, prefer canonical `redactedContent` exclusively.
-                let mut replayed_from_attachment = false;
+                // Build ordered per-block_index canonical wire reasoning payloads from
+                // durable ReplayAttachments (preferring canonical `redactedContent` over
+                // any sibling summary on the same block_index).
+                let mut att_redacted: VecDeque<Value> = VecDeque::new();
+                let mut att_signed: VecDeque<Value> = VecDeque::new();
                 if let Some(by_idx) = signed_by_turn.remove(&msg.turn_id) {
                     for (_b_idx, kinds) in by_idx {
                         let has_redacted = kinds.iter().any(|k| {
@@ -653,8 +656,7 @@ pub fn encode_converse_request_with_options(
                                 BedrockReasoningBlockKind::Redacted { redacted_content }
                                     if !redacted_content.is_empty() =>
                                 {
-                                    replayed_from_attachment = true;
-                                    content.push(json!({
+                                    att_redacted.push_back(json!({
                                         "reasoningContent": {
                                             "redactedContent": redacted_content
                                         }
@@ -663,8 +665,7 @@ pub fn encode_converse_request_with_options(
                                 BedrockReasoningBlockKind::SignedText { text, signature }
                                     if !has_redacted =>
                                 {
-                                    replayed_from_attachment = true;
-                                    content.push(json!({
+                                    att_signed.push_back(json!({
                                         "reasoningContent": {
                                             "reasoningText": {
                                                 "text": text,
@@ -679,11 +680,32 @@ pub fn encode_converse_request_with_options(
                     }
                 }
 
+                // Walk `msg.content` in original order so interleaved reasoning, text,
+                // and toolUse blocks preserve their exact stream sequence.
+                let mut skip_next_unsigned_reasoning_sibling = false;
                 for block in &msg.content {
                     match block {
+                        ContentBlock::Redacted { reason, .. }
+                            if reason == "bedrock_redacted_reasoning" =>
+                        {
+                            if let Some(redacted_wire) = att_redacted.pop_front() {
+                                content.push(redacted_wire);
+                                // Suppress any immediately following unsigned summary sibling
+                                // emitted on the same dual-form contentBlockIndex.
+                                skip_next_unsigned_reasoning_sibling = true;
+                            }
+                        }
                         ContentBlock::Reasoning { text, signature } => {
-                            if replayed_from_attachment {
-                                // Already replayed verbatim from ReplayAttachment without mutation.
+                            let is_unsigned =
+                                signature.as_deref().map(str::is_empty).unwrap_or(true);
+                            if skip_next_unsigned_reasoning_sibling && is_unsigned {
+                                skip_next_unsigned_reasoning_sibling = false;
+                                continue;
+                            }
+                            skip_next_unsigned_reasoning_sibling = false;
+
+                            if let Some(signed_wire) = att_signed.pop_front() {
+                                content.push(signed_wire);
                                 continue;
                             }
                             if let Some(sig) = signature {
@@ -706,11 +728,13 @@ pub fn encode_converse_request_with_options(
                             }
                         }
                         ContentBlock::Text { text } => {
+                            skip_next_unsigned_reasoning_sibling = false;
                             if !text.trim().is_empty() {
                                 content.push(json!({ "text": text }));
                             }
                         }
                         ContentBlock::ToolCall(spec) => {
+                            skip_next_unsigned_reasoning_sibling = false;
                             if spec.execution_owner != ExecutionOwner::Host {
                                 continue;
                             }
@@ -734,8 +758,22 @@ pub fn encode_converse_request_with_options(
                                 }
                             }));
                         }
-                        _ => {}
+                        _ => {
+                            skip_next_unsigned_reasoning_sibling = false;
+                        }
                     }
+                }
+
+                // Fallback for plans whose `msg.content` stripped reasoning/redacted blocks
+                // while retaining the durable ReplayAttachment: prepend any unconsumed records.
+                if !att_redacted.is_empty() || !att_signed.is_empty() {
+                    let mut prefix = Vec::with_capacity(
+                        att_redacted.len() + att_signed.len() + content.len(),
+                    );
+                    prefix.extend(att_signed);
+                    prefix.extend(att_redacted);
+                    prefix.extend(content);
+                    content = prefix;
                 }
 
                 if !content.is_empty() {
@@ -922,6 +960,7 @@ pub fn encode_converse_request_with_options(
     let (extra_fields, thinking_prefix_binding_active) = build_additional_model_request_fields(
         effective_thinking.as_ref(),
         config.prefix_mismatch_behavior,
+        config.supports_output_config_effort,
     );
     if let Some(extra) = extra_fields {
         root.insert("additionalModelRequestFields".to_owned(), extra);

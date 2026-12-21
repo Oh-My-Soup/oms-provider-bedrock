@@ -21,7 +21,7 @@ use oms_contracts::{
     CapabilityEpoch, HttpBrokerRequest, HttpBrokerResponse, LeaseEpoch, PolicyEpoch,
     RedirectPolicy, SecretHandleId,
 };
-use oms_sdk::{HttpCredentialBroker, SdkError};
+use oms_sdk::{HttpBrokerStreamResponse, HttpCredentialBroker, SdkError};
 use oms_security_runtime::{
     canonical_origin, parse_canonical_origin, LiveEpochFence, ProtectedSecret,
     ScopedHttpCredentialBroker,
@@ -565,6 +565,27 @@ pub trait AwsSigningBroker: Send + Sync {
         req: AwsSignedHttpRequest,
     ) -> Result<HttpBrokerResponse, SdkError>;
 
+    /// Sign and execute an outbound AWS request returning incremental body chunks.
+    ///
+    /// Default implementation delegates to [`Self::sign_and_execute`] for backwards compatibility.
+    async fn sign_and_execute_stream(
+        &self,
+        req: AwsSignedHttpRequest,
+    ) -> Result<HttpBrokerStreamResponse, SdkError> {
+        let resp = self.sign_and_execute(req).await?;
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        if !resp.body.is_empty() {
+            let _ = tx.send(Ok(resp.body)).await;
+        }
+        Ok(HttpBrokerStreamResponse {
+            status: resp.status,
+            headers: resp.headers,
+            final_url: resp.final_url,
+            redirect_count: resp.redirect_count,
+            chunks: rx,
+        })
+    }
+
     /// Optionally invalidate cached dynamic AWS credentials (e.g., on HTTP 401/403).
     /// Returns `true` when cached dynamic credentials were evicted and retrying once
     /// with refreshed credentials is warranted; static brokers return `false`.
@@ -867,14 +888,10 @@ impl ScopedAwsCredentialBroker {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.get(handle).cloned()
     }
-}
-
-#[async_trait]
-impl AwsSigningBroker for ScopedAwsCredentialBroker {
-    async fn sign_and_execute(
+    fn prepare_signed_broker_request(
         &self,
         req: AwsSignedHttpRequest,
-    ) -> Result<HttpBrokerResponse, SdkError> {
+    ) -> Result<HttpBrokerRequest, SdkError> {
         // 1. Validate live epoch fence BEFORE any URL parsing or signing.
         self.epochs
             .validate(req.lease_epoch, req.policy_epoch, req.capability_epoch)?;
@@ -961,7 +978,7 @@ impl AwsSigningBroker for ScopedAwsCredentialBroker {
             wire_headers.insert("x-amz-security-token".to_owned(), token);
         }
 
-        let broker_req = HttpBrokerRequest {
+        Ok(HttpBrokerRequest {
             method: req.method,
             url: req.url,
             headers: wire_headers,
@@ -974,21 +991,45 @@ impl AwsSigningBroker for ScopedAwsCredentialBroker {
             lease_epoch: req.lease_epoch,
             policy_epoch: req.policy_epoch,
             capability_epoch: req.capability_epoch,
-        };
+        })
+    }
 
+    fn scrub_sdk_error(&self, err: SdkError) -> SdkError {
+        match err {
+            SdkError::CapabilityDenied(m) => {
+                SdkError::CapabilityDenied(self.scrub_diagnostic(&m))
+            }
+            SdkError::StaleEpoch(m) => SdkError::StaleEpoch(self.scrub_diagnostic(&m)),
+            SdkError::InvalidArgument(m) => {
+                SdkError::InvalidArgument(self.scrub_diagnostic(&m))
+            }
+            SdkError::Internal(m) => SdkError::Internal(self.scrub_diagnostic(&m)),
+            other => other,
+        }
+    }
+}
+
+#[async_trait]
+impl AwsSigningBroker for ScopedAwsCredentialBroker {
+    async fn sign_and_execute(
+        &self,
+        req: AwsSignedHttpRequest,
+    ) -> Result<HttpBrokerResponse, SdkError> {
+        let broker_req = self.prepare_signed_broker_request(req)?;
         self.http_broker
             .execute_http(broker_req)
             .await
-            .map_err(|err| match err {
-                SdkError::CapabilityDenied(m) => {
-                    SdkError::CapabilityDenied(self.scrub_diagnostic(&m))
-                }
-                SdkError::StaleEpoch(m) => SdkError::StaleEpoch(self.scrub_diagnostic(&m)),
-                SdkError::InvalidArgument(m) => {
-                    SdkError::InvalidArgument(self.scrub_diagnostic(&m))
-                }
-                SdkError::Internal(m) => SdkError::Internal(self.scrub_diagnostic(&m)),
-                other => other,
-            })
+            .map_err(|err| self.scrub_sdk_error(err))
+    }
+
+    async fn sign_and_execute_stream(
+        &self,
+        req: AwsSignedHttpRequest,
+    ) -> Result<HttpBrokerStreamResponse, SdkError> {
+        let broker_req = self.prepare_signed_broker_request(req)?;
+        self.http_broker
+            .execute_http_stream(broker_req)
+            .await
+            .map_err(|err| self.scrub_sdk_error(err))
     }
 }

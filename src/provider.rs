@@ -19,18 +19,18 @@ use crate::encode::{
     EncodeOptions, EncodedConverseRequest, ImageBlobResolver,
 };
 use crate::error::{is_retryable_status, BedrockError};
-use crate::parse::{parse_converse_stream_chunks_tracked, ParseContext, ParseOptions};
+use crate::parse::{parse_converse_stream_receiver, ParseContext, ParseOptions};
 use crate::replay::{InMemoryReplayPayloadStore, ReplayPayloadStore};
 use crate::sigv4::{
     scrub_aws_secrets_in_text, AwsSignedHttpRequest, AwsSigningBroker, BEDROCK_SERVICE_NAME,
 };
 use async_trait::async_trait;
 use oms_contracts::{
-    ContentBlock, ExecutionOwner, HttpBrokerRequest, HttpBrokerResponse, LogicalCallId,
-    MessageRole, ProjectionConstraints, ProviderEvent, ProviderRequestPlan, ProviderTurnResult,
-    ReplayMode, SpanRange,
+    ContentBlock, ExecutionOwner, HttpBrokerRequest, LogicalCallId, MessageRole,
+    ProjectionConstraints, ProviderEvent, ProviderRequestPlan, ProviderTurnResult, ReplayMode,
+    SpanRange,
 };
-use oms_sdk::{HttpCredentialBroker, Provider, SdkError};
+use oms_sdk::{HttpBrokerStreamResponse, HttpCredentialBroker, Provider, SdkError};
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -204,22 +204,22 @@ impl BedrockConverseProvider {
         })
     }
 
-    async fn execute_encoded(
+    async fn execute_encoded_stream(
         &self,
         encoded: &EncodedConverseRequest,
-    ) -> Result<HttpBrokerResponse, BedrockError> {
+    ) -> Result<HttpBrokerStreamResponse, BedrockError> {
         match &self.broker {
             TransportBroker::SigV4(aws_broker) => {
                 let req = self.build_sigv4_request(encoded)?;
                 aws_broker
-                    .sign_and_execute(req)
+                    .sign_and_execute_stream(req)
                     .await
                     .map_err(BedrockError::Broker)
             }
             TransportBroker::Bearer(http_broker) => {
                 let req = self.build_bearer_http_request(encoded)?;
                 http_broker
-                    .execute_http(req)
+                    .execute_http_stream(req)
                     .await
                     .map_err(BedrockError::Broker)
             }
@@ -446,20 +446,30 @@ impl BedrockConverseProvider {
         let mut transient_retries = 0u32;
 
         loop {
-            let http_resp = self.execute_encoded(&encoded).await?;
+            let mut http_stream = self.execute_encoded_stream(&encoded).await?;
 
-            if !(200..300).contains(&http_resp.status) {
-                let (provider_code, raw_excerpt) = parse_http_error_excerpt(&http_resp.body);
+            if !(200..300).contains(&http_stream.status) {
+                let mut err_body = Vec::new();
+                while let Some(chunk_res) = http_stream.chunks.recv().await {
+                    if let Ok(chunk) = chunk_res {
+                        let remaining = 64 * 1024usize.saturating_sub(err_body.len());
+                        if remaining == 0 {
+                            break;
+                        }
+                        err_body.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+                    }
+                }
+                let (provider_code, raw_excerpt) = parse_http_error_excerpt(&err_body);
                 let body_excerpt = scrub_aws_secrets_in_text(&raw_excerpt);
                 let err = BedrockError::HttpStatus {
-                    status: http_resp.status,
+                    status: http_stream.status,
                     provider_code,
                     body_excerpt,
-                    retryable: is_retryable_status(http_resp.status),
+                    retryable: is_retryable_status(http_stream.status),
                 };
 
                 // 1. Dynamic AWS credential refresh on 401/403 (single transparent retry).
-                if matches!(http_resp.status, 401 | 403) && !auth_refreshed {
+                if matches!(http_stream.status, 401 | 403) && !auth_refreshed {
                     if let TransportBroker::SigV4(ref aws_broker) = self.broker {
                         if aws_broker
                             .invalidate_credentials(
@@ -494,7 +504,7 @@ impl BedrockConverseProvider {
                 // 3. Transient retryable HTTP status with Retry-After / bounded backoff.
                 if err.is_retryable() && transient_retries < self.config.max_retries {
                     let delay = compute_retry_delay_ms(
-                        &http_resp.headers,
+                        &http_stream.headers,
                         self.config.retry_base_delay_ms,
                         transient_retries,
                     );
@@ -508,10 +518,10 @@ impl BedrockConverseProvider {
                 return Err(err);
             }
 
-            let response_id = http_resp
+            let response_id = http_stream
                 .headers
                 .get("x-amzn-requestid")
-                .or_else(|| http_resp.headers.get("x-amzn-request-id"))
+                .or_else(|| http_stream.headers.get("x-amzn-request-id"))
                 .cloned();
 
             let parse_ctx = ParseContext {
@@ -523,26 +533,26 @@ impl BedrockConverseProvider {
                 response_id,
             };
 
-            let mut emitted_any_delta = false;
-            match parse_converse_stream_chunks_tracked(
-                std::iter::once(http_resp.body.as_slice()),
+            let mut emitted_any_observable = false;
+            match parse_converse_stream_receiver(
+                http_stream.chunks,
                 &parse_ctx,
                 &parse_options,
                 &self.logical_call_ids,
                 Some(self.replay_store.as_ref()),
                 &event_tx,
-                &mut emitted_any_delta,
+                &mut emitted_any_observable,
             )
             .await
             {
                 Ok(outcome) => return Ok(outcome.turn_result),
                 Err(err)
-                    if !emitted_any_delta
+                    if !emitted_any_observable
                         && err.is_retryable()
                         && transient_retries < self.config.max_retries =>
                 {
                     let delay = compute_retry_delay_ms(
-                        &http_resp.headers,
+                        &http_stream.headers,
                         self.config.retry_base_delay_ms,
                         transient_retries,
                     );

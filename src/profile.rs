@@ -346,18 +346,35 @@ pub fn resolve_aws_region(explicit_region: Option<&str>, explicit_profile: Optio
     resolve_aws_region_with_env(explicit_region, explicit_profile, &ProcessAwsEnv)
 }
 
-/// Probe whether the selected AWS shared profile terminates in a usable credential source.
+/// Options aligning [`has_configured_aws_profile_with_options`] with
+/// [`crate::credentials::AwsCredentialChainOptions`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AwsProfileProbeOptions {
+    /// Whether `credential_process` counts as a usable credential source.
+    /// Defaults to `false`, matching [`crate::credentials::AwsCredentialChainOptions::default`].
+    pub allow_credential_process: bool,
+}
+
+impl AwsProfileProbeOptions {
+    pub const fn with_allow_credential_process(mut self, allow: bool) -> Self {
+        self.allow_credential_process = allow;
+        self
+    }
+}
+
+/// Probe whether the selected AWS shared profile terminates in a usable credential source
+/// using explicit [`AwsProfileProbeOptions`] and [`AwsEnv`].
 ///
-/// Mirrors [`crate::credentials::AwsCredentialChain`]'s per-profile dispatch:
+/// Mirrors [`crate::credentials::AwsCredentialChain`]'s exact per-profile dispatch:
+/// - `role_arn` chaining: rejects `mfa_serial` FIRST (matching non-interactive resolver),
+///   then checks `web_identity_token_file`, `credential_source`, or cycle-guarded `source_profile`.
 /// - Static keys (`aws_access_key_id` + `aws_secret_access_key`)
-/// - `credential_process`
 /// - Legacy SSO (`sso_start_url` + `sso_region` + `sso_account_id` + `sso_role_name`)
-/// - Modern SSO session (`sso_session` -> `[sso-session <name>]`)
-/// - `role_arn` chaining (`web_identity_token_file`, `credential_source`, or cycle-guarded
-///   recursive `source_profile`). MFA-gated roles (`mfa_serial`) return `false` because
-///   non-interactive credential resolution cannot prompt for an MFA token.
-pub fn has_configured_aws_profile_with_env(
+///   or modern SSO (`sso_session` -> `[sso-session <name>]`)
+/// - `credential_process` ONLY when `options.allow_credential_process == true`.
+pub fn has_configured_aws_profile_with_options(
     explicit_profile: Option<&str>,
+    options: AwsProfileProbeOptions,
     env: &dyn AwsEnv,
 ) -> bool {
     let loaded = load_aws_profile_with_env(explicit_profile, env);
@@ -366,8 +383,22 @@ pub fn has_configured_aws_profile_with_env(
         &loaded.profile_name,
         loaded.credentials_ini.as_ref(),
         loaded.config_ini.as_ref(),
+        options,
         env,
         &mut seen,
+    )
+}
+
+/// Probe whether the selected AWS shared profile terminates in a usable credential source
+/// (with default probe options: `allow_credential_process = false`).
+pub fn has_configured_aws_profile_with_env(
+    explicit_profile: Option<&str>,
+    env: &dyn AwsEnv,
+) -> bool {
+    has_configured_aws_profile_with_options(
+        explicit_profile,
+        AwsProfileProbeOptions::default(),
+        env,
     )
 }
 
@@ -384,6 +415,7 @@ fn profile_has_credential_source(
     profile: &str,
     credentials_ini: Option<&AwsIniFile>,
     config_ini: Option<&AwsIniFile>,
+    options: AwsProfileProbeOptions,
     env: &dyn AwsEnv,
     seen: &mut HashSet<String>,
 ) -> bool {
@@ -400,11 +432,12 @@ fn profile_has_credential_source(
     }
 
     if non_empty_field(&merged, "role_arn").is_some() {
-        if non_empty_field(&merged, "web_identity_token_file").is_some() {
-            return true;
-        }
+        // Match AwsCredentialChain::resolve_profile_entry: reject mfa_serial BEFORE web_identity_token_file.
         if non_empty_field(&merged, "mfa_serial").is_some() {
             return false;
+        }
+        if non_empty_field(&merged, "web_identity_token_file").is_some() {
+            return true;
         }
         if let Some(src) = non_empty_field(&merged, "credential_source") {
             return match src {
@@ -431,6 +464,7 @@ fn profile_has_credential_source(
                 source_profile,
                 credentials_ini,
                 config_ini,
+                options,
                 env,
                 seen,
             );
@@ -444,29 +478,28 @@ fn profile_has_credential_source(
         return true;
     }
 
-    if non_empty_field(&merged, "credential_process").is_some() {
-        return true;
+    if let (Some(_), Some(_)) = (
+        non_empty_field(&merged, "sso_account_id"),
+        non_empty_field(&merged, "sso_role_name"),
+    ) {
+        if non_empty_field(&merged, "sso_start_url").is_some()
+            && non_empty_field(&merged, "sso_region").is_some()
+        {
+            return true;
+        }
+
+        if let Some(session_name) = non_empty_field(&merged, "sso_session") {
+            let session_key = format!("sso-session:{session_name}");
+            if let Some(session) = config_ini.and_then(|ini| ini.get(&session_key)) {
+                return non_empty_field(session, "sso_start_url").is_some()
+                    && non_empty_field(session, "sso_region").is_some();
+            }
+        }
     }
 
-    let Some(_) = non_empty_field(&merged, "sso_account_id") else {
-        return false;
-    };
-    let Some(_) = non_empty_field(&merged, "sso_role_name") else {
-        return false;
-    };
-
-    if non_empty_field(&merged, "sso_start_url").is_some()
-        && non_empty_field(&merged, "sso_region").is_some()
+    if options.allow_credential_process && non_empty_field(&merged, "credential_process").is_some()
     {
         return true;
-    }
-
-    if let Some(session_name) = non_empty_field(&merged, "sso_session") {
-        let session_key = format!("sso-session:{session_name}");
-        if let Some(session) = config_ini.and_then(|ini| ini.get(&session_key)) {
-            return non_empty_field(session, "sso_start_url").is_some()
-                && non_empty_field(session, "sso_region").is_some();
-        }
     }
 
     false

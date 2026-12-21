@@ -13,6 +13,7 @@ use oms_contracts::{
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::RwLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 use url::Url;
 
@@ -466,6 +467,11 @@ pub struct BedrockConfig {
     /// Optional Anthropic thinking prefix-binding mismatch control (`block_binding`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefix_mismatch_behavior: Option<BedrockPrefixMismatchBehavior>,
+    /// Whether the target model accepts Anthropic `output_config.effort` (Claude 4.6/4.7/Fable 5).
+    /// When `false`, `BedrockThinkingConfig::Disabled` omits `output_config` so older Claude models
+    /// (e.g. Claude 3.7 / 4.0 / 4.5) do not reject the request.
+    #[serde(default)]
+    pub supports_output_config_effort: bool,
     /// Optional Amazon Bedrock Guardrails configuration (`guardrailConfig`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guardrail: Option<BedrockGuardrailConfig>,
@@ -551,6 +557,7 @@ impl BedrockConfig {
             system_override: None,
             thinking: None,
             prefix_mismatch_behavior: None,
+            supports_output_config_effort: false,
             guardrail: None,
             request_metadata: BTreeMap::new(),
             tool_choice: None,
@@ -573,6 +580,7 @@ impl BedrockConfig {
     pub fn apply_model_capabilities(mut self, caps: &BedrockModelCapabilities) -> Self {
         self.supports_forced_tool_choice = caps.supports_forced_tool_choice;
         self.requires_tool_result_image_hoisting = caps.requires_tool_result_image_hoisting;
+        self.supports_output_config_effort = caps.supports_output_config_effort;
         if caps.supports_prompt_caching {
             self.enable_prompt_caching = true;
             self.max_cache_checkpoints = caps.max_cache_checkpoints;
@@ -580,6 +588,11 @@ impl BedrockConfig {
         if caps.supports_prefix_binding && self.prefix_mismatch_behavior.is_none() {
             self.prefix_mismatch_behavior = Some(BedrockPrefixMismatchBehavior::DropBlock);
         }
+        self
+    }
+
+    pub fn with_supports_output_config_effort(mut self, supported: bool) -> Self {
+        self.supports_output_config_effort = supported;
         self
     }
 
@@ -859,29 +872,27 @@ impl EpochProvider for StaticEpochProvider {
 }
 
 /// Thread-safe mutable epoch provider for live runtime integration.
+///
+/// Publishes coherent [`EpochSnapshot`] triples atomically via [`RwLock`] so
+/// readers never observe mixed-generation `(lease, policy, capability)` epochs.
 #[derive(Debug)]
 pub struct AtomicEpochProvider {
-    lease_epoch: AtomicU64,
-    policy_epoch: AtomicU64,
-    capability_epoch: AtomicU64,
+    snapshot: RwLock<EpochSnapshot>,
 }
 
 impl AtomicEpochProvider {
     pub const fn new(initial: EpochSnapshot) -> Self {
         Self {
-            lease_epoch: AtomicU64::new(initial.lease_epoch.as_u64()),
-            policy_epoch: AtomicU64::new(initial.policy_epoch.as_u64()),
-            capability_epoch: AtomicU64::new(initial.capability_epoch.as_u64()),
+            snapshot: RwLock::new(initial),
         }
     }
 
     pub fn set(&self, snapshot: EpochSnapshot) {
-        self.lease_epoch
-            .store(snapshot.lease_epoch.as_u64(), Ordering::Release);
-        self.policy_epoch
-            .store(snapshot.policy_epoch.as_u64(), Ordering::Release);
-        self.capability_epoch
-            .store(snapshot.capability_epoch.as_u64(), Ordering::Release);
+        let mut guard = self
+            .snapshot
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = snapshot;
     }
 }
 
@@ -893,11 +904,10 @@ impl Default for AtomicEpochProvider {
 
 impl EpochProvider for AtomicEpochProvider {
     fn current_epochs(&self) -> EpochSnapshot {
-        EpochSnapshot {
-            lease_epoch: LeaseEpoch::new(self.lease_epoch.load(Ordering::Acquire)),
-            policy_epoch: PolicyEpoch::new(self.policy_epoch.load(Ordering::Acquire)),
-            capability_epoch: CapabilityEpoch::new(self.capability_epoch.load(Ordering::Acquire)),
-        }
+        *self
+            .snapshot
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 }
 

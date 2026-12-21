@@ -347,6 +347,8 @@ pub struct BedrockModelCapabilities {
     pub supports_prefix_binding: bool,
     /// Whether `interleaved-thinking-2025-05-14` beta token is supported for fixed-budget thinking.
     pub supports_interleaved_thinking_beta: bool,
+    /// Whether Anthropic `output_config.effort` is supported (adaptive Claude 4.6/4.7/Fable 5 only).
+    pub supports_output_config_effort: bool,
     /// Whether explicit `cachePoint` blocks are supported.
     pub supports_prompt_caching: bool,
     /// Whether extended `1h` TTL on `cachePoint` is supported.
@@ -369,6 +371,7 @@ impl Default for BedrockModelCapabilities {
             default_thinking_display: None,
             supports_prefix_binding: false,
             supports_interleaved_thinking_beta: false,
+            supports_output_config_effort: false,
             supports_prompt_caching: false,
             supports_extended_cache_ttl_1h: false,
             max_cache_checkpoints: 0,
@@ -407,6 +410,7 @@ impl BedrockModelCapabilities {
                     default_thinking_display: Some(BedrockThinkingDisplay::Summarized),
                     supports_prefix_binding: true,
                     supports_interleaved_thinking_beta: false,
+                    supports_output_config_effort: true,
                     supports_prompt_caching: true,
                     supports_extended_cache_ttl_1h: true,
                     max_cache_checkpoints: 4,
@@ -422,6 +426,7 @@ impl BedrockModelCapabilities {
                     default_thinking_display: None,
                     supports_prefix_binding: true,
                     supports_interleaved_thinking_beta: false,
+                    supports_output_config_effort: true,
                     supports_prompt_caching: true,
                     supports_extended_cache_ttl_1h: true,
                     max_cache_checkpoints: 4,
@@ -437,6 +442,7 @@ impl BedrockModelCapabilities {
                     default_thinking_display: None,
                     supports_prefix_binding: false,
                     supports_interleaved_thinking_beta: true,
+                    supports_output_config_effort: false,
                     supports_prompt_caching: true,
                     supports_extended_cache_ttl_1h: true,
                     max_cache_checkpoints: 4,
@@ -446,12 +452,15 @@ impl BedrockModelCapabilities {
                 };
             }
             if is_claude_3_7 {
+                // Claude 3.7 supports fixed-budget extended thinking, but does NOT support
+                // the Claude 4 interleaved-thinking beta or adaptive `output_config.effort`.
                 return Self {
                     reasoning_api: BedrockReasoningApiKind::AnthropicFixedBudget,
                     supports_thinking_display: false,
                     default_thinking_display: None,
                     supports_prefix_binding: false,
-                    supports_interleaved_thinking_beta: true,
+                    supports_interleaved_thinking_beta: false,
+                    supports_output_config_effort: false,
                     supports_prompt_caching: true,
                     supports_extended_cache_ttl_1h: false,
                     max_cache_checkpoints: 4,
@@ -466,6 +475,7 @@ impl BedrockModelCapabilities {
                 default_thinking_display: None,
                 supports_prefix_binding: false,
                 supports_interleaved_thinking_beta: false,
+                supports_output_config_effort: false,
                 supports_prompt_caching: is_claude_3_5,
                 supports_extended_cache_ttl_1h: false,
                 max_cache_checkpoints: if is_claude_3_5 { 4 } else { 0 },
@@ -475,20 +485,26 @@ impl BedrockModelCapabilities {
             };
         }
 
-        // OpenAI GPT-5 / o-series hosted on Amazon Bedrock
+        // OpenAI GPT-5 / GPT-OSS hosted on Amazon Bedrock
         if key.starts_with("openai.") || key.contains("gpt-5") || key.contains("gpt-oss") {
+            let context_window = if key.contains("gpt-oss") {
+                128_000
+            } else {
+                256_000
+            };
             return Self {
                 reasoning_api: BedrockReasoningApiKind::OpenAiReasoningEffort,
                 supports_thinking_display: false,
                 default_thinking_display: None,
                 supports_prefix_binding: false,
                 supports_interleaved_thinking_beta: false,
+                supports_output_config_effort: false,
                 supports_prompt_caching: false,
                 supports_extended_cache_ttl_1h: false,
                 max_cache_checkpoints: 0,
                 supports_forced_tool_choice: true,
                 requires_tool_result_image_hoisting: true,
-                default_context_window: 256_000,
+                default_context_window: context_window,
             };
         }
 
@@ -500,6 +516,7 @@ impl BedrockModelCapabilities {
                 default_thinking_display: None,
                 supports_prefix_binding: false,
                 supports_interleaved_thinking_beta: false,
+                supports_output_config_effort: false,
                 supports_prompt_caching: true,
                 supports_extended_cache_ttl_1h: false,
                 max_cache_checkpoints: 2,
@@ -509,20 +526,26 @@ impl BedrockModelCapabilities {
             };
         }
 
-        // Amazon Nova family
+        // Amazon Nova family (Nova Micro = 128K; Lite/Pro/Premier/Nova 2 = 300K)
         if key.contains("amazon.nova") || key.contains("nova-") {
+            let context_window = if key.contains("nova-micro") {
+                128_000
+            } else {
+                300_000
+            };
             return Self {
                 reasoning_api: BedrockReasoningApiKind::AmazonNovaTextOnly,
                 supports_thinking_display: false,
                 default_thinking_display: None,
                 supports_prefix_binding: false,
                 supports_interleaved_thinking_beta: false,
+                supports_output_config_effort: false,
                 supports_prompt_caching: true,
                 supports_extended_cache_ttl_1h: false,
                 max_cache_checkpoints: 2,
                 supports_forced_tool_choice: true,
                 requires_tool_result_image_hoisting: true,
-                default_context_window: 300_000,
+                default_context_window: context_window,
             };
         }
 
@@ -534,6 +557,7 @@ impl BedrockModelCapabilities {
                 default_thinking_display: None,
                 supports_prefix_binding: false,
                 supports_interleaved_thinking_beta: false,
+                supports_output_config_effort: false,
                 supports_prompt_caching: false,
                 supports_extended_cache_ttl_1h: false,
                 max_cache_checkpoints: 0,
@@ -550,6 +574,7 @@ impl BedrockModelCapabilities {
             default_thinking_display: None,
             supports_prefix_binding: false,
             supports_interleaved_thinking_beta: false,
+            supports_output_config_effort: false,
             supports_prompt_caching: false,
             supports_extended_cache_ttl_1h: false,
             max_cache_checkpoints: 0,

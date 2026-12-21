@@ -38,7 +38,7 @@ use crate::sigv4::{
 };
 use async_trait::async_trait;
 use oms_contracts::{HttpBrokerRequest, HttpBrokerResponse, SecretHandleId};
-use oms_sdk::{HttpCredentialBroker, SdkError};
+use oms_sdk::{HttpBrokerStreamResponse, HttpCredentialBroker, SdkError};
 use oms_security_runtime::{
     canonical_origin, parse_canonical_origin, LiveEpochFence, ProtectedSecret,
     ScopedHttpCredentialBroker,
@@ -51,8 +51,9 @@ use std::future::Future;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::Mutex;
 use url::Url;
 
@@ -298,10 +299,13 @@ struct CacheKey {
     profile: String,
     region: String,
     load_shared_config: bool,
+    /// Distinguishes explicit profile selection (`resolve(Some("dev"), ...)`) from ambient
+    /// resolution (`resolve(None, ...)`) so differing env-vs-profile precedence never collides.
+    explicit_profile: bool,
 }
 
 /// Thread-safe, single-flight, 5-tier AWS credential resolver with proactive expiration
-/// skew refresh and explicit cache invalidation.
+/// skew refresh, generation-fenced cache invalidation, and per-SSO-cache-file serialization.
 pub struct AwsCredentialChain {
     env: Arc<dyn AwsEnv>,
     transport: Arc<dyn AwsHttpTransport>,
@@ -309,6 +313,8 @@ pub struct AwsCredentialChain {
     options: AwsCredentialChainOptions,
     cache: Arc<Mutex<HashMap<CacheKey, ResolvedAwsCredentials>>>,
     locks: Arc<Mutex<HashMap<CacheKey, Arc<Mutex<()>>>>>,
+    sso_locks: Arc<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>>,
+    generation: Arc<AtomicU64>,
 }
 
 impl fmt::Debug for AwsCredentialChain {
@@ -346,6 +352,8 @@ impl AwsCredentialChain {
             options,
             cache: Arc::new(Mutex::new(HashMap::new())),
             locks: Arc::new(Mutex::new(HashMap::new())),
+            sso_locks: Arc::new(Mutex::new(HashMap::new())),
+            generation: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -357,20 +365,23 @@ impl AwsCredentialChain {
     }
 
     /// Resolve AWS credentials via the full 5-tier AWS precedence chain with per-key
-    /// single-flight coalescing and expiration-aware caching.
+    /// single-flight coalescing, generation-fenced caching, and expiration-aware refresh.
     pub async fn resolve(
         &self,
         explicit_profile: Option<&str>,
         explicit_region: Option<&str>,
     ) -> Result<ResolvedAwsCredentials, BedrockError> {
-        let profile = resolve_aws_profile_with_env(explicit_profile, self.env.as_ref());
-        let region = resolve_aws_region_with_env(explicit_region, explicit_profile, self.env.as_ref());
+        let normalized_explicit = explicit_profile.map(str::trim).filter(|s| !s.is_empty());
+        let profile = resolve_aws_profile_with_env(normalized_explicit, self.env.as_ref());
+        let region =
+            resolve_aws_region_with_env(explicit_region, normalized_explicit, self.env.as_ref());
         let load_shared_config =
-            should_load_aws_shared_config_with_env(explicit_profile, self.env.as_ref());
+            should_load_aws_shared_config_with_env(normalized_explicit, self.env.as_ref());
         let key = CacheKey {
             profile: profile.clone(),
             region: region.clone(),
             load_shared_config,
+            explicit_profile: normalized_explicit.is_some(),
         };
 
         // Fast-path cache check.
@@ -384,7 +395,7 @@ impl AwsCredentialChain {
             }
         }
 
-        // Single-flight lock per `(profile, region, load_shared_config)`.
+        // Single-flight lock per `(profile, region, load_shared_config, explicit_profile)`.
         let key_lock = {
             let mut locks_guard = self.locks.lock().await;
             locks_guard
@@ -405,22 +416,32 @@ impl AwsCredentialChain {
             }
         }
 
+        // Snapshot invalidation generation BEFORE network/disk resolution so an invalidation
+        // that happens concurrently cannot be overwritten by an obsolete in-flight result.
+        let start_generation = self.generation.load(Ordering::Acquire);
+
         let resolved = self
-            .resolve_fresh(explicit_profile, &profile, &region)
+            .resolve_fresh(normalized_explicit, &profile, &region)
             .await?;
 
         let now_after = self.clock.now_unix_ms();
-        if self.is_fresh(&resolved, now_after) {
+        if self.is_fresh(&resolved, now_after)
+            && self.generation.load(Ordering::Acquire) == start_generation
+        {
             let mut guard = self.cache.lock().await;
-            guard.insert(key, resolved.clone());
+            if self.generation.load(Ordering::Acquire) == start_generation {
+                guard.insert(key, resolved.clone());
+            }
         }
         Ok(resolved)
     }
 
-    /// Invalidate cached credentials matching `(profile, region)` (or all entries if `None`).
+    /// Invalidate cached credentials matching `(profile, region)` (or all entries if `None`)
+    /// and bump the invalidation generation so in-flight resolutions cannot repopulate stale entries.
     /// Returns `true` if at least one cached credential entry was removed.
     pub async fn invalidate(&self, profile: Option<&str>, region: Option<&str>) -> bool {
         let mut guard = self.cache.lock().await;
+        self.generation.fetch_add(1, Ordering::AcqRel);
         let before = guard.len();
         guard.retain(|k, _| {
             let profile_matches = profile.map(|p| k.profile == p).unwrap_or(true);
@@ -765,131 +786,149 @@ impl AwsCredentialChain {
         let hash_hex = sha1_hex(cache_key_seed.as_bytes());
         let cache_file = paths.sso_cache_dir.join(format!("{hash_hex}.json"));
 
-        let raw = std::fs::read_to_string(&cache_file).map_err(|e| {
-            BedrockError::CredentialResolution(format!(
-                "AWS SSO cache file `{}` missing or unreadable for profile `{profile}` ({e}); run `aws sso login --profile {profile}`",
-                cache_file.display()
-            ))
-        })?;
-        let mut token_doc: Value = serde_json::from_str(&raw).map_err(|e| {
-            BedrockError::CredentialResolution(format!(
-                "invalid JSON in AWS SSO cache `{}`: {e}",
-                cache_file.display()
-            ))
-        })?;
+        // Serialize SSO cache reads and OIDC token refreshes by cache file identity so
+        // multiple profiles/regions sharing one SSO session never race on rotated refresh tokens.
+        let sso_lock = {
+            let mut map = self.sso_locks.lock().await;
+            map.entry(cache_file.clone())
+                .or_insert_with(|| Arc::new(Mutex::new(())))
+                .clone()
+        };
 
-        let now_ms = self.clock.now_unix_ms();
-        let expires_ms = token_doc
-            .get("expiresAt")
-            .and_then(Value::as_str)
-            .and_then(parse_iso8601_utc_ms)
-            .unwrap_or(0);
-        let mut access_token = token_doc
-            .get("accessToken")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned)
-            .filter(|s| !s.is_empty());
+        let bearer = {
+            let _sso_guard = sso_lock.lock().await;
 
-        let needs_refresh = access_token.is_none()
-            || expires_ms <= now_ms.saturating_add(self.options.expiry_skew_ms);
+            // Always reread from disk after acquiring the per-cache-file lock so a waiter
+            // sees any freshly persisted accessToken / refreshToken written by another profile.
+            let raw = std::fs::read_to_string(&cache_file).map_err(|e| {
+                BedrockError::CredentialResolution(format!(
+                    "AWS SSO cache file `{}` missing or unreadable for profile `{profile}` ({e}); run `aws sso login --profile {profile}`",
+                    cache_file.display()
+                ))
+            })?;
+            let mut token_doc: Value = serde_json::from_str(&raw).map_err(|e| {
+                BedrockError::CredentialResolution(format!(
+                    "invalid JSON in AWS SSO cache `{}`: {e}",
+                    cache_file.display()
+                ))
+            })?;
 
-        if needs_refresh {
-            let refresh_token = token_doc
-                .get("refreshToken")
+            let now_ms = self.clock.now_unix_ms();
+            let expires_ms = token_doc
+                .get("expiresAt")
                 .and_then(Value::as_str)
-                .filter(|s| !s.is_empty());
-            let client_id = token_doc
-                .get("clientId")
+                .and_then(parse_iso8601_utc_ms)
+                .unwrap_or(0);
+            let mut access_token = token_doc
+                .get("accessToken")
                 .and_then(Value::as_str)
-                .filter(|s| !s.is_empty());
-            let client_secret = token_doc
-                .get("clientSecret")
-                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
                 .filter(|s| !s.is_empty());
 
-            if let (Some(rt), Some(cid), Some(csec)) = (refresh_token, client_id, client_secret) {
-                let oidc_url = format!("https://oidc.{sso_region}.amazonaws.com/token");
-                let oidc_body = serde_json::to_vec(&json!({
-                    "grantType": "refresh_token",
-                    "clientId": cid,
-                    "clientSecret": csec,
-                    "refreshToken": rt,
-                }))
-                .map_err(|e| BedrockError::Json(e.to_string()))?;
+            let needs_refresh = access_token.is_none()
+                || expires_ms <= now_ms.saturating_add(self.options.expiry_skew_ms);
 
-                let mut headers = BTreeMap::new();
-                headers.insert("content-type".to_owned(), "application/json".to_owned());
-                let resp = self
-                    .transport
-                    .send(AwsHttpRequest {
-                        method: "POST".to_owned(),
-                        url: oidc_url,
-                        headers,
-                        body: oidc_body,
-                        timeout_ms: self.options.sts_timeout_ms,
-                    })
-                    .await?;
-                if !(200..300).contains(&resp.status) {
-                    let excerpt = scrub_aws_secrets_in_text(&String::from_utf8_lossy(&resp.body));
-                    return Err(BedrockError::CredentialResolution(format!(
-                        "AWS SSO OIDC token refresh failed (HTTP {}) for profile `{profile}`: {}; run `aws sso login --profile {profile}`",
-                        resp.status,
-                        excerpt.trim()
-                    )));
-                }
-                let refreshed: Value = serde_json::from_slice(&resp.body).map_err(|e| {
-                    BedrockError::CredentialResolution(format!(
-                        "invalid JSON from AWS SSO OIDC refresh: {e}"
-                    ))
-                })?;
-                let new_access = refreshed
-                    .get("accessToken")
+            if needs_refresh {
+                let refresh_token = token_doc
+                    .get("refreshToken")
                     .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| {
-                        BedrockError::CredentialResolution(
-                            "AWS SSO OIDC refresh response missing `accessToken`".to_owned(),
-                        )
-                    })?
-                    .to_owned();
-                let expires_in_secs = refreshed
-                    .get("expiresIn")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(3_600);
-                let new_expires_ms = self
-                    .clock
-                    .now_unix_ms()
-                    .saturating_add(expires_in_secs.saturating_mul(1_000));
-                let new_expires_iso = format_iso8601_utc(new_expires_ms / 1_000);
+                    .filter(|s| !s.is_empty());
+                let client_id = token_doc
+                    .get("clientId")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty());
+                let client_secret = token_doc
+                    .get("clientSecret")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty());
 
-                if let Some(obj) = token_doc.as_object_mut() {
-                    obj.insert("accessToken".to_owned(), Value::String(new_access.clone()));
-                    obj.insert("expiresAt".to_owned(), Value::String(new_expires_iso));
-                    if let Some(new_rt) = refreshed
-                        .get("refreshToken")
+                if let (Some(rt), Some(cid), Some(csec)) = (refresh_token, client_id, client_secret)
+                {
+                    let oidc_url = format!("https://oidc.{sso_region}.amazonaws.com/token");
+                    let oidc_body = serde_json::to_vec(&json!({
+                        "grantType": "refresh_token",
+                        "clientId": cid,
+                        "clientSecret": csec,
+                        "refreshToken": rt,
+                    }))
+                    .map_err(|e| BedrockError::Json(e.to_string()))?;
+
+                    let mut headers = BTreeMap::new();
+                    headers.insert("content-type".to_owned(), "application/json".to_owned());
+                    let resp = self
+                        .transport
+                        .send(AwsHttpRequest {
+                            method: "POST".to_owned(),
+                            url: oidc_url,
+                            headers,
+                            body: oidc_body,
+                            timeout_ms: self.options.sts_timeout_ms,
+                        })
+                        .await?;
+                    if !(200..300).contains(&resp.status) {
+                        let excerpt =
+                            scrub_aws_secrets_in_text(&String::from_utf8_lossy(&resp.body));
+                        return Err(BedrockError::CredentialResolution(format!(
+                            "AWS SSO OIDC token refresh failed (HTTP {}) for profile `{profile}`: {}; run `aws sso login --profile {profile}`",
+                            resp.status,
+                            excerpt.trim()
+                        )));
+                    }
+                    let refreshed: Value = serde_json::from_slice(&resp.body).map_err(|e| {
+                        BedrockError::CredentialResolution(format!(
+                            "invalid JSON from AWS SSO OIDC refresh: {e}"
+                        ))
+                    })?;
+                    let new_access = refreshed
+                        .get("accessToken")
                         .and_then(Value::as_str)
                         .filter(|s| !s.is_empty())
-                    {
-                        obj.insert(
-                            "refreshToken".to_owned(),
-                            Value::String(new_rt.to_owned()),
-                        );
-                    }
-                }
-                let _ = write_json_atomic_0600(&cache_file, &token_doc);
-                access_token = Some(new_access);
-            } else {
-                return Err(BedrockError::CredentialResolution(format!(
-                    "AWS SSO session for profile `{profile}` has expired and has no refresh token; run `aws sso login --profile {profile}`"
-                )));
-            }
-        }
+                        .ok_or_else(|| {
+                            BedrockError::CredentialResolution(
+                                "AWS SSO OIDC refresh response missing `accessToken`".to_owned(),
+                            )
+                        })?
+                        .to_owned();
+                    let expires_in_secs = refreshed
+                        .get("expiresIn")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(3_600);
+                    let new_expires_ms = self
+                        .clock
+                        .now_unix_ms()
+                        .saturating_add(expires_in_secs.saturating_mul(1_000));
+                    let new_expires_iso = format_iso8601_utc(new_expires_ms / 1_000);
 
-        let bearer = access_token.ok_or_else(|| {
-            BedrockError::CredentialResolution(format!(
-                "AWS SSO cache for profile `{profile}` has no `accessToken`"
-            ))
-        })?;
+                    if let Some(obj) = token_doc.as_object_mut() {
+                        obj.insert("accessToken".to_owned(), Value::String(new_access.clone()));
+                        obj.insert("expiresAt".to_owned(), Value::String(new_expires_iso));
+                        if let Some(new_rt) = refreshed
+                            .get("refreshToken")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                        {
+                            obj.insert(
+                                "refreshToken".to_owned(),
+                                Value::String(new_rt.to_owned()),
+                            );
+                        }
+                    }
+                    // Propagate cache persistence failures so rotated refresh tokens are never silently dropped.
+                    write_json_atomic_0600(&cache_file, &token_doc)?;
+                    access_token = Some(new_access);
+                } else {
+                    return Err(BedrockError::CredentialResolution(format!(
+                        "AWS SSO session for profile `{profile}` has expired and has no refresh token; run `aws sso login --profile {profile}`"
+                    )));
+                }
+            }
+
+            access_token.ok_or_else(|| {
+                BedrockError::CredentialResolution(format!(
+                    "AWS SSO cache for profile `{profile}` has no `accessToken`"
+                ))
+            })?
+        };
 
         let portal_url = format!(
             "https://portal.sso.{sso_region}.amazonaws.com/federation/credentials?account_id={}&role_name={}",
@@ -1108,24 +1147,69 @@ impl AwsCredentialChain {
         cmd.stdin(std::process::Stdio::null());
         cmd.stdout(std::process::Stdio::piped());
         cmd.stderr(std::process::Stdio::piped());
+        cmd.kill_on_drop(true);
 
-        let output = tokio::time::timeout(
-            Duration::from_millis(self.options.credential_process_timeout_ms),
-            cmd.output(),
-        )
-        .await
-        .map_err(|_| {
-            BedrockError::CredentialResolution(format!(
-                "credential_process timed out after {}ms for profile `{profile}`",
-                self.options.credential_process_timeout_ms
-            ))
-        })?
-        .map_err(|e| {
+        let mut child = cmd.spawn().map_err(|e| {
             BedrockError::CredentialResolution(format!(
                 "failed executing credential_process `{}` for profile `{profile}`: {e}",
                 argv[0]
             ))
         })?;
+
+        let mut stdout_pipe = child.stdout.take();
+        let mut stderr_pipe = child.stderr.take();
+        let wait_fut = async {
+            use tokio::io::AsyncReadExt as _;
+            let read_out = async {
+                let mut buf = Vec::new();
+                if let Some(ref mut s) = stdout_pipe {
+                    s.read_to_end(&mut buf).await?;
+                }
+                Ok::<Vec<u8>, std::io::Error>(buf)
+            };
+            let read_err = async {
+                let mut buf = Vec::new();
+                if let Some(ref mut s) = stderr_pipe {
+                    s.read_to_end(&mut buf).await?;
+                }
+                Ok::<Vec<u8>, std::io::Error>(buf)
+            };
+            let (status_res, out_res, err_res) = tokio::join!(child.wait(), read_out, read_err);
+            let status = status_res?;
+            let stdout = out_res?;
+            let stderr = err_res?;
+            Ok::<std::process::Output, std::io::Error>(std::process::Output {
+                status,
+                stdout,
+                stderr,
+            })
+        };
+
+        let output = match tokio::time::timeout(
+            Duration::from_millis(self.options.credential_process_timeout_ms),
+            wait_fut,
+        )
+        .await
+        {
+            Ok(Ok(out)) => out,
+            Ok(Err(e)) => {
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                return Err(BedrockError::CredentialResolution(format!(
+                    "failed waiting on credential_process `{}` for profile `{profile}`: {e}",
+                    argv[0]
+                )));
+            }
+            Err(_) => {
+                // Explicitly kill and reap timed-out child process so overlapping processes never leak.
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                return Err(BedrockError::CredentialResolution(format!(
+                    "credential_process timed out after {}ms for profile `{profile}`",
+                    self.options.credential_process_timeout_ms
+                )));
+            }
+        };
 
         if !output.status.success() {
             let stderr = scrub_aws_secrets_in_text(&String::from_utf8_lossy(&output.stderr));
@@ -1786,15 +1870,28 @@ fn sha1_hex(bytes: &[u8]) -> String {
 }
 
 fn write_json_atomic_0600(target: &Path, value: &Value) -> Result<(), BedrockError> {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
     let parent = target.parent().unwrap_or_else(|| Path::new("."));
-    let _ = std::fs::create_dir_all(parent);
+    std::fs::create_dir_all(parent).map_err(|e| {
+        BedrockError::CredentialResolution(format!(
+            "failed creating SSO cache directory `{}`: {e}",
+            parent.display()
+        ))
+    })?;
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
     let tmp_name = format!(
-        ".{}.{}.tmp",
+        ".{}.{}.{}.{}.tmp",
         target
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("sso-cache"),
-        std::process::id()
+        std::process::id(),
+        seq,
+        nanos
     );
     let tmp_path: PathBuf = parent.join(tmp_name);
     let serialized =
@@ -1805,9 +1902,8 @@ fn write_json_atomic_0600(target: &Path, value: &Value) -> Result<(), BedrockErr
         use std::io::Write as _;
         use std::os::unix::fs::OpenOptionsExt as _;
         let mut f = std::fs::OpenOptions::new()
-            .create(true)
+            .create_new(true)
             .write(true)
-            .truncate(true)
             .mode(0o600)
             .open(&tmp_path)
             .map_err(|e| {
@@ -1816,22 +1912,24 @@ fn write_json_atomic_0600(target: &Path, value: &Value) -> Result<(), BedrockErr
                     tmp_path.display()
                 ))
             })?;
-        f.write_all(&serialized).map_err(|e| {
-            BedrockError::CredentialResolution(format!(
+        if let Err(e) = f.write_all(&serialized) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(BedrockError::CredentialResolution(format!(
                 "failed writing temp SSO cache `{}`: {e}",
                 tmp_path.display()
-            ))
-        })?;
+            )));
+        }
         let _ = f.sync_all();
     }
     #[cfg(not(unix))]
     {
-        std::fs::write(&tmp_path, &serialized).map_err(|e| {
-            BedrockError::CredentialResolution(format!(
+        if let Err(e) = std::fs::write(&tmp_path, &serialized) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(BedrockError::CredentialResolution(format!(
                 "failed writing temp SSO cache `{}`: {e}",
                 tmp_path.display()
-            ))
-        })?;
+            )));
+        }
     }
 
     std::fs::rename(&tmp_path, target).map_err(|e| {
@@ -2005,12 +2103,11 @@ fn wire_host_header(url: &Url) -> Result<String, SdkError> {
     }
 }
 
-#[async_trait]
-impl AwsSigningBroker for DynamicAwsCredentialBroker {
-    async fn sign_and_execute(
+impl DynamicAwsCredentialBroker {
+    async fn prepare_signed_broker_request(
         &self,
         req: AwsSignedHttpRequest,
-    ) -> Result<HttpBrokerResponse, SdkError> {
+    ) -> Result<(HttpBrokerRequest, AwsCredentials), SdkError> {
         self.epochs
             .validate(req.lease_epoch, req.policy_epoch, req.capability_epoch)?;
 
@@ -2111,25 +2208,46 @@ impl AwsSigningBroker for DynamicAwsCredentialBroker {
             policy_epoch: req.policy_epoch,
             capability_epoch: req.capability_epoch,
         };
+        Ok((broker_req, resolved.credentials))
+    }
 
+    fn scrub_err(creds: &AwsCredentials, err: SdkError) -> SdkError {
+        match err {
+            SdkError::CapabilityDenied(m) => {
+                SdkError::CapabilityDenied(Self::scrub_with_creds(creds, &m))
+            }
+            SdkError::StaleEpoch(m) => SdkError::StaleEpoch(Self::scrub_with_creds(creds, &m)),
+            SdkError::InvalidArgument(m) => {
+                SdkError::InvalidArgument(Self::scrub_with_creds(creds, &m))
+            }
+            SdkError::Internal(m) => SdkError::Internal(Self::scrub_with_creds(creds, &m)),
+            other => other,
+        }
+    }
+}
+
+#[async_trait]
+impl AwsSigningBroker for DynamicAwsCredentialBroker {
+    async fn sign_and_execute(
+        &self,
+        req: AwsSignedHttpRequest,
+    ) -> Result<HttpBrokerResponse, SdkError> {
+        let (broker_req, creds) = self.prepare_signed_broker_request(req).await?;
         self.http_broker
             .execute_http(broker_req)
             .await
-            .map_err(|err| match err {
-                SdkError::CapabilityDenied(m) => {
-                    SdkError::CapabilityDenied(Self::scrub_with_creds(&resolved.credentials, &m))
-                }
-                SdkError::StaleEpoch(m) => {
-                    SdkError::StaleEpoch(Self::scrub_with_creds(&resolved.credentials, &m))
-                }
-                SdkError::InvalidArgument(m) => {
-                    SdkError::InvalidArgument(Self::scrub_with_creds(&resolved.credentials, &m))
-                }
-                SdkError::Internal(m) => {
-                    SdkError::Internal(Self::scrub_with_creds(&resolved.credentials, &m))
-                }
-                other => other,
-            })
+            .map_err(|err| Self::scrub_err(&creds, err))
+    }
+
+    async fn sign_and_execute_stream(
+        &self,
+        req: AwsSignedHttpRequest,
+    ) -> Result<HttpBrokerStreamResponse, SdkError> {
+        let (broker_req, creds) = self.prepare_signed_broker_request(req).await?;
+        self.http_broker
+            .execute_http_stream(broker_req)
+            .await
+            .map_err(|err| Self::scrub_err(&creds, err))
     }
 
     async fn invalidate_credentials(&self, secret_handle: &SecretHandleId, region: &str) -> bool {
