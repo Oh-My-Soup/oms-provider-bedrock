@@ -2,7 +2,6 @@
 //! (RFC-0001 §4.3).
 
 #![forbid(unsafe_code)]
-#![allow(clippy::panic, clippy::unwrap_used, reason = "test code")]
 
 use std::{
     collections::BTreeMap,

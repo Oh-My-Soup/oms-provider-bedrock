@@ -2,12 +2,6 @@
 //! signed reasoning, native tool call IDs and refusals (RFC-0001 §4.4).
 
 #![forbid(unsafe_code)]
-#![allow(
-    clippy::indexing_slicing,
-    clippy::panic,
-    clippy::unwrap_used,
-    reason = "test code"
-)]
 
 use oms_contracts::{
     ArtifactDigest, AttemptId, AuthorizationDomain, BlobRef, BranchId, CanonicalMessage,
