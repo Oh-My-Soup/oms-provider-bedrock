@@ -12,6 +12,7 @@ use async_trait::async_trait;
 use oms_provider_bedrock::{
     AwsCredentialChain, AwsCredentialChainOptions, AwsHttpRequest, AwsHttpResponse,
     AwsHttpTransport, BedrockError, FixedClock, MapAwsEnv, ReqwestAwsTransport,
+    has_configured_aws_profile_with_env,
 };
 use serde_json::json;
 use sha1::{Digest as _, Sha1};
@@ -279,4 +280,88 @@ async fn a_cancelled_turn_does_not_lose_the_new_sso_refresh_token() {
     assert_eq!(server.token_requests.lock().unwrap().len(), 1);
     let cache = std::fs::read_to_string(cache_file).unwrap();
     assert!(cache.contains("refresh-new"), "{cache}");
+}
+
+const STATIC_KEYS: &str =
+    "aws_access_key_id = AKIAFILE000000000001\naws_secret_access_key = file-secret\n";
+
+#[tokio::test]
+async fn profile_names_with_spaces_and_a_byte_order_mark_are_found() {
+    let home = tempfile::tempdir().unwrap();
+    let config = format!(
+        "[profile \"my team\"]\n{STATIC_KEYS}\n[profile 'other team']\n{STATIC_KEYS}\n\
+         [profile plain]\n{STATIC_KEYS}"
+    );
+    let credentials = format!("\u{feff}[first]\n{STATIC_KEYS}");
+    write_aws_files(home.path(), config.as_bytes(), credentials.as_bytes());
+
+    let (chain, _) = chain(MapAwsEnv::new().with_home(home.path()), |req| {
+        panic!("unexpected request to {}", req.url)
+    });
+    for profile in ["my team", "other team", "plain", "first"] {
+        let resolved = chain
+            .resolve(Some(profile), Some("us-east-1"))
+            .await
+            .unwrap();
+        assert_eq!(resolved.credentials.secret_access_key, "file-secret");
+    }
+}
+
+#[tokio::test]
+async fn an_unreadable_file_does_not_replace_the_chosen_profile_by_another_identity() {
+    let home = tempfile::tempdir().unwrap();
+    // A comment in Latin-1.
+    let credentials = [b"# caf\xe9\n[prod]\n", STATIC_KEYS.as_bytes()].concat();
+    write_aws_files(home.path(), b"", &credentials);
+    let env = MapAwsEnv::new()
+        .with_home(home.path())
+        .with_var("AWS_ACCESS_KEY_ID", "AKIAENVIRONMENT00001")
+        .with_var("AWS_SECRET_ACCESS_KEY", "environment-secret");
+    let (chain, _) = chain(env, |req| panic!("unexpected request to {}", req.url));
+
+    let error = chain
+        .resolve(Some("prod"), Some("us-east-1"))
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("cannot read the AWS file"),
+        "{error}"
+    );
+    // Nobody chose a profile here, so the file does not matter.
+    let resolved = chain.resolve(None, Some("us-east-1")).await.unwrap();
+    assert_eq!(resolved.source, "env");
+}
+
+#[tokio::test]
+async fn a_profile_can_assume_its_role_with_its_own_keys() {
+    let home = tempfile::tempdir().unwrap();
+    let config = b"[profile own]\nrole_arn = arn:aws:iam::1:role/R\nsource_profile = own\n\n\
+        [profile empty]\nrole_arn = arn:aws:iam::1:role/R\nsource_profile = empty\n";
+    let credentials = format!("[own]\n{STATIC_KEYS}");
+    write_aws_files(home.path(), config, credentials.as_bytes());
+
+    let env = MapAwsEnv::new().with_home(home.path());
+    assert!(has_configured_aws_profile_with_env(Some("own"), &env));
+    assert!(!has_configured_aws_profile_with_env(Some("empty"), &env));
+    let (chain, urls) = chain(env, |req| {
+        assert!(req.headers["authorization"].contains("Credential=AKIAFILE000000000001/"));
+        Ok(response(
+            200,
+            "<Credentials><AccessKeyId>ASIAROLE000000000001</AccessKeyId>\
+             <SecretAccessKey>role-secret</SecretAccessKey><SessionToken>role-token</SessionToken>\
+             <Expiration>2030-01-01T00:00:00Z</Expiration></Credentials>",
+        ))
+    });
+    let resolved = chain.resolve(Some("own"), Some("us-east-1")).await.unwrap();
+    assert_eq!(resolved.credentials.secret_access_key, "role-secret");
+    assert_eq!(
+        *urls.lock().unwrap(),
+        ["https://sts.us-east-1.amazonaws.com/"]
+    );
+
+    let error = chain
+        .resolve(Some("empty"), Some("us-east-1"))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("cycle"), "{error}");
 }

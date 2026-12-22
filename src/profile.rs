@@ -9,8 +9,11 @@
 
 use std::{
     collections::{BTreeMap, HashSet},
+    io::ErrorKind,
     path::{Path, PathBuf},
 };
+
+use crate::error::BedrockError;
 
 /// Parsed AWS INI file: normalized section name -> key/value pairs.
 ///
@@ -119,13 +122,15 @@ pub struct LoadedAwsProfile {
 ///
 /// - Ignores blank lines and lines starting with `#` or `;`.
 /// - Normalizes `[profile <name>]` to `<name>` and `[sso-session <name>]` to `sso-session:<name>`.
+///   The AWS CLI puts quotes around such a name when it contains spaces.
+/// - Skips the byte order mark that some Windows editors write.
 /// - Splits key/value pairs on the first `=` so values containing `=`, `#`, or `;`
 ///   (such as base64 tokens, URLs, or `credential_process` commands) are preserved verbatim.
 pub fn parse_aws_ini(text: &str) -> AwsIniFile {
     let mut out: AwsIniFile = BTreeMap::new();
     let mut current_section: Option<String> = None;
 
-    for raw_line in text.lines() {
+    for raw_line in text.trim_start_matches('\u{feff}').lines() {
         let line = raw_line.trim();
         if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
             continue;
@@ -136,9 +141,9 @@ pub fn parse_aws_ini(text: &str) -> AwsIniFile {
         {
             let header = header.trim();
             let name = if let Some(rest) = header.strip_prefix("profile ") {
-                rest.trim().to_owned()
+                unquote(rest.trim()).to_owned()
             } else if let Some(rest) = header.strip_prefix("sso-session ") {
-                format!("sso-session:{}", rest.trim())
+                format!("sso-session:{}", unquote(rest.trim()))
             } else {
                 header.to_owned()
             };
@@ -169,9 +174,33 @@ pub fn parse_aws_ini(text: &str) -> AwsIniFile {
     out
 }
 
+fn unquote(name: &str) -> &str {
+    ['"', '\'']
+        .into_iter()
+        .find_map(|quote| name.strip_prefix(quote)?.strip_suffix(quote))
+        .unwrap_or(name)
+}
+
 fn read_aws_ini_sync(path: &Path) -> Option<AwsIniFile> {
     let content = std::fs::read_to_string(path).ok()?;
     Some(parse_aws_ini(&content))
+}
+
+/// Report a shared AWS file that exists but cannot be read.
+pub(crate) fn check_aws_files_are_readable(env: &dyn AwsEnv) -> Result<(), BedrockError> {
+    let paths = aws_shared_file_paths_with_env(env);
+    for path in [paths.credentials_path, paths.config_path] {
+        match std::fs::read_to_string(&path) {
+            Err(error) if error.kind() != ErrorKind::NotFound => {
+                return Err(BedrockError::CredentialResolution(format!(
+                    "cannot read the AWS file `{}`: {error}",
+                    path.display()
+                )));
+            }
+            Ok(_) | Err(_) => {}
+        }
+    }
+    Ok(())
 }
 
 fn expand_tilde(raw: &str, home: Option<&Path>) -> PathBuf {
@@ -204,19 +233,21 @@ pub fn resolve_aws_profile(explicit: Option<&str>) -> String {
     resolve_aws_profile_with_env(explicit, &ProcessAwsEnv)
 }
 
+/// Whether the user named a profile, in the configuration or with `AWS_PROFILE` or
+/// `AWS_DEFAULT_PROFILE`.
+pub(crate) fn is_aws_profile_selected(explicit: Option<&str>, env: &dyn AwsEnv) -> bool {
+    explicit.is_some_and(|value| !value.trim().is_empty())
+        || env.get("AWS_PROFILE").is_some()
+        || env.get("AWS_DEFAULT_PROFILE").is_some()
+}
+
 /// Whether `~/.aws/config` participates in profile and region resolution.
 ///
 /// Explicit profile selection (`explicit` or `AWS_PROFILE`/`AWS_DEFAULT_PROFILE`)
 /// always enables shared config; the implicit `default` profile honors
 /// `AWS_SDK_LOAD_CONFIG` (`1` / `true`), matching AWS SDK v2/v3 and upstream `aws-profile.ts`.
 pub fn should_load_aws_shared_config_with_env(explicit: Option<&str>, env: &dyn AwsEnv) -> bool {
-    if explicit
-        .map(str::trim)
-        .is_some_and(|value| !value.is_empty())
-    {
-        return true;
-    }
-    if env.get("AWS_PROFILE").is_some() || env.get("AWS_DEFAULT_PROFILE").is_some() {
+    if is_aws_profile_selected(explicit, env) {
         return true;
     }
     matches!(
@@ -427,6 +458,11 @@ fn non_empty_field<'a>(map: &'a BTreeMap<String, String>, key: &str) -> Option<&
         .filter(|value| !value.is_empty())
 }
 
+fn has_static_keys(profile: &BTreeMap<String, String>) -> bool {
+    non_empty_field(profile, "aws_access_key_id").is_some()
+        && non_empty_field(profile, "aws_secret_access_key").is_some()
+}
+
 fn profile_has_credential_source(
     profile: &str,
     credentials_ini: Option<&AwsIniFile>,
@@ -476,6 +512,9 @@ fn profile_has_credential_source(
             };
         }
         if let Some(source_profile) = non_empty_field(&merged, "source_profile") {
+            if source_profile == profile {
+                return has_static_keys(&merged);
+            }
             return profile_has_credential_source(
                 source_profile,
                 credentials_ini,
@@ -488,9 +527,7 @@ fn profile_has_credential_source(
         return false;
     }
 
-    if non_empty_field(&merged, "aws_access_key_id").is_some()
-        && non_empty_field(&merged, "aws_secret_access_key").is_some()
-    {
+    if has_static_keys(&merged) {
         return true;
     }
 

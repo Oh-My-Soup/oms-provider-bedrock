@@ -20,8 +20,9 @@ use crate::{
     config::{Clock, SystemClock},
     error::BedrockError,
     profile::{
-        AwsEnv, AwsIniFile, ProcessAwsEnv, load_aws_profile_with_env, resolve_aws_profile_with_env,
-        resolve_aws_region_with_env, should_load_aws_shared_config_with_env,
+        AwsEnv, AwsIniFile, ProcessAwsEnv, check_aws_files_are_readable, is_aws_profile_selected,
+        load_aws_profile_with_env, resolve_aws_profile_with_env, resolve_aws_region_with_env,
+        should_load_aws_shared_config_with_env,
     },
     sigv4::AwsCredentials,
 };
@@ -381,14 +382,44 @@ impl AwsCredentialChain {
     ) -> Result<Option<ResolvedAwsCredentials>, BedrockError> {
         let loaded = load_aws_profile_with_env(explicit_profile, self.env.as_ref());
         let mut visited = HashSet::new();
-        self.resolve_profile_entry(
-            profile,
-            region,
-            loaded.credentials_ini.as_ref(),
-            loaded.config_ini.as_ref(),
-            &mut visited,
-        )
-        .await
+        let resolved = self
+            .resolve_profile_entry(
+                profile,
+                region,
+                loaded.credentials_ini.as_ref(),
+                loaded.config_ini.as_ref(),
+                &mut visited,
+            )
+            .await?;
+        // The next source can belong to another account. Do not go on to it because the file with
+        // the chosen profile is broken.
+        if resolved.is_none() && is_aws_profile_selected(explicit_profile, self.env.as_ref()) {
+            check_aws_files_are_readable(self.env.as_ref())?;
+        }
+        Ok(resolved)
+    }
+
+    /// Credentials from the static keys of a profile.
+    fn static_profile_credentials(
+        &self,
+        profile: &str,
+        merged: &BTreeMap<String, String>,
+    ) -> Option<ResolvedAwsCredentials> {
+        let access_key_id = non_empty(merged, "aws_access_key_id")?;
+        let secret_access_key = non_empty(merged, "aws_secret_access_key")?;
+        let session_token = non_empty(merged, "aws_session_token").map(ToOwned::to_owned);
+        // Cap TTL at 5 minutes when an aws_session_token is present so rotations by
+        // aws-vault / saml2aws are picked up automatically.
+        let expires_at_unix_ms = session_token.is_some().then(|| {
+            self.clock
+                .now_unix_ms()
+                .saturating_add(self.options.file_session_ttl_ms)
+        });
+        Some(ResolvedAwsCredentials {
+            credentials: AwsCredentials::new(access_key_id, secret_access_key, session_token),
+            expires_at_unix_ms,
+            source: format!("profile:{profile}(static)"),
+        })
     }
 
     fn resolve_profile_entry<'a>(
@@ -481,6 +512,12 @@ impl AwsCredentialChain {
                             )));
                         }
                     }
+                } else if let Some(own_keys) = non_empty(&merged, "source_profile")
+                    .filter(|source| *source == profile)
+                    .and_then(|_| self.static_profile_credentials(profile, &merged))
+                {
+                    // A profile may use its own static keys to assume its role.
+                    own_keys
                 } else if let Some(source_profile) = non_empty(&merged, "source_profile") {
                     self.resolve_profile_entry(
                         source_profile,
@@ -516,27 +553,8 @@ impl AwsCredentialChain {
             }
 
             // 3b. Static keys in profile
-            if let (Some(ak), Some(sk)) = (
-                non_empty(&merged, "aws_access_key_id"),
-                non_empty(&merged, "aws_secret_access_key"),
-            ) {
-                let st = non_empty(&merged, "aws_session_token").map(ToOwned::to_owned);
-                // Cap TTL at 5 minutes when an aws_session_token is present so rotations by
-                // aws-vault / saml2aws are picked up automatically.
-                let expires_at_unix_ms = if st.is_some() {
-                    Some(
-                        self.clock
-                            .now_unix_ms()
-                            .saturating_add(self.options.file_session_ttl_ms),
-                    )
-                } else {
-                    None
-                };
-                return Ok(Some(ResolvedAwsCredentials {
-                    credentials: AwsCredentials::new(ak, sk, st),
-                    expires_at_unix_ms,
-                    source: format!("profile:{profile}(static)"),
-                }));
+            if let Some(creds) = self.static_profile_credentials(profile, &merged) {
+                return Ok(Some(creds));
             }
 
             // 3c. AWS SSO / IAM Identity Center (legacy & modern `sso_session`)
