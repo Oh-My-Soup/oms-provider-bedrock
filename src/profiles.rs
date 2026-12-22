@@ -14,6 +14,7 @@ use crate::{
         BedrockThinkingDisplay, DEFAULT_BEDROCK_REGION,
     },
     profile::{AwsEnv, ProcessAwsEnv, resolve_aws_ambient_region_with_env},
+    region::is_region_name,
 };
 
 /// Cross-region geographic prefix on Amazon Bedrock inference profile IDs.
@@ -69,17 +70,10 @@ pub fn parse_bedrock_arn_region(identifier: &str) -> Option<&str> {
     let partition = parts.next()?;
     let service = parts.next()?;
     let region = parts.next()?;
-    if !partition.starts_with("aws") || service != "bedrock" || region.is_empty() {
+    if !partition.starts_with("aws") || service != "bedrock" {
         return None;
     }
-    if region
-        .bytes()
-        .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
-    {
-        Some(region)
-    } else {
-        None
-    }
+    is_region_name(region).then_some(region)
 }
 
 /// Extract the cross-region geo prefix from a Bedrock inference profile ID
@@ -150,15 +144,7 @@ pub fn extract_aws_regional_bedrock_host_region(base_url: &str) -> Option<String
     let region = rest
         .strip_suffix(".amazonaws.com.cn")
         .or_else(|| rest.strip_suffix(".amazonaws.com"))?;
-    if !region.is_empty()
-        && region
-            .bytes()
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
-    {
-        Some(region.to_owned())
-    } else {
-        None
-    }
+    is_region_name(region).then(|| region.to_owned())
 }
 
 /// Inputs for geo-aware Amazon Bedrock region resolution.

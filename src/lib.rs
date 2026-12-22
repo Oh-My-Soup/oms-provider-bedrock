@@ -39,6 +39,7 @@ pub mod parse;
 pub mod profile;
 pub mod profiles;
 pub mod provider;
+mod region;
 pub mod replay;
 pub mod sigv4;
 

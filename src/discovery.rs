@@ -28,6 +28,7 @@ use crate::{
         BedrockModelCapabilities, bedrock_foundation_key, bedrock_foundation_name,
         bedrock_profile_name, bedrock_profile_rank,
     },
+    region::regional_host,
     sigv4::{BEDROCK_SERVICE_NAME, SigV4SignRequest, encode_rfc3986, sign_request},
 };
 
@@ -164,17 +165,7 @@ impl BedrockDiscoveryClient {
                 return Ok(trimmed.to_owned());
             }
         }
-        let trimmed_region = region.trim();
-        if trimmed_region.is_empty() {
-            return Err(BedrockError::InvalidConfig(
-                "Bedrock discovery region must not be empty".to_owned(),
-            ));
-        }
-        if trimmed_region.starts_with("cn-") {
-            Ok(format!("https://bedrock.{trimmed_region}.amazonaws.com.cn"))
-        } else {
-            Ok(format!("https://bedrock.{trimmed_region}.amazonaws.com"))
-        }
+        Ok(format!("https://{}", regional_host("bedrock", region)?))
     }
 
     async fn get_json(&self, region: &str, path_and_query: &str) -> Result<Value, BedrockError> {

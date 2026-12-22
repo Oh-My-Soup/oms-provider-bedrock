@@ -11,6 +11,7 @@ use super::{
 };
 use crate::{
     error::{BedrockError, scrub_error_label, scrub_error_message, scrub_literals},
+    region::{dns_suffix, require_host_label},
     sigv4::{AwsCredentials, SigV4SignRequest, encode_rfc3986, sign_request},
 };
 
@@ -47,7 +48,7 @@ impl AwsCredentialChain {
             form.push_str(&dur.to_string());
         }
 
-        let sts_url = sts_endpoint_url(region);
+        let sts_url = sts_endpoint_url(require_host_label(region)?);
         let mut headers = BTreeMap::new();
         headers.insert(
             "content-type".to_owned(),
@@ -103,7 +104,7 @@ impl AwsCredentialChain {
             form.push_str(&dur.to_string());
         }
 
-        let sts_url = sts_endpoint_url(region);
+        let sts_url = sts_endpoint_url(require_host_label(region)?);
         let parsed = Url::parse(&sts_url).map_err(|error| {
             BedrockError::CredentialResolution(format!("invalid STS URL `{sts_url}`: {error}"))
         })?;
@@ -165,12 +166,8 @@ impl AwsCredentialChain {
 
 /// Resolve the regional STS endpoint URL (honoring `cn-*` partition suffix).
 pub fn sts_endpoint_url(region: &str) -> String {
-    let trimmed = region.trim();
-    if trimmed.starts_with("cn-") {
-        format!("https://sts.{trimmed}.amazonaws.com.cn/")
-    } else {
-        format!("https://sts.{trimmed}.amazonaws.com/")
-    }
+    let region = region.trim();
+    format!("https://sts.{region}.{}/", dns_suffix(region))
 }
 
 /// Parse an STS response. `sent_secrets` are the secrets its request carried, which are

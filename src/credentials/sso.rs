@@ -24,6 +24,7 @@ use super::{
 use crate::{
     error::{BedrockError, upstream_body_excerpt},
     profile::aws_shared_file_paths_with_env,
+    region::regional_host,
     sigv4::{AwsCredentials, encode_rfc3986},
 };
 
@@ -100,7 +101,7 @@ impl AwsCredentialChain {
                 {
                     self.protect_secret("aws_sso_refresh_token", rt)?;
                     self.protect_secret("aws_sso_client_secret", csec)?;
-                    let oidc_url = format!("https://oidc.{sso_region}.amazonaws.com/token");
+                    let oidc_url = format!("https://{}/token", regional_host("oidc", sso_region)?);
                     let oidc_body = serde_json::to_vec(&json!({
                         "grantType": "refresh_token",
                         "clientId": cid,
@@ -186,7 +187,8 @@ impl AwsCredentialChain {
         self.protect_secret("aws_sso_access_token", &bearer)?;
 
         let portal_url = format!(
-            "https://portal.sso.{sso_region}.amazonaws.com/federation/credentials?account_id={}&role_name={}",
+            "https://{}/federation/credentials?account_id={}&role_name={}",
+            regional_host("portal.sso", sso_region)?,
             encode_rfc3986(account_id),
             encode_rfc3986(role_name)
         );

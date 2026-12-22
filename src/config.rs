@@ -18,6 +18,7 @@ use url::Url;
 use crate::{
     error::BedrockError,
     profiles::{BedrockModelCapabilities, bedrock_model_family},
+    region::{is_region_name, regional_host},
     sigv4::{encode_rfc3986, sanitize_bedrock_caller_headers},
 };
 
@@ -71,10 +72,7 @@ fn is_aws_regional_bedrock_host(host: &str) -> bool {
     else {
         return false;
     };
-    !region.is_empty()
-        && region
-            .bytes()
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+    is_region_name(region)
 }
 
 /// Build the Amazon Bedrock Converse Stream endpoint URL:
@@ -103,18 +101,14 @@ pub fn resolve_bedrock_converse_endpoint(
 
     let encoded_model = encode_rfc3986(model_id);
     let raw_base = base_url.map(str::trim).filter(|url| !url.is_empty());
-    let default_domain = if region.starts_with("cn-") {
-        "amazonaws.com.cn"
-    } else {
-        "amazonaws.com"
-    };
 
     let mut base = match raw_base {
         Some(url_str) => Url::parse(url_str).map_err(|error| {
             BedrockError::InvalidConfig(format!("invalid Bedrock base_url `{url_str}`: {error}"))
         })?,
         None => Url::parse(&format!(
-            "https://bedrock-runtime.{region}.{default_domain}"
+            "https://{}",
+            regional_host("bedrock-runtime", region)?
         ))
         .map_err(|error| {
             BedrockError::InvalidConfig(format!("invalid Bedrock region `{region}`: {error}"))
@@ -135,7 +129,7 @@ pub fn resolve_bedrock_converse_endpoint(
 
     if let Some(host) = base.host_str() {
         if is_aws_regional_bedrock_host(host) {
-            base.set_host(Some(&format!("bedrock-runtime.{region}.{default_domain}")))
+            base.set_host(Some(&regional_host("bedrock-runtime", region)?))
                 .map_err(|error| {
                     BedrockError::InvalidConfig(format!(
                         "failed setting regional Bedrock host for `{region}`: {error}"
