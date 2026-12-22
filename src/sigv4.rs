@@ -14,11 +14,15 @@
 //!   [`oms_security_runtime::ScopedHttpCredentialBroker`] enforcing live epoch fencing,
 //!   origin/path allow-lists, and [`oms_contracts::RedirectPolicy::DenyAll`].
 
+mod broker_request;
 mod scoped_broker;
 mod secret_scrubbing;
 mod signature;
 mod signing_broker;
 
+pub(crate) use broker_request::{
+    authorize_request, canonical_targets, scrub_sdk_error, sign_broker_request,
+};
 pub use scoped_broker::{AwsBrokerSecretEntry, ScopedAwsCredentialBroker};
 pub(crate) use secret_scrubbing::scrub_aws_credentials;
 pub use secret_scrubbing::scrub_aws_secrets_in_text;
@@ -29,5 +33,4 @@ pub use signature::{
     format_amz_date, hmac_sha256, is_bedrock_reserved_header, is_signer_owned_header,
     is_unsignable_header, sanitize_bedrock_caller_headers, sha256_hex, sign_request,
 };
-pub(crate) use signing_broker::wire_host_header;
 pub use signing_broker::{AwsSignedHttpRequest, AwsSigningBroker};

@@ -7,20 +7,15 @@ use std::{
 };
 
 use async_trait::async_trait;
-use oms_contracts::{
-    CredentialScope, HttpBrokerRequest, HttpBrokerResponse, RedirectPolicy, SecretHandleId,
-};
+use oms_contracts::{CredentialScope, HttpBrokerRequest, HttpBrokerResponse, SecretHandleId};
 use oms_sdk::{HttpBrokerStreamResponse, HttpCredentialBroker, SdkError};
-use oms_security_runtime::{
-    CredentialBounds, LiveEpochFence, ScopedHttpCredentialBroker, canonical_origin,
-    parse_canonical_origin, path_matches_prefixes,
-};
-use url::Url;
+use oms_security_runtime::{CredentialBounds, LiveEpochFence, ScopedHttpCredentialBroker};
 
 use super::{
+    broker_request::{authorize_request, canonical_targets, scrub_sdk_error, sign_broker_request},
     secret_scrubbing::scrub_aws_credentials,
-    signature::{AwsCredentials, SIGNER_OWNED_HEADERS, SigV4SignRequest, sign_request},
-    signing_broker::{AwsSignedHttpRequest, AwsSigningBroker, wire_host_header},
+    signature::AwsCredentials,
+    signing_broker::{AwsSignedHttpRequest, AwsSigningBroker},
 };
 
 /// Scoped AWS credential entry registered inside [`ScopedAwsCredentialBroker`].
@@ -50,21 +45,10 @@ impl AwsBrokerSecretEntry {
         allowed_origins: Vec<String>,
         allowed_path_prefixes: Vec<String>,
     ) -> Result<Self, SdkError> {
-        let normalized_origins = allowed_origins
-            .iter()
-            .map(|origin| parse_canonical_origin(origin))
-            .collect::<Result<Vec<_>, _>>()?;
-        for prefix in &allowed_path_prefixes {
-            if !prefix.starts_with('/') {
-                return Err(SdkError::InvalidArgument(format!(
-                    "allowed path prefix `{prefix}` must start with '/'"
-                )));
-            }
-        }
         Ok(Self {
             handle,
             credentials,
-            allowed_origins: normalized_origins,
+            allowed_origins: canonical_targets(&allowed_origins, &allowed_path_prefixes)?,
             allowed_path_prefixes,
             bounds: CredentialBounds::default(),
         })
@@ -112,7 +96,7 @@ impl fmt::Debug for AwsBrokerSecretEntry {
 /// Scoped AWS `SigV4` Credential Broker holding AWS secrets strictly behind opaque
 /// [`SecretHandleId`]s with redacted [`fmt::Debug`], enforcing live epoch fencing,
 /// origin/path allow-lists and [`CredentialBounds`]. Requests go through an underlying
-/// [`HttpCredentialBroker`] with [`RedirectPolicy::DenyAll`].
+/// [`HttpCredentialBroker`] with [`oms_contracts::RedirectPolicy::DenyAll`].
 pub struct ScopedAwsCredentialBroker {
     http_broker: Arc<dyn HttpCredentialBroker>,
     epochs: LiveEpochFence,
@@ -191,125 +175,22 @@ impl ScopedAwsCredentialBroker {
         &self,
         req: AwsSignedHttpRequest,
     ) -> Result<HttpBrokerRequest, SdkError> {
-        // 1. Validate live epoch fence BEFORE any URL parsing or signing.
         self.epochs
             .validate(req.lease_epoch, req.policy_epoch, req.capability_epoch)?;
-
-        // 2. Parse URL and validate scheme + zero embedded userinfo.
-        let parsed_url = Url::parse(&req.url).map_err(|err| {
-            SdkError::InvalidArgument(self.scrub_diagnostic(&format!("invalid AWS URL: {err}")))
-        })?;
-        let origin = canonical_origin(&parsed_url)?;
-
-        // 3. Look up AWS credentials by opaque handle and authorize destination origin/path.
         let entry = self.lookup(&req.secret_handle).ok_or_else(|| {
             SdkError::CapabilityDenied(format!(
                 "unknown or revoked AWS secret handle '{}'",
                 req.secret_handle
             ))
         })?;
-
-        let origin_allowed = entry.allowed_origins.iter().any(|allowed| {
-            parse_canonical_origin(allowed).is_ok_and(|canonical| canonical == origin)
-        });
-        if !origin_allowed {
-            return Err(SdkError::CapabilityDenied(format!(
-                "AWS secret handle '{}' is not authorized for origin '{}'",
-                entry.handle, origin
-            )));
-        }
-        if !path_matches_prefixes(parsed_url.path(), &entry.allowed_path_prefixes) {
-            return Err(SdkError::CapabilityDenied(format!(
-                "AWS secret handle '{}' is not authorized for path '{}' on origin '{}'",
-                entry.handle,
-                parsed_url.path(),
-                origin
-            )));
-        }
-        entry.bounds.authorize(
-            &entry.handle,
-            req.credential_scope.as_ref(),
-            &req.method,
-            &RedirectPolicy::DenyAll,
+        let url = authorize_request(
+            &req,
+            &entry.allowed_origins,
+            &entry.allowed_path_prefixes,
+            &entry.bounds,
         )?;
-
-        // 4. Anti-smuggling: reject caller-supplied `host` or `authorization` headers.
-        for name in req.headers.keys() {
-            let lower = name.trim().to_ascii_lowercase();
-            if lower == "host" || lower == "authorization" {
-                return Err(SdkError::CapabilityDenied(format!(
-                    "caller-supplied '{lower}' header is forbidden on SigV4-signed requests"
-                )));
-            }
-        }
-
-        // 5. Strip signer-owned headers before signing so caller input can never break SigV4.
-        let mut sign_headers = BTreeMap::new();
-        for (name, val) in &req.headers {
-            let lower = name.trim().to_ascii_lowercase();
-            if SIGNER_OWNED_HEADERS.contains(&lower.as_str()) {
-                continue;
-            }
-            sign_headers.insert(lower, val.clone());
-        }
-
-        let host_header = wire_host_header(&parsed_url)?;
-        let sign_params = SigV4SignRequest::new(
-            &req.method,
-            &host_header,
-            parsed_url.path(),
-            req.body.clone(),
-            &req.region,
-            &req.service,
-            req.timestamp_unix_secs,
-        )
-        .with_query(parsed_url.query().map(ToOwned::to_owned))
-        .with_headers(sign_headers.clone());
-
-        let signed = sign_request(&sign_params, &entry.credentials)
-            .map_err(|error| SdkError::Internal(self.scrub_diagnostic(&error.to_string())))?;
-
-        // 6. Attach SigV4 headers (omitting `host`, which the HTTP transport derives from URL).
-        let mut wire_headers = sign_headers;
-        wire_headers.insert("x-amz-date".to_owned(), signed.x_amz_date);
-        wire_headers.insert(
-            "x-amz-content-sha256".to_owned(),
-            signed.x_amz_content_sha256,
-        );
-        wire_headers.insert("authorization".to_owned(), signed.authorization);
-        if let Some(token) = signed.x_amz_security_token {
-            wire_headers.insert("x-amz-security-token".to_owned(), token);
-        }
-
-        Ok(HttpBrokerRequest {
-            method: req.method,
-            url: req.url,
-            headers: wire_headers,
-            body: req.body,
-            secret_handle: None,
-            credential_header: None,
-            credential_prefix: None,
-            credential_scope: req.credential_scope,
-            redirect_policy: RedirectPolicy::DenyAll,
-            timeout_ms: req.timeout_ms,
-            lease_epoch: req.lease_epoch,
-            policy_epoch: req.policy_epoch,
-            capability_epoch: req.capability_epoch,
-        })
-    }
-
-    fn scrub_sdk_error(&self, err: SdkError) -> SdkError {
-        match err {
-            SdkError::CapabilityDenied(message) => {
-                SdkError::CapabilityDenied(self.scrub_diagnostic(&message))
-            }
-            SdkError::StaleEpoch(message) => SdkError::StaleEpoch(self.scrub_diagnostic(&message)),
-            SdkError::InvalidArgument(message) => {
-                SdkError::InvalidArgument(self.scrub_diagnostic(&message))
-            }
-            SdkError::Internal(message) => SdkError::Internal(self.scrub_diagnostic(&message)),
-            other => other,
-        }
+        sign_broker_request(req, &url, &entry.credentials)
+            .map_err(|error| SdkError::Internal(self.scrub_diagnostic(&error.to_string())))
     }
 }
 
@@ -323,7 +204,7 @@ impl AwsSigningBroker for ScopedAwsCredentialBroker {
         self.http_broker
             .execute_http(broker_req)
             .await
-            .map_err(|err| self.scrub_sdk_error(err))
+            .map_err(|error| scrub_sdk_error(error, |text| self.scrub_diagnostic(text)))
     }
 
     async fn sign_and_execute_stream(
@@ -334,7 +215,7 @@ impl AwsSigningBroker for ScopedAwsCredentialBroker {
         self.http_broker
             .execute_http_stream(broker_req)
             .await
-            .map_err(|err| self.scrub_sdk_error(err))
+            .map_err(|error| scrub_sdk_error(error, |text| self.scrub_diagnostic(text)))
     }
 
     fn scrub_upstream_text(&self, text: &str) -> String {
