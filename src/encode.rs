@@ -20,10 +20,11 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use base64::Engine as _;
 use oms_contracts::{
-    BlobRef, CanonicalMessage, ContentBlock, ContentDigest, ExecutionOwner, InjectionReceipt,
-    LogicalCallId, MessageRole, PromptRegion, ProviderRequestPlan, ReplayCompatibilityKey,
-    ReplayMode, ToolDescriptor, ToolOutcome, ToolResultBlock, TurnId,
+    BlobRef, CanonicalMessage, ContentBlock, ContentDigest, ExecutionOwner, LogicalCallId,
+    MessageRole, PromptRegion, ProviderRequestPlan, ReplayCompatibilityKey, ReplayMode,
+    ToolDescriptor, ToolOutcome, ToolResultBlock, TurnId,
 };
+pub use oms_sdk::{ContributionResolver, InMemoryContributionResolver};
 use serde_json::{Map, Value, json};
 
 use crate::{
@@ -38,33 +39,6 @@ use crate::{
         load_verified_payload,
     },
 };
-
-/// Optional resolver for frozen [`InjectionReceipt`] payloads stored outside `messages`.
-pub trait ContributionResolver: Send + Sync {
-    fn resolve_contribution(&self, receipt: &InjectionReceipt) -> Option<String>;
-}
-
-/// Simple in-memory [`ContributionResolver`] keyed by [`BlobRef`].
-#[derive(Debug, Default, Clone)]
-pub struct InMemoryContributionResolver {
-    blobs: BTreeMap<BlobRef, String>,
-}
-
-impl InMemoryContributionResolver {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn insert(&mut self, blob_ref: BlobRef, rendered_text: impl Into<String>) {
-        self.blobs.insert(blob_ref, rendered_text.into());
-    }
-}
-
-impl ContributionResolver for InMemoryContributionResolver {
-    fn resolve_contribution(&self, receipt: &InjectionReceipt) -> Option<String> {
-        self.blobs.get(&receipt.rendered_content_ref).cloned()
-    }
-}
 
 /// Optional resolver loading raw image bytes for [`ContentBlock::ImageRef`] attachments.
 pub trait ImageBlobResolver: Send + Sync {

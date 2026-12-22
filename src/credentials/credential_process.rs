@@ -1,0 +1,244 @@
+//! Credentials from an external `credential_process` command.
+
+use std::time::Duration;
+
+use serde_json::Value;
+
+use super::{
+    chain::{AwsCredentialChain, ResolvedAwsCredentials},
+    iso8601::parse_iso8601_utc_ms,
+};
+use crate::{
+    error::BedrockError,
+    sigv4::{AwsCredentials, scrub_aws_secrets_in_text},
+};
+
+impl AwsCredentialChain {
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "killing and reaping the child is best-effort; the original failure is returned"
+    )]
+    pub(super) async fn run_credential_process(
+        &self,
+        profile: &str,
+        cmd_line: &str,
+    ) -> Result<ResolvedAwsCredentials, BedrockError> {
+        let argv = parse_posix_command(cmd_line)?;
+        let Some((program, program_args)) = argv.split_first() else {
+            return Err(BedrockError::CredentialResolution(
+                "credential_process command is empty".to_owned(),
+            ));
+        };
+        let mut cmd = tokio::process::Command::new(program);
+        cmd.args(program_args);
+        cmd.stdin(std::process::Stdio::null());
+        cmd.stdout(std::process::Stdio::piped());
+        cmd.stderr(std::process::Stdio::piped());
+        cmd.kill_on_drop(true);
+
+        let mut child = cmd.spawn().map_err(|error| {
+            BedrockError::CredentialResolution(format!(
+                "failed executing credential_process `{program}` for profile `{profile}`: {error}"
+            ))
+        })?;
+
+        let mut stdout_pipe = child.stdout.take();
+        let mut stderr_pipe = child.stderr.take();
+        let wait_fut = async {
+            use tokio::io::AsyncReadExt as _;
+            let read_out = async {
+                let mut buf = Vec::new();
+                if let Some(ref mut pipe) = stdout_pipe {
+                    pipe.read_to_end(&mut buf).await?;
+                }
+                Ok::<Vec<u8>, std::io::Error>(buf)
+            };
+            let read_err = async {
+                let mut buf = Vec::new();
+                if let Some(ref mut pipe) = stderr_pipe {
+                    pipe.read_to_end(&mut buf).await?;
+                }
+                Ok::<Vec<u8>, std::io::Error>(buf)
+            };
+            let (status_res, out_res, err_res) = tokio::join!(child.wait(), read_out, read_err);
+            let status = status_res?;
+            let stdout = out_res?;
+            let stderr = err_res?;
+            Ok::<std::process::Output, std::io::Error>(std::process::Output {
+                status,
+                stdout,
+                stderr,
+            })
+        };
+
+        let output = match tokio::time::timeout(
+            Duration::from_millis(self.options.credential_process_timeout_ms),
+            wait_fut,
+        )
+        .await
+        {
+            Ok(Ok(out)) => out,
+            Ok(Err(error)) => {
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                return Err(BedrockError::CredentialResolution(format!(
+                    "failed waiting on credential_process `{program}` for profile `{profile}`: {error}"
+                )));
+            }
+            Err(_) => {
+                // Explicitly kill and reap timed-out child process so overlapping processes never leak.
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                return Err(BedrockError::CredentialResolution(format!(
+                    "credential_process timed out after {}ms for profile `{profile}`",
+                    self.options.credential_process_timeout_ms
+                )));
+            }
+        };
+
+        if !output.status.success() {
+            let stderr = scrub_aws_secrets_in_text(&String::from_utf8_lossy(&output.stderr));
+            return Err(BedrockError::CredentialResolution(format!(
+                "credential_process exited with {} for profile `{profile}`: {}",
+                output.status,
+                stderr.trim()
+            )));
+        }
+
+        let doc: Value = serde_json::from_slice(&output.stdout).map_err(|error| {
+            BedrockError::CredentialResolution(format!(
+                "credential_process returned invalid JSON for profile `{profile}`: {error}"
+            ))
+        })?;
+        let version = doc.get("Version").and_then(Value::as_u64).unwrap_or(0);
+        if version != 1 {
+            return Err(BedrockError::CredentialResolution(format!(
+                "credential_process for profile `{profile}` returned unsupported Version={version} (expected 1)"
+            )));
+        }
+        let access_key_id = doc
+            .get("AccessKeyId")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| {
+                BedrockError::CredentialResolution(
+                    "credential_process response missing `AccessKeyId`".to_owned(),
+                )
+            })?
+            .to_owned();
+        let secret_access_key = doc
+            .get("SecretAccessKey")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| {
+                BedrockError::CredentialResolution(
+                    "credential_process response missing `SecretAccessKey`".to_owned(),
+                )
+            })?
+            .to_owned();
+        let session_token = doc
+            .get("SessionToken")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(ToOwned::to_owned);
+        // Optional Expiration: when absent or malformed, set expires_at to now so we don't cache indefinitely.
+        let expires_at_unix_ms = doc
+            .get("Expiration")
+            .and_then(Value::as_str)
+            .and_then(parse_iso8601_utc_ms)
+            .or_else(|| Some(self.clock.now_unix_ms()));
+
+        Ok(ResolvedAwsCredentials {
+            credentials: AwsCredentials::new(access_key_id, secret_access_key, session_token),
+            expires_at_unix_ms,
+            source: format!("profile:{profile}(credential_process)"),
+        })
+    }
+}
+
+/// Pure-Rust POSIX command tokenizer matching botocore's `credential_process` parser.
+pub fn parse_posix_command(command: &str) -> Result<Vec<String>, BedrockError> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = command.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            } else {
+                current.push(ch);
+            }
+            continue;
+        }
+        if in_double {
+            match ch {
+                '"' => in_double = false,
+                '\\' => {
+                    if let Some(next) =
+                        chars.next_if(|&next| matches!(next, '"' | '\\' | '$' | '`' | '\n'))
+                    {
+                        current.push(next);
+                    } else if chars.peek().is_some() {
+                        current.push('\\');
+                    } else {
+                        return Err(BedrockError::CredentialResolution(
+                            "unterminated escape inside double-quoted credential_process"
+                                .to_owned(),
+                        ));
+                    }
+                }
+                _ => current.push(ch),
+            }
+            continue;
+        }
+
+        match ch {
+            '\'' => {
+                in_single = true;
+                in_token = true;
+            }
+            '"' => {
+                in_double = true;
+                in_token = true;
+            }
+            '\\' => {
+                let escaped = chars.next().ok_or_else(|| {
+                    BedrockError::CredentialResolution(
+                        "dangling trailing backslash in credential_process".to_owned(),
+                    )
+                })?;
+                current.push(escaped);
+                in_token = true;
+            }
+            space if space.is_ascii_whitespace() => {
+                if in_token {
+                    args.push(std::mem::take(&mut current));
+                    in_token = false;
+                }
+            }
+            other => {
+                current.push(other);
+                in_token = true;
+            }
+        }
+    }
+
+    if in_single || in_double {
+        return Err(BedrockError::CredentialResolution(
+            "unclosed quote in credential_process command".to_owned(),
+        ));
+    }
+    if in_token {
+        args.push(current);
+    }
+    if args.is_empty() {
+        return Err(BedrockError::CredentialResolution(
+            "credential_process command is empty".to_owned(),
+        ));
+    }
+    Ok(args)
+}

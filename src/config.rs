@@ -1,20 +1,16 @@
 //! Configuration, endpoint URL resolution, authentication mode, guardrails,
-//! request metadata sanitization, tool choice, thinking modes, epoch fencing,
-//! clock abstraction, and checked `LogicalCallId` allocator for
+//! request metadata sanitization, tool choice and thinking modes for
 //! `oms-provider-bedrock` (RFC-0001 v5 §4.3, §4.4 Slot 1, R19, B5).
 
-use std::{
-    collections::BTreeMap,
-    sync::{
-        RwLock,
-        atomic::{AtomicU64, Ordering},
-    },
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::collections::BTreeMap;
 
 use oms_contracts::{
-    CapabilityEpoch, LeaseEpoch, LogicalCallId, PolicyEpoch, ProviderAccountAffinity,
-    RedirectPolicy, ReplayCompatibilityKey, SecretHandleId,
+    ProviderAccountAffinity, RedirectPolicy, ReplayCompatibilityKey, SecretHandleId,
+};
+pub use oms_provider_support::LogicalCallIdAllocator;
+pub use oms_sdk::{
+    AtomicEpochProvider, Clock, EpochProvider, EpochSnapshot, FixedClock, StaticEpochProvider,
+    SystemClock,
 };
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -830,178 +826,5 @@ impl BedrockConfig {
             model_compat_class: self.compat_class.clone(),
             encoding_rev: self.encoding_rev.clone(),
         }
-    }
-}
-
-/// Snapshot of runtime fencing epochs stamped onto every broker request.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct EpochSnapshot {
-    pub lease_epoch: LeaseEpoch,
-    pub policy_epoch: PolicyEpoch,
-    pub capability_epoch: CapabilityEpoch,
-}
-
-impl Default for EpochSnapshot {
-    fn default() -> Self {
-        Self {
-            lease_epoch: LeaseEpoch::initial(),
-            policy_epoch: PolicyEpoch::initial(),
-            capability_epoch: CapabilityEpoch::initial(),
-        }
-    }
-}
-
-/// Live source of runtime fencing epochs forwarded to the credential broker.
-pub trait EpochProvider: Send + Sync {
-    fn current_epochs(&self) -> EpochSnapshot;
-}
-
-/// Fixed epoch provider returning a constant [`EpochSnapshot`].
-#[derive(Debug, Clone, Copy, Default)]
-pub struct StaticEpochProvider {
-    snapshot: EpochSnapshot,
-}
-
-impl StaticEpochProvider {
-    pub const fn new(snapshot: EpochSnapshot) -> Self {
-        Self { snapshot }
-    }
-}
-
-impl EpochProvider for StaticEpochProvider {
-    fn current_epochs(&self) -> EpochSnapshot {
-        self.snapshot
-    }
-}
-
-/// Thread-safe mutable epoch provider for live runtime integration.
-///
-/// Publishes coherent [`EpochSnapshot`] triples atomically via [`RwLock`] so
-/// readers never observe mixed-generation `(lease, policy, capability)` epochs.
-#[derive(Debug)]
-pub struct AtomicEpochProvider {
-    snapshot: RwLock<EpochSnapshot>,
-}
-
-impl AtomicEpochProvider {
-    pub const fn new(initial: EpochSnapshot) -> Self {
-        Self {
-            snapshot: RwLock::new(initial),
-        }
-    }
-
-    pub fn set(&self, snapshot: EpochSnapshot) {
-        let mut guard = self
-            .snapshot
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *guard = snapshot;
-    }
-}
-
-impl Default for AtomicEpochProvider {
-    fn default() -> Self {
-        Self::new(EpochSnapshot::default())
-    }
-}
-
-impl EpochProvider for AtomicEpochProvider {
-    fn current_epochs(&self) -> EpochSnapshot {
-        *self
-            .snapshot
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-}
-
-/// Time source abstraction used for `SigV4` timestamps and acknowledgment events.
-pub trait Clock: Send + Sync {
-    fn now_unix_ms(&self) -> u64;
-
-    fn now_unix_secs(&self) -> u64 {
-        self.now_unix_ms() / 1_000
-    }
-}
-
-/// Wall-clock [`Clock`] backed by [`SystemTime::now`].
-#[derive(Debug, Clone, Copy, Default)]
-pub struct SystemClock;
-
-impl Clock for SystemClock {
-    fn now_unix_ms(&self) -> u64 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |elapsed| {
-                u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
-            })
-    }
-}
-
-/// Deterministic controllable [`Clock`] for tests and reproducible `SigV4` signing.
-#[derive(Debug)]
-pub struct FixedClock {
-    now_ms: AtomicU64,
-}
-
-impl FixedClock {
-    pub const fn new(initial_unix_ms: u64) -> Self {
-        Self {
-            now_ms: AtomicU64::new(initial_unix_ms),
-        }
-    }
-
-    pub fn set_unix_ms(&self, unix_ms: u64) {
-        self.now_ms.store(unix_ms, Ordering::Release);
-    }
-
-    pub fn advance_ms(&self, delta_ms: u64) {
-        self.now_ms.fetch_add(delta_ms, Ordering::AcqRel);
-    }
-}
-
-impl Clock for FixedClock {
-    fn now_unix_ms(&self) -> u64 {
-        self.now_ms.load(Ordering::Acquire)
-    }
-}
-
-/// Checked, monotonic, non-wrapping allocator for internal [`LogicalCallId`]s (RFC-0001 B4).
-#[derive(Debug)]
-pub struct LogicalCallIdAllocator {
-    next_id: AtomicU64,
-}
-
-impl LogicalCallIdAllocator {
-    pub const fn new(first_id: LogicalCallId) -> Self {
-        Self {
-            next_id: AtomicU64::new(first_id.as_u64()),
-        }
-    }
-
-    pub fn allocate(&self) -> Result<LogicalCallId, BedrockError> {
-        let mut current = self.next_id.load(Ordering::Acquire);
-        loop {
-            if current == 0 {
-                return Err(BedrockError::IdOverflow(
-                    "logical_call_id counter exhausted (u64::MAX reached)".to_owned(),
-                ));
-            }
-            let next = current.checked_add(1).unwrap_or(0);
-            match self.next_id.compare_exchange_weak(
-                current,
-                next,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return Ok(LogicalCallId::new(current)),
-                Err(observed) => current = observed,
-            }
-        }
-    }
-}
-
-impl Default for LogicalCallIdAllocator {
-    fn default() -> Self {
-        Self::new(LogicalCallId::initial())
     }
 }

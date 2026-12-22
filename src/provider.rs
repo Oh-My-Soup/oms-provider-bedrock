@@ -10,18 +10,14 @@
 //!   exceptions, and premature EOF before any delta) with `Retry-After` & exponential backoff
 //! - AWS secret scrubbing and size limits on every surfaced HTTP and in-stream error.
 
-use std::{
-    collections::{BTreeSet, HashMap, HashSet},
-    sync::Arc,
-    time::Duration,
-};
+use std::{sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use oms_contracts::{
-    ContentBlock, ExecutionOwner, HttpBrokerRequest, LogicalCallId, MessageRole,
-    ProjectionConstraints, ProviderEvent, ProviderRequestPlan, ProviderTurnResult, ReplayMode,
-    SpanRange,
+    ContentBlock, HttpBrokerRequest, LogicalCallId, ProjectionConstraints, ProviderEvent,
+    ProviderRequestPlan, ProviderTurnResult, ReplayMode,
 };
+use oms_provider_support::ProjectionOutline;
 use oms_sdk::{HttpBrokerStreamResponse, HttpCredentialBroker, Provider, SdkError};
 use serde_json::Value;
 use tokio::sync::mpsc;
@@ -248,198 +244,21 @@ impl BedrockConverseProvider {
         &self,
         plan: &ProviderRequestPlan,
     ) -> ProjectionConstraints {
-        let messages = &plan.messages;
-        let mut atomic_exchange_groups: Vec<Vec<u64>> = Vec::new();
-        let mut entry_to_group_idx: HashMap<u64, usize> = HashMap::new();
-        let mut call_logical_to_group: HashMap<LogicalCallId, usize> = HashMap::new();
-        let mut call_native_to_group: HashMap<String, usize> = HashMap::new();
-
-        for msg in messages {
-            if msg.role == MessageRole::Assistant {
-                let host_calls: Vec<_> = msg
-                    .content
-                    .iter()
-                    .filter_map(|block| match block {
-                        ContentBlock::ToolCall(spec)
-                            if spec.execution_owner == ExecutionOwner::Host =>
-                        {
-                            Some(spec)
-                        }
-                        _ => None,
-                    })
-                    .collect();
-
-                if !host_calls.is_empty() {
-                    let group_idx = atomic_exchange_groups.len();
-                    atomic_exchange_groups.push(vec![msg.entry_id]);
-                    entry_to_group_idx.insert(msg.entry_id, group_idx);
-                    for spec in host_calls {
-                        call_logical_to_group.insert(spec.logical_call_id, group_idx);
-                        if let Some(ref pid) = spec.provider_call_id {
-                            call_native_to_group.insert(pid.as_str().to_owned(), group_idx);
-                        }
-                    }
-                }
-            } else {
-                let mut matched_groups: BTreeSet<usize> = BTreeSet::new();
-                for block in &msg.content {
-                    if let ContentBlock::ToolResult(res) = block {
-                        if let Some(&g_idx) = call_logical_to_group.get(&res.logical_call_id) {
-                            matched_groups.insert(g_idx);
-                        } else if let Some(ref pid) = res.provider_call_id {
-                            if let Some(&g_idx) = call_native_to_group.get(pid.as_str()) {
-                                matched_groups.insert(g_idx);
-                            }
-                        }
-                    }
-                }
-                for g_idx in matched_groups {
-                    if let Some(group) = atomic_exchange_groups.get_mut(g_idx) {
-                        if !group.contains(&msg.entry_id) {
-                            group.push(msg.entry_id);
-                        }
-                        entry_to_group_idx.insert(msg.entry_id, g_idx);
-                    }
-                }
-            }
+        let mut outline = ProjectionOutline::new(&plan.messages);
+        outline.protect_attachments(plan.replay_attachments.iter().filter(|att| {
+            att.owner.as_str() == PROVIDER_MODULE_ID && att.replay_mode == ReplayMode::SignedBlock
+        }));
+        if let Some(last_index) = plan.messages.len().checked_sub(1) {
+            outline.mark_cache_position(last_index);
         }
-
-        let mut protected_spans: Vec<SpanRange> = Vec::new();
-        let mut protected_indices: HashSet<usize> = HashSet::new();
-
-        // Protect leading system/developer prefix.
-        let mut leading_sys_end: Option<usize> = None;
-        for (idx, msg) in messages.iter().enumerate() {
-            if matches!(msg.role, MessageRole::System | MessageRole::Developer) {
-                leading_sys_end = Some(idx);
-                protected_indices.insert(idx);
-            } else {
-                break;
-            }
-        }
-        if let (Some(first), Some(last)) = (
-            messages.first(),
-            leading_sys_end.and_then(|end_idx| messages.get(end_idx)),
-        ) {
-            protected_spans.push(SpanRange {
-                start_entry: first.entry_id,
-                end_entry: last.entry_id,
-            });
-        }
-
-        // Protect any messages covered by compatible signed reasoning attachments.
-        let entry_to_index: HashMap<u64, usize> = messages
-            .iter()
-            .enumerate()
-            .map(|(index, message)| (message.entry_id, index))
-            .collect();
-        for att in &plan.replay_attachments {
-            if att.owner.as_str() == PROVIDER_MODULE_ID
-                && att.replay_mode == ReplayMode::SignedBlock
-            {
-                if let (Some(&first), Some(&last)) =
-                    (att.covered_entries.first(), att.covered_entries.last())
-                {
-                    let span = SpanRange {
-                        start_entry: first,
-                        end_entry: last,
-                    };
-                    if !protected_spans.contains(&span) {
-                        protected_spans.push(span);
-                    }
-                    for entry_id in &att.covered_entries {
-                        if let Some(&idx) = entry_to_index.get(entry_id) {
-                            protected_indices.insert(idx);
-                        }
-                    }
-                }
-            }
-        }
-
-        // Protect active tail entry or atomic group.
-        if let Some(last_msg) = messages.last() {
-            if let Some(&g_idx) = entry_to_group_idx.get(&last_msg.entry_id) {
-                if let Some(group) = atomic_exchange_groups.get(g_idx) {
-                    if let (Some(&first), Some(&last)) = (group.first(), group.last()) {
-                        let span = SpanRange {
-                            start_entry: first,
-                            end_entry: last,
-                        };
-                        if !protected_spans.contains(&span) {
-                            protected_spans.push(span);
-                        }
-                        for entry_id in group {
-                            if let Some(&idx) = entry_to_index.get(entry_id) {
-                                protected_indices.insert(idx);
-                            }
-                        }
-                    }
-                }
-            } else {
-                let last_idx = messages.len() - 1;
-                if !protected_indices.contains(&last_idx) {
-                    protected_indices.insert(last_idx);
-                    protected_spans.push(SpanRange {
-                        start_entry: last_msg.entry_id,
-                        end_entry: last_msg.entry_id,
-                    });
-                }
-            }
-        }
-
-        let mut warm_boundaries = BTreeSet::new();
-        let mut cacheable_positions = BTreeSet::new();
-        if let Some(end_idx) = leading_sys_end {
-            let pos = u32::try_from(end_idx).unwrap_or(u32::MAX);
-            warm_boundaries.insert(pos);
-            cacheable_positions.insert(pos);
-        }
-        if !messages.is_empty() {
-            let tail = u32::try_from(messages.len() - 1).unwrap_or(u32::MAX);
-            warm_boundaries.insert(tail);
-            cacheable_positions.insert(tail);
-        }
-
-        let mut permitted_rewrite_regions = Vec::new();
-        let mut region_start: Option<u64> = None;
-        let mut region_end: Option<u64> = None;
-        for (idx, msg) in messages.iter().enumerate() {
-            if protected_indices.contains(&idx) {
-                if let (Some(start_entry), Some(end_entry)) =
-                    (region_start.take(), region_end.take())
-                {
-                    permitted_rewrite_regions.push(SpanRange {
-                        start_entry,
-                        end_entry,
-                    });
-                }
-            } else {
-                if region_start.is_none() {
-                    region_start = Some(msg.entry_id);
-                }
-                region_end = Some(msg.entry_id);
-            }
-        }
-        if let (Some(start_entry), Some(end_entry)) = (region_start, region_end) {
-            permitted_rewrite_regions.push(SpanRange {
-                start_entry,
-                end_entry,
-            });
-        }
-
-        ProjectionConstraints {
-            protected_spans,
-            atomic_exchange_groups,
-            cacheable_block_positions: cacheable_positions.into_iter().collect(),
-            warm_prefix_boundaries: warm_boundaries.into_iter().collect(),
-            permitted_rewrite_regions,
-            native_replay_requirements: vec![
-                "preserve_atomic_tool_use_result_pairs".to_owned(),
-                "preserve_verbatim_signed_reasoning_content".to_owned(),
-                "require_unique_non_empty_tool_use_ids".to_owned(),
+        outline.into_constraints(
+            &[
+                "preserve_atomic_tool_use_result_pairs",
+                "preserve_verbatim_signed_reasoning_content",
+                "require_unique_non_empty_tool_use_ids",
             ],
-            estimated_input_cost: estimate_input_tokens(plan),
-        }
+            estimate_input_tokens(plan),
+        )
     }
 
     /// Execute a streaming Bedrock Converse turn returning strongly typed [`BedrockError`].

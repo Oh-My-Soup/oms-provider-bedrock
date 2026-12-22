@@ -9,16 +9,17 @@ description = "Amazon Bedrock Converse Stream API provider for OMS"
 
 [dependencies]
 oms-contracts = { path = "../oms-contracts/crates/oms-contracts" }
+oms-provider-support = { path = "../oms-contracts/crates/oms-provider-support" }
 oms-sdk = { path = "../oms-contracts/crates/oms-sdk" }
 oms-security-runtime = { path = "../oms-engine/crates/oms-security-runtime" }
 async-trait = "0.1"
 base64 = "0.22"
 hex = "0.4"
 hmac = "0.12"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 semver = { version = "1", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["raw_value"] }
+serde_json = "1"
 sha1 = "0.10"
 sha2 = "0.10"
 thiserror = "2"
@@ -45,7 +46,6 @@ tokio = { version = "1", features = [
     "sync",
     "time",
 ] }
-toml = "0.8"
 
 [lints.rust]
 unreachable_pub = "warn"

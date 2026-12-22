@@ -40,7 +40,6 @@ pub mod profile;
 pub mod profiles;
 pub mod provider;
 pub mod replay;
-mod scrub;
 pub mod sigv4;
 
 pub use config::{

@@ -4,10 +4,11 @@
 use std::{cmp::Reverse, fmt};
 
 use oms_contracts::{ContractError, LogicalCallId};
+use oms_provider_support::{LogicalCallIdsExhausted, REDACTED_CREDENTIAL, ReplayDigestMismatch};
 use oms_sdk::SdkError;
 use thiserror::Error;
 
-use crate::{scrub, sigv4::scrub_aws_secrets_in_text};
+use crate::sigv4::scrub_aws_secrets_in_text;
 
 /// Classification of an RFC-0001 B4 malformed native correlation failure for
 /// Amazon Bedrock Converse `toolUse` blocks.
@@ -187,6 +188,18 @@ impl BedrockError {
     }
 }
 
+impl From<LogicalCallIdsExhausted> for BedrockError {
+    fn from(error: LogicalCallIdsExhausted) -> Self {
+        Self::IdOverflow(error.to_string())
+    }
+}
+
+impl From<ReplayDigestMismatch> for BedrockError {
+    fn from(error: ReplayDigestMismatch) -> Self {
+        Self::ReplayIntegrityError(error.to_string())
+    }
+}
+
 impl From<BedrockError> for SdkError {
     fn from(err: BedrockError) -> Self {
         match err {
@@ -201,8 +214,6 @@ impl From<BedrockError> for SdkError {
         }
     }
 }
-
-const REDACTED_CREDENTIAL: &str = "[REDACTED]";
 
 /// Replace every complete copy of `secrets` in `text`, longest first so that a secret
 /// containing another one leaves no remainder.
@@ -222,16 +233,16 @@ pub(crate) fn scrub_literals(text: &str, secrets: &[&str]) -> String {
 
 /// Scrub and bound an upstream error message.
 pub(crate) fn scrub_error_message(raw: &str) -> String {
-    scrub::scrub_error_message(&scrub_aws_secrets_in_text(raw))
+    oms_provider_support::scrub_error_message(&scrub_aws_secrets_in_text(raw))
 }
 
 /// Scrub and bound a short upstream value (error code, tool name or native ID) for error text.
 pub(crate) fn scrub_error_label(raw: &str) -> String {
-    scrub::scrub_error_label(&scrub_aws_secrets_in_text(raw))
+    oms_provider_support::scrub_error_label(&scrub_aws_secrets_in_text(raw))
 }
 
 /// Scrubbed excerpt of an upstream error body, without the `secrets` sent in its request.
 pub(crate) fn upstream_body_excerpt(body: &[u8], secrets: &[&str]) -> String {
     let text = scrub_literals(&String::from_utf8_lossy(body), secrets);
-    scrub::scrub_raw_body_excerpt(scrub_aws_secrets_in_text(&text).as_bytes())
+    oms_provider_support::scrub_raw_body_excerpt(scrub_aws_secrets_in_text(&text).as_bytes())
 }
