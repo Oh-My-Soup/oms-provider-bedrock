@@ -2,6 +2,7 @@
 
 use std::{
     collections::BTreeMap,
+    io::Write as _,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -10,6 +11,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+use oms_platform_user::{private::create_new_file, rename};
 use serde_json::{Value, json};
 use sha1::{Digest as _, Sha1};
 use tokio::sync::Mutex;
@@ -163,7 +165,7 @@ impl AwsCredentialChain {
                         }
                     }
                     // Propagate cache persistence failures so rotated refresh tokens are never silently dropped.
-                    write_json_atomic_0600(&cache_file, &token_doc)?;
+                    write_json_atomic_private(&cache_file, &token_doc)?;
                     if let Some(new_rt) = refreshed.get("refreshToken").and_then(Value::as_str) {
                         self.protect_secret("aws_sso_refresh_token", new_rt)?;
                     }
@@ -272,7 +274,8 @@ fn sha1_hex(bytes: &[u8]) -> String {
     clippy::let_underscore_must_use,
     reason = "syncing and removing the temp file are best-effort; the write or rename error is returned"
 )]
-fn write_json_atomic_0600(target: &Path, value: &Value) -> Result<(), BedrockError> {
+/// Replace `target` by a file that only the current user can read.
+fn write_json_atomic_private(target: &Path, value: &Value) -> Result<(), BedrockError> {
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
     let parent = target.parent().unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent).map_err(|error| {
@@ -299,41 +302,24 @@ fn write_json_atomic_0600(target: &Path, value: &Value) -> Result<(), BedrockErr
     let serialized =
         serde_json::to_vec_pretty(value).map_err(|error| BedrockError::Json(error.to_string()))?;
 
-    #[cfg(unix)]
-    {
-        use std::{io::Write as _, os::unix::fs::OpenOptionsExt as _};
-        let mut file = std::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o600)
-            .open(&tmp_path)
-            .map_err(|error| {
-                BedrockError::CredentialResolution(format!(
-                    "failed opening temp SSO cache `{}`: {error}",
-                    tmp_path.display()
-                ))
-            })?;
-        if let Err(error) = file.write_all(&serialized) {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(BedrockError::CredentialResolution(format!(
-                "failed writing temp SSO cache `{}`: {error}",
-                tmp_path.display()
-            )));
-        }
-        let _ = file.sync_all();
+    let mut file = create_new_file(&tmp_path).map_err(|error| {
+        BedrockError::CredentialResolution(format!(
+            "failed opening temp SSO cache `{}`: {error}",
+            tmp_path.display()
+        ))
+    })?;
+    if let Err(error) = file.write_all(&serialized) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(BedrockError::CredentialResolution(format!(
+            "failed writing temp SSO cache `{}`: {error}",
+            tmp_path.display()
+        )));
     }
-    #[cfg(not(unix))]
-    {
-        if let Err(error) = std::fs::write(&tmp_path, &serialized) {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(BedrockError::CredentialResolution(format!(
-                "failed writing temp SSO cache `{}`: {error}",
-                tmp_path.display()
-            )));
-        }
-    }
+    let _ = file.sync_all();
+    // Windows cannot rename an open file.
+    drop(file);
 
-    std::fs::rename(&tmp_path, target).map_err(|error| {
+    rename(&tmp_path, target).map_err(|error| {
         let _ = std::fs::remove_file(&tmp_path);
         BedrockError::CredentialResolution(format!(
             "failed atomically updating SSO cache `{}`: {error}",

@@ -17,6 +17,7 @@
 
 use std::{
     collections::{BTreeMap, VecDeque},
+    path::Path,
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -474,9 +475,25 @@ async fn test_credential_chain_env_web_identity_and_single_flight() {
     );
 }
 
+/// A command line that prints a file with a program that every system has.
+fn print_file_command(path: &Path) -> String {
+    let program = if cfg!(windows) {
+        "cmd.exe /d /c type"
+    } else {
+        "/bin/cat"
+    };
+    format!("{program} \"{}\"", path.display())
+}
+
 #[tokio::test]
 async fn test_credential_chain_file_session_5m_ttl_sso_refresh_role_chain_and_process() {
     let tmp = tempfile::tempdir().unwrap();
+    let process_output = tmp.path().join("process-credentials.json");
+    std::fs::write(
+        &process_output,
+        r#"{"Version":1,"AccessKeyId":"AKIAEXTERNALPROC0001","SecretAccessKey":"proc-secret","SessionToken":"proc-tok","Expiration":"2026-07-01T00:00:00Z"}"#,
+    )
+    .unwrap();
     let aws_dir = tmp.path().join(".aws");
     let sso_cache_dir = aws_dir.join("sso").join("cache");
     std::fs::create_dir_all(&sso_cache_dir).unwrap();
@@ -525,7 +542,7 @@ async fn test_credential_chain_file_session_5m_ttl_sso_refresh_role_chain_and_pr
     // 3b. AWS SSO with expired accessToken -> OIDC refresh_token exchange + atomic cache rewrite -> federation credentials
     std::fs::write(
         aws_dir.join("config"),
-        r#"
+        r"
 [profile sso-dev]
 sso_session = corp-sso
 sso_account_id = 123456789012
@@ -560,8 +577,9 @@ source_profile = base-static
 mfa_serial = arn:aws:iam::1:mfa/totp
 
 [profile proc-profile]
-credential_process = /usr/bin/printf '{"Version":1,"AccessKeyId":"AKIAEXTERNALPROC0001","SecretAccessKey":"proc-secret","SessionToken":"proc-tok","Expiration":"2026-07-01T00:00:00Z"}'
-"#,
+credential_process = @PRINT_FILE@
+"
+        .replace("@PRINT_FILE@", &print_file_command(&process_output)),
     )
     .unwrap();
     std::fs::write(

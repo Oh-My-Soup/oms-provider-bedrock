@@ -59,7 +59,7 @@ pub use credentials::{
     AwsHttpTransport, DEFAULT_CREDENTIAL_PROCESS_TIMEOUT_MS, DEFAULT_EXPIRY_SKEW_MS,
     DEFAULT_IMDS_TIMEOUT_MS, DEFAULT_STS_TIMEOUT_MS, DynamicAwsCredentialBroker,
     FILE_SESSION_CREDS_TTL_MS, ReqwestAwsTransport, ResolvedAwsCredentials, extract_xml_tag,
-    parse_iso8601_utc_ms, parse_posix_command, sts_endpoint_url,
+    parse_iso8601_utc_ms, parse_posix_command, parse_windows_command, sts_endpoint_url,
 };
 pub use discovery::{
     BedrockDiscoveredModel, BedrockDiscoveryAuth, BedrockDiscoveryClient, BedrockDiscoveryResult,

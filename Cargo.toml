@@ -9,6 +9,7 @@ description = "Amazon Bedrock Converse Stream API provider for OMS"
 
 [dependencies]
 oms-contracts = { path = "../oms-contracts/crates/oms-contracts" }
+oms-platform-user = { path = "../oms-platform/crates/oms-platform-user" }
 oms-provider-support = { path = "../oms-contracts/crates/oms-provider-support" }
 oms-sdk = { path = "../oms-contracts/crates/oms-sdk" }
 oms-security-runtime = { path = "../oms-engine/crates/oms-security-runtime" }

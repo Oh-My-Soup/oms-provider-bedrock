@@ -18,7 +18,7 @@ If `AWS_BEARER_TOKEN_BEDROCK` is set, it is used as the credential. Otherwise re
 4. ECS container credentials
 5. EC2 instance role (IMDSv2)
 
-Setting `AWS_PROFILE` or `AWS_DEFAULT_PROFILE` moves that profile ahead of 1 and 2. `credential_process` runs only when `OMS_AWS_ALLOW_CREDENTIAL_PROCESS` is `1` or `true`.
+Setting `AWS_PROFILE` or `AWS_DEFAULT_PROFILE` moves that profile ahead of 1 and 2. `credential_process` runs only when `OMS_AWS_ALLOW_CREDENTIAL_PROCESS` is `1` or `true`. On Windows its command follows Windows rules: backslashes in paths need no quotes, only double quotes group words, and a script needs its extension, such as `.cmd`.
 
 | Variable | Purpose |
 | --- | --- |

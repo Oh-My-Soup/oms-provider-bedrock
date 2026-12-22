@@ -23,7 +23,7 @@ impl AwsCredentialChain {
         profile: &str,
         cmd_line: &str,
     ) -> Result<ResolvedAwsCredentials, BedrockError> {
-        let argv = parse_posix_command(cmd_line)?;
+        let argv = parse_command_line(cmd_line)?;
         let Some((program, program_args)) = argv.split_first() else {
             return Err(BedrockError::CredentialResolution(
                 "credential_process command is empty".to_owned(),
@@ -156,6 +156,76 @@ impl AwsCredentialChain {
     }
 }
 
+/// Split a `credential_process` command by the rules of this system, as botocore does.
+fn parse_command_line(command: &str) -> Result<Vec<String>, BedrockError> {
+    if cfg!(windows) {
+        parse_windows_command(command)
+    } else {
+        parse_posix_command(command)
+    }
+}
+
+/// Split a command by the rules of `CommandLineToArgvW`: only double quotes group words, and a
+/// backslash is an ordinary character unless a double quote follows it.
+pub fn parse_windows_command(command: &str) -> Result<Vec<String>, BedrockError> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut in_quotes = false;
+    let mut backslashes = 0_usize;
+
+    for character in command.chars() {
+        if character == '\\' {
+            backslashes += 1;
+            in_token = true;
+            continue;
+        }
+        let before_quote = character == '"';
+        let kept = if before_quote {
+            backslashes / 2
+        } else {
+            backslashes
+        };
+        current.extend(std::iter::repeat_n('\\', kept));
+        let is_escaped = before_quote && !backslashes.is_multiple_of(2);
+        backslashes = 0;
+
+        match character {
+            '"' if is_escaped => current.push('"'),
+            '"' => {
+                in_quotes = !in_quotes;
+                in_token = true;
+            }
+            space if space.is_ascii_whitespace() && !in_quotes => {
+                if in_token {
+                    args.push(std::mem::take(&mut current));
+                    in_token = false;
+                }
+            }
+            other => {
+                current.push(other);
+                in_token = true;
+            }
+        }
+    }
+
+    if in_quotes {
+        return Err(BedrockError::CredentialResolution(
+            "unclosed quote in credential_process command".to_owned(),
+        ));
+    }
+    current.extend(std::iter::repeat_n('\\', backslashes));
+    if in_token {
+        args.push(current);
+    }
+    if args.is_empty() {
+        return Err(BedrockError::CredentialResolution(
+            "credential_process command is empty".to_owned(),
+        ));
+    }
+    Ok(args)
+}
+
 /// Pure-Rust POSIX command tokenizer matching botocore's `credential_process` parser.
 pub fn parse_posix_command(command: &str) -> Result<Vec<String>, BedrockError> {
     let mut args = Vec::new();
@@ -241,4 +311,37 @@ pub fn parse_posix_command(command: &str) -> Result<Vec<String>, BedrockError> {
         ));
     }
     Ok(args)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_commands_keep_backslashes_in_paths() {
+        for (command, expected) in [
+            (
+                r"C:\tools\aws.exe  creds\file",
+                &[r"C:\tools\aws.exe", r"creds\file"][..],
+            ),
+            (
+                r#""C:\Program Files\Vault\aws-vault.exe" exec --json "my profile""#,
+                &[
+                    r"C:\Program Files\Vault\aws-vault.exe",
+                    "exec",
+                    "--json",
+                    "my profile",
+                ][..],
+            ),
+            (
+                r#"tool "dir\\" \"quoted\" a\\\"b "" it's "#,
+                &["tool", r"dir\", r#""quoted""#, r#"a\"b"#, "", "it's"][..],
+            ),
+            (r"tool trailing\", &["tool", r"trailing\"][..]),
+        ] {
+            assert_eq!(parse_windows_command(command).unwrap(), expected);
+        }
+        assert!(parse_windows_command(r#"tool "open"#).is_err());
+        assert!(parse_windows_command("  ").is_err());
+    }
 }

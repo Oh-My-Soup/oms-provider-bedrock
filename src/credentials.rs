@@ -11,7 +11,7 @@
 //!    - `role_arn` chaining (cycle-guarded recursive `source_profile`, `web_identity_token_file`,
 //!      `credential_source` in `Environment|EcsContainer|Ec2InstanceMetadata`, `external_id`,
 //!      `duration_seconds`, clear error on non-interactive `mfa_serial`, `SigV4` STS `AssumeRole`)
-//!    - `credential_process` (botocore-compatible POSIX tokenizer, direct exec without shell,
+//!    - `credential_process` (split like botocore does on this system, direct exec without shell,
 //!      explicitly gated by `allow_credential_process`)
 //! 4. ECS / Container credentials (`AWS_CONTAINER_CREDENTIALS_RELATIVE_URI` or HTTPS/loopback/metadata
 //!    `AWS_CONTAINER_CREDENTIALS_FULL_URI` + `AWS_CONTAINER_AUTHORIZATION_TOKEN[_FILE]`)
@@ -42,7 +42,7 @@ pub use chain::{
     DEFAULT_EXPIRY_SKEW_MS, DEFAULT_IMDS_TIMEOUT_MS, DEFAULT_STS_TIMEOUT_MS,
     FILE_SESSION_CREDS_TTL_MS, ResolvedAwsCredentials,
 };
-pub use credential_process::parse_posix_command;
+pub use credential_process::{parse_posix_command, parse_windows_command};
 pub use dynamic_broker::DynamicAwsCredentialBroker;
 pub use http_transport::{AwsHttpRequest, AwsHttpResponse, AwsHttpTransport, ReqwestAwsTransport};
 pub use iso8601::parse_iso8601_utc_ms;
