@@ -41,149 +41,9 @@ impl AwsCredentialChain {
         let hash_hex = sha1_hex(cache_key_seed.as_bytes());
         let cache_file = paths.sso_cache_dir.join(format!("{hash_hex}.json"));
 
-        // Serialize SSO cache reads and OIDC token refreshes by cache file identity so
-        // multiple profiles/regions sharing one SSO session never race on rotated refresh tokens.
-        let sso_lock = {
-            let mut map = self.sso_locks.lock().await;
-            map.entry(cache_file.clone())
-                .or_insert_with(|| Arc::new(Mutex::new(())))
-                .clone()
-        };
-
-        let bearer = {
-            let _sso_guard = sso_lock.lock().await;
-
-            // Always reread from disk after acquiring the per-cache-file lock so a waiter
-            // sees any freshly persisted accessToken / refreshToken written by another profile.
-            let raw = std::fs::read_to_string(&cache_file).map_err(|error| {
-                BedrockError::CredentialResolution(format!(
-                    "AWS SSO cache file `{}` missing or unreadable for profile `{profile}` ({error}); run `aws sso login --profile {profile}`",
-                    cache_file.display()
-                ))
-            })?;
-            let mut token_doc: Value = serde_json::from_str(&raw).map_err(|error| {
-                BedrockError::CredentialResolution(format!(
-                    "invalid JSON in AWS SSO cache `{}`: {error}",
-                    cache_file.display()
-                ))
-            })?;
-
-            let now_ms = self.clock.now_unix_ms();
-            let expires_ms = token_doc
-                .get("expiresAt")
-                .and_then(Value::as_str)
-                .and_then(parse_iso8601_utc_ms)
-                .unwrap_or(0);
-            let mut access_token = token_doc
-                .get("accessToken")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned)
-                .filter(|value| !value.is_empty());
-
-            let needs_refresh = access_token.is_none()
-                || expires_ms <= now_ms.saturating_add(self.options.expiry_skew_ms);
-
-            if needs_refresh {
-                let refresh_token = token_doc
-                    .get("refreshToken")
-                    .and_then(Value::as_str)
-                    .filter(|value| !value.is_empty());
-                let client_id = token_doc
-                    .get("clientId")
-                    .and_then(Value::as_str)
-                    .filter(|value| !value.is_empty());
-                let client_secret = token_doc
-                    .get("clientSecret")
-                    .and_then(Value::as_str)
-                    .filter(|value| !value.is_empty());
-
-                if let (Some(rt), Some(cid), Some(csec)) = (refresh_token, client_id, client_secret)
-                {
-                    self.protect_secret("aws_sso_refresh_token", rt)?;
-                    self.protect_secret("aws_sso_client_secret", csec)?;
-                    let oidc_url = format!("https://{}/token", regional_host("oidc", sso_region)?);
-                    let oidc_body = serde_json::to_vec(&json!({
-                        "grantType": "refresh_token",
-                        "clientId": cid,
-                        "clientSecret": csec,
-                        "refreshToken": rt,
-                    }))
-                    .map_err(|error| BedrockError::Json(error.to_string()))?;
-
-                    let mut headers = BTreeMap::new();
-                    headers.insert("content-type".to_owned(), "application/json".to_owned());
-                    let resp = self
-                        .transport
-                        .send(AwsHttpRequest {
-                            method: "POST".to_owned(),
-                            url: oidc_url,
-                            headers,
-                            body: oidc_body,
-                            timeout_ms: self.options.sts_timeout_ms,
-                        })
-                        .await?;
-                    if !(200..300).contains(&resp.status) {
-                        return Err(BedrockError::CredentialResolution(format!(
-                            "AWS SSO OIDC token refresh failed (HTTP {}) for profile `{profile}`: {}; run `aws sso login --profile {profile}`",
-                            resp.status,
-                            upstream_body_excerpt(&resp.body, &[rt, csec])
-                        )));
-                    }
-                    let refreshed: Value = serde_json::from_slice(&resp.body).map_err(|error| {
-                        BedrockError::CredentialResolution(format!(
-                            "invalid JSON from AWS SSO OIDC refresh: {error}"
-                        ))
-                    })?;
-                    let new_access = refreshed
-                        .get("accessToken")
-                        .and_then(Value::as_str)
-                        .filter(|value| !value.is_empty())
-                        .ok_or_else(|| {
-                            BedrockError::CredentialResolution(
-                                "AWS SSO OIDC refresh response missing `accessToken`".to_owned(),
-                            )
-                        })?
-                        .to_owned();
-                    let expires_in_secs = refreshed
-                        .get("expiresIn")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(3_600);
-                    let new_expires_ms = self
-                        .clock
-                        .now_unix_ms()
-                        .saturating_add(expires_in_secs.saturating_mul(1_000));
-                    let new_expires_iso = format_iso8601_utc(new_expires_ms / 1_000);
-
-                    if let Some(obj) = token_doc.as_object_mut() {
-                        obj.insert("accessToken".to_owned(), Value::String(new_access.clone()));
-                        obj.insert("expiresAt".to_owned(), Value::String(new_expires_iso));
-                        if let Some(new_rt) = refreshed
-                            .get("refreshToken")
-                            .and_then(Value::as_str)
-                            .filter(|value| !value.is_empty())
-                        {
-                            obj.insert("refreshToken".to_owned(), Value::String(new_rt.to_owned()));
-                        }
-                    }
-                    // Propagate cache persistence failures so rotated refresh tokens are never silently dropped.
-                    write_json_atomic_private(&cache_file, &token_doc)?;
-                    if let Some(new_rt) = refreshed.get("refreshToken").and_then(Value::as_str) {
-                        self.protect_secret("aws_sso_refresh_token", new_rt)?;
-                    }
-                    access_token = Some(new_access);
-                } else {
-                    return Err(BedrockError::CredentialResolution(format!(
-                        "AWS SSO session for profile `{profile}` has expired and has no refresh token; run `aws sso login --profile {profile}`"
-                    )));
-                }
-            }
-
-            access_token.ok_or_else(|| {
-                BedrockError::CredentialResolution(format!(
-                    "AWS SSO cache for profile `{profile}` has no `accessToken`"
-                ))
-            })?
-        };
+        let bearer = self
+            .sso_access_token(profile, cache_file, sso_region)
+            .await?;
         self.protect_secret("aws_sso_access_token", &bearer)?;
 
         let portal_url = format!(
@@ -265,6 +125,168 @@ impl AwsCredentialChain {
             source: format!("profile:{profile}(sso)"),
         })
     }
+
+    /// Access token of the SSO session in `cache_file`, refreshed if it is about to expire.
+    async fn sso_access_token(
+        &self,
+        profile: &str,
+        cache_file: PathBuf,
+        sso_region: &str,
+    ) -> Result<String, BedrockError> {
+        // Serialize SSO cache reads and OIDC token refreshes by cache file identity so
+        // multiple profiles/regions sharing one SSO session never race on rotated refresh tokens.
+        let sso_lock = {
+            let mut map = self.sso_locks.lock().await;
+            map.entry(cache_file.clone())
+                .or_insert_with(|| Arc::new(Mutex::new(())))
+                .clone()
+        };
+        let sso_guard = sso_lock.lock_owned().await;
+
+        // Always reread from disk after acquiring the per-cache-file lock so a waiter
+        // sees any freshly persisted accessToken / refreshToken written by another profile.
+        let raw = std::fs::read_to_string(&cache_file).map_err(|error| {
+            BedrockError::CredentialResolution(format!(
+                "AWS SSO cache file `{}` missing or unreadable for profile `{profile}` ({error}); run `aws sso login --profile {profile}`",
+                cache_file.display()
+            ))
+        })?;
+        let token_doc: Value = serde_json::from_str(&raw).map_err(|error| {
+            BedrockError::CredentialResolution(format!(
+                "invalid JSON in AWS SSO cache `{}`: {error}",
+                cache_file.display()
+            ))
+        })?;
+
+        let expires_ms = token_doc
+            .get("expiresAt")
+            .and_then(Value::as_str)
+            .and_then(parse_iso8601_utc_ms)
+            .unwrap_or(0);
+        let min_expiry_ms = self
+            .clock
+            .now_unix_ms()
+            .saturating_add(self.options.expiry_skew_ms);
+        if let Some(access_token) = non_empty_text(&token_doc, "accessToken") {
+            if expires_ms > min_expiry_ms {
+                return Ok(access_token.to_owned());
+            }
+        }
+
+        // The server replaces the refresh token as soon as it handles the request. If a cancelled
+        // turn dropped the answer, the new token would be lost and the user would have to log in
+        // again. A task of its own finishes the exchange in any case.
+        let chain = self.clone();
+        let profile = profile.to_owned();
+        let sso_region = sso_region.to_owned();
+        tokio::spawn(async move {
+            let _sso_guard = sso_guard;
+            chain
+                .refresh_sso_token(&profile, &cache_file, token_doc, &sso_region)
+                .await
+        })
+        .await
+        .map_err(|error| {
+            BedrockError::CredentialResolution(format!(
+                "the AWS SSO token refresh did not finish: {error}"
+            ))
+        })?
+    }
+
+    /// Exchange the refresh token in `token_doc` and write the new tokens to `cache_file`.
+    async fn refresh_sso_token(
+        &self,
+        profile: &str,
+        cache_file: &Path,
+        mut token_doc: Value,
+        sso_region: &str,
+    ) -> Result<String, BedrockError> {
+        let (Some(refresh_token), Some(client_id), Some(client_secret)) = (
+            non_empty_text(&token_doc, "refreshToken"),
+            non_empty_text(&token_doc, "clientId"),
+            non_empty_text(&token_doc, "clientSecret"),
+        ) else {
+            return Err(BedrockError::CredentialResolution(format!(
+                "AWS SSO session for profile `{profile}` has expired and has no refresh token; run `aws sso login --profile {profile}`"
+            )));
+        };
+        self.protect_secret("aws_sso_refresh_token", refresh_token)?;
+        self.protect_secret("aws_sso_client_secret", client_secret)?;
+        let oidc_url = format!("https://{}/token", regional_host("oidc", sso_region)?);
+        let oidc_body = serde_json::to_vec(&json!({
+            "grantType": "refresh_token",
+            "clientId": client_id,
+            "clientSecret": client_secret,
+            "refreshToken": refresh_token,
+        }))
+        .map_err(|error| BedrockError::Json(error.to_string()))?;
+
+        let mut headers = BTreeMap::new();
+        headers.insert("content-type".to_owned(), "application/json".to_owned());
+        let resp = self
+            .transport
+            .send(AwsHttpRequest {
+                method: "POST".to_owned(),
+                url: oidc_url,
+                headers,
+                body: oidc_body,
+                timeout_ms: self.options.sts_timeout_ms,
+            })
+            .await?;
+        if !(200..300).contains(&resp.status) {
+            return Err(BedrockError::CredentialResolution(format!(
+                "AWS SSO OIDC token refresh failed (HTTP {}) for profile `{profile}`: {}; run `aws sso login --profile {profile}`",
+                resp.status,
+                upstream_body_excerpt(&resp.body, &[refresh_token, client_secret])
+            )));
+        }
+        let refreshed: Value = serde_json::from_slice(&resp.body).map_err(|error| {
+            BedrockError::CredentialResolution(format!(
+                "invalid JSON from AWS SSO OIDC refresh: {error}"
+            ))
+        })?;
+        let new_access = non_empty_text(&refreshed, "accessToken").ok_or_else(|| {
+            BedrockError::CredentialResolution(
+                "AWS SSO OIDC refresh response missing `accessToken`".to_owned(),
+            )
+        })?;
+        let expires_in_secs = refreshed
+            .get("expiresIn")
+            .and_then(Value::as_u64)
+            .unwrap_or(3_600);
+        let new_expires_ms = self
+            .clock
+            .now_unix_ms()
+            .saturating_add(expires_in_secs.saturating_mul(1_000));
+        let new_expires_iso = format_iso8601_utc(new_expires_ms / 1_000);
+        let new_refresh = non_empty_text(&refreshed, "refreshToken");
+
+        if let Some(obj) = token_doc.as_object_mut() {
+            obj.insert(
+                "accessToken".to_owned(),
+                Value::String(new_access.to_owned()),
+            );
+            obj.insert("expiresAt".to_owned(), Value::String(new_expires_iso));
+            if let Some(new_refresh) = new_refresh {
+                obj.insert(
+                    "refreshToken".to_owned(),
+                    Value::String(new_refresh.to_owned()),
+                );
+            }
+        }
+        // Propagate cache persistence failures so rotated refresh tokens are never silently dropped.
+        write_json_atomic_private(cache_file, &token_doc)?;
+        if let Some(new_refresh) = new_refresh {
+            self.protect_secret("aws_sso_refresh_token", new_refresh)?;
+        }
+        Ok(new_access.to_owned())
+    }
+}
+
+fn non_empty_text<'a>(doc: &'a Value, key: &str) -> Option<&'a str> {
+    doc.get(key)
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
 }
 
 fn sha1_hex(bytes: &[u8]) -> String {

@@ -129,6 +129,9 @@ struct CacheKey {
 
 /// Thread-safe, single-flight, 5-tier AWS credential resolver with proactive expiration
 /// skew refresh, generation-fenced cache invalidation, and per-SSO-cache-file serialization.
+///
+/// Clones share the cache and the locks.
+#[derive(Clone)]
 pub struct AwsCredentialChain {
     pub(super) env: Arc<dyn AwsEnv>,
     pub(super) transport: Arc<dyn AwsHttpTransport>,

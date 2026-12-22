@@ -15,7 +15,7 @@ use oms_provider_bedrock::{
 };
 use serde_json::json;
 use sha1::{Digest as _, Sha1};
-use tokio::{io::AsyncWriteExt as _, net::TcpListener};
+use tokio::{io::AsyncWriteExt as _, net::TcpListener, sync::Notify};
 
 const NOW_MS: u64 = 1_781_000_000_000;
 
@@ -224,4 +224,59 @@ async fn too_much_output_of_a_credential_process_is_refused() {
             }
         }
     }
+}
+
+/// SSO server that holds back the answer to a token request.
+#[derive(Default)]
+struct SlowTokenServer {
+    token_requests: Mutex<Vec<String>>,
+    received: Notify,
+    release: Notify,
+}
+
+#[async_trait]
+impl AwsHttpTransport for SlowTokenServer {
+    async fn send(&self, req: AwsHttpRequest) -> Result<AwsHttpResponse, BedrockError> {
+        if req.url.ends_with("/token") {
+            let body = String::from_utf8(req.body.clone()).unwrap();
+            self.token_requests.lock().unwrap().push(body);
+            self.received.notify_one();
+            self.release.notified().await;
+        }
+        Ok(sso_answer(&req))
+    }
+}
+
+#[tokio::test]
+async fn a_cancelled_turn_does_not_lose_the_new_sso_refresh_token() {
+    let home = tempfile::tempdir().unwrap();
+    write_aws_files(home.path(), sso_config("us-east-1").as_bytes(), b"");
+    let cache_file = write_sso_cache(home.path(), "corp", "2020-01-01T00:00:00Z");
+    let server = Arc::new(SlowTokenServer::default());
+    let chain = Arc::new(AwsCredentialChain::new(
+        Arc::new(MapAwsEnv::new().with_home(home.path())),
+        Arc::clone(&server) as _,
+        Arc::new(FixedClock::new(NOW_MS)),
+        AwsCredentialChainOptions::default(),
+    ));
+
+    let turn = tokio::spawn({
+        let chain = Arc::clone(&chain);
+        async move { chain.resolve(Some("sso"), Some("us-east-1")).await }
+    });
+    server.received.notified().await;
+    turn.abort();
+    assert!(turn.await.unwrap_err().is_cancelled());
+    // One permit for the answer. A second token request would have to wait for ever.
+    server.release.notify_one();
+
+    let next_turn = chain.resolve(Some("sso"), Some("us-east-1"));
+    let resolved = tokio::select! {
+        resolved = next_turn => resolved.unwrap(),
+        () = server.received.notified() => panic!("the refresh token was sent a second time"),
+    };
+    assert_eq!(resolved.credentials.secret_access_key, "sso-secret");
+    assert_eq!(server.token_requests.lock().unwrap().len(), 1);
+    let cache = std::fs::read_to_string(cache_file).unwrap();
+    assert!(cache.contains("refresh-new"), "{cache}");
 }
