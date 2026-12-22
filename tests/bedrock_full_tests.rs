@@ -2313,11 +2313,11 @@ async fn test_dynamic_broker_403_refresh_and_prefix_binding_and_transient_retrie
 }
 
 // ============================================================================
-// 7. Astra 6.3 Regression Suite (Findings #1-#15 + AtomicEpochProvider)
+// 7. Cache Keys, SSO Locking, Discovery Metadata, Block Order & Live Streaming
 // ============================================================================
 
 #[tokio::test]
-async fn test_astra_findings_cache_key_sso_lock_probe_capabilities_and_discovery() {
+async fn test_cache_key_sso_lock_probe_capabilities_and_discovery() {
     let tmp = tempfile::tempdir().unwrap();
     let aws_dir = tmp.path().join(".aws");
     let sso_cache_dir = aws_dir.join("sso").join("cache");
@@ -2359,7 +2359,7 @@ mfa_serial = arn:aws:iam::1:mfa/user
     )
     .unwrap();
 
-    // Finding #15: probe matches resolver on credential_process gating & mfa_serial precedence
+    // The probe matches the resolver on credential_process gating & mfa_serial precedence
     let env_probe = MapAwsEnv::new().with_home(tmp.path());
     assert!(!has_configured_aws_profile_with_env(
         Some("proc-only"),
@@ -2378,7 +2378,7 @@ mfa_serial = arn:aws:iam::1:mfa/user
         &env_probe
     ));
 
-    // Finding #1: resolve(None, ...) vs resolve(Some("dev"), ...) with AWS_PROFILE=dev + static env
+    // resolve(None, ...) and resolve(Some("dev"), ...) do not share a cache entry (AWS_PROFILE=dev + static env)
     let env_both = Arc::new(
         MapAwsEnv::new()
             .with_home(tmp.path())
@@ -2398,7 +2398,7 @@ mfa_serial = arn:aws:iam::1:mfa/user
     assert_eq!(ambient.credentials.access_key_id, "AKIAENVSTATIC0000001");
     assert_eq!(explicit.credentials.access_key_id, "AKIADEVPROFILE000001");
 
-    // Finding #2: concurrent SSO refreshes from two different profiles sharing [sso-session]
+    // Concurrent SSO refreshes from two different profiles sharing [sso-session]
     // serialize on the SSO cache file and invoke OIDC /token ONLY ONCE!
     let sso_hash = hex::encode(Sha1::digest(b"shared-corp"));
     let cache_path = sso_cache_dir.join(format!("{sso_hash}.json"));
@@ -2481,7 +2481,7 @@ mfa_serial = arn:aws:iam::1:mfa/user
         "shared SSO session must serialize OIDC refresh to 1 call"
     );
 
-    // Findings #10 & #13: Claude 3.7 thinking/effort gating & model-specific context windows
+    // Claude 3.7 thinking/effort gating & model-specific context windows
     let c37 = BedrockModelCapabilities::for_model("us.anthropic.claude-3-7-sonnet-20250219-v1:0");
     assert!(!c37.supports_interleaved_thinking_beta);
     assert!(!c37.supports_output_config_effort);
@@ -2527,7 +2527,7 @@ mfa_serial = arn:aws:iam::1:mfa/user
         128_000
     );
 
-    // Findings #12 & #14: Opaque application inference profile resolves capabilities from models[].modelArn
+    // Opaque application inference profile resolves capabilities from models[].modelArn
     // and discover_all_detailed surfaces partial failure warnings explicitly.
     let (disc_t, _) = MockAwsTransport::new(|req| {
         if req.url.ends_with("/inference-profiles") {
@@ -2575,9 +2575,8 @@ mfa_serial = arn:aws:iam::1:mfa/user
 }
 
 #[tokio::test]
-async fn test_astra_findings_interleaved_reasoning_order_truncated_tool_live_stream_and_no_dup_ack()
-{
-    // Finding #3: Interleaved [SignedReasoning_0, Text_1, SignedReasoning_2, ToolCall_3] preserves exact order!
+async fn test_interleaved_reasoning_order_truncated_tool_live_stream_and_no_dup_ack() {
+    // Interleaved [SignedReasoning_0, Text_1, SignedReasoning_2, ToolCall_3] preserves exact order!
     let store = oms_provider_bedrock::InMemoryReplayPayloadStore::new();
     let model_id = "us.anthropic.claude-sonnet-4-20250514-v1:0";
     let handle = SecretHandleId::new("interleaved-h").unwrap();
@@ -2716,7 +2715,7 @@ async fn test_astra_findings_interleaved_reasoning_order_truncated_tool_live_str
     );
     assert_eq!(blocks[3]["toolUse"]["toolUseId"], "tu_after_b");
 
-    // Finding #4: Truncated tool call under stopReason="max_tokens" returns Length with 0 tool calls
+    // Truncated tool call under stopReason="max_tokens" returns Length with 0 tool calls
     let mut truncated_tool_wire = Vec::new();
     for frame in [
         encode_eventstream_json_event("messageStart", &json!({ "role": "assistant" })).unwrap(),
@@ -2751,7 +2750,7 @@ async fn test_astra_findings_interleaved_reasoning_order_truncated_tool_live_str
     );
     assert_eq!(trunc_res.turn_result.tool_calls, [] as [ToolCallSpec; 0]);
 
-    // Findings #6 & #7: True live incremental streaming (delta 1 arrives BEFORE server sends delta 2!)
+    // True live incremental streaming (delta 1 arrives BEFORE server sends delta 2!)
     // + messageStart -> throttlingException retry emits RequestAcknowledged EXACTLY ONCE!
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -2905,6 +2904,6 @@ async fn test_astra_findings_interleaved_reasoning_order_truncated_tool_live_str
 
     assert_eq!(res.finish_reason, ProviderFinishReason::Stop);
     assert_eq!(deltas, vec!["live-1 ", "live-2"]);
-    // Finding #7: ONLY 1 RequestAcknowledged (from attempt 1), NEVER duplicated from retried attempt 0!
+    // ONLY 1 RequestAcknowledged (from attempt 1), NEVER duplicated from retried attempt 0!
     assert_eq!(ack_ids, vec![Some("req-attempt-1".to_owned())]);
 }
