@@ -21,7 +21,7 @@ mod signature;
 mod signing_broker;
 
 pub(crate) use broker_request::{
-    authorize_request, canonical_targets, scrub_sdk_error, sign_broker_request,
+    authorize_bounds, authorize_request, canonical_targets, scrub_sdk_error, sign_broker_request,
 };
 pub use scoped_broker::{AwsBrokerSecretEntry, ScopedAwsCredentialBroker};
 pub(crate) use secret_scrubbing::scrub_aws_credentials;

@@ -317,3 +317,76 @@ async fn aws_credentials_are_used_only_for_their_account_method_and_lifetime() {
         assert_eq!(request.redirect_policy, RedirectPolicy::DenyAll);
     }
 }
+
+/// Container credentials endpoint that calls `on_request` before it answers.
+struct ContainerEndpoint<F> {
+    on_request: F,
+}
+
+#[async_trait]
+impl<F: Fn() + Send + Sync> AwsHttpTransport for ContainerEndpoint<F> {
+    async fn send(&self, _req: AwsHttpRequest) -> Result<AwsHttpResponse, BedrockError> {
+        (self.on_request)();
+        Ok(AwsHttpResponse {
+            status: 200,
+            headers: BTreeMap::new(),
+            body: br#"{"AccessKeyId":"ASIACONTAINER0000001","SecretAccessKey":"container-secret",
+                "Token":"container-token","Expiration":"2030-01-01T00:00:00Z"}"#
+                .to_vec(),
+        })
+    }
+}
+
+fn container_broker<F: Fn() + Send + Sync + 'static>(
+    fence: LiveEpochFence,
+    on_request: F,
+    http: Arc<RecordingHttp>,
+    handle: &SecretHandleId,
+) -> DynamicAwsCredentialBroker {
+    let chain = AwsCredentialChain::new(
+        Arc::new(MapAwsEnv::new().with_var("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "/creds")),
+        Arc::new(ContainerEndpoint { on_request }),
+        Arc::new(FixedClock::new(1_781_000_000_000)),
+        AwsCredentialChainOptions::default(),
+    );
+    DynamicAwsCredentialBroker::new(
+        fence,
+        Arc::new(chain),
+        http,
+        handle.clone(),
+        None,
+        vec![ENDPOINT.to_owned()],
+        Vec::new(),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_revocation_during_the_credential_lookup_stops_the_request() {
+    let handle = SecretHandleId::new("aws").unwrap();
+    let http = Arc::new(RecordingHttp::default());
+
+    let allowed = container_broker(LiveEpochFence::initial(), || {}, Arc::clone(&http), &handle);
+    allowed
+        .sign_and_execute(signed_request(&handle))
+        .await
+        .unwrap();
+    assert_eq!(http.requests.lock().unwrap().len(), 1);
+
+    let fence = LiveEpochFence::initial();
+    let revoking = fence.clone();
+    let revoked = container_broker(
+        fence,
+        move || {
+            revoking.bump_capability().unwrap();
+        },
+        Arc::clone(&http),
+        &handle,
+    );
+    let error = revoked
+        .sign_and_execute(signed_request(&handle))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, SdkError::StaleEpoch(_)), "{error:?}");
+    assert_eq!(http.requests.lock().unwrap().len(), 1);
+}

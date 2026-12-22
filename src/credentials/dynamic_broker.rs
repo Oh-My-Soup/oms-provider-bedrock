@@ -14,9 +14,9 @@ use super::chain::AwsCredentialChain;
 use crate::{
     profile::resolve_aws_profile_with_env,
     sigv4::{
-        AwsCredentials, AwsSignedHttpRequest, AwsSigningBroker, authorize_request,
-        canonical_targets, scrub_aws_credentials, scrub_aws_secrets_in_text, scrub_sdk_error,
-        sign_broker_request,
+        AwsCredentials, AwsSignedHttpRequest, AwsSigningBroker, authorize_bounds,
+        authorize_request, canonical_targets, scrub_aws_credentials, scrub_aws_secrets_in_text,
+        scrub_sdk_error, sign_broker_request,
     },
 };
 
@@ -178,6 +178,10 @@ impl DynamicAwsCredentialBroker {
             .resolve(self.profile.as_deref(), Some(&req.region))
             .await?
             .credentials;
+        // The lookup can wait for a server. Permissions may have ended in the meantime.
+        self.epochs
+            .validate(req.lease_epoch, req.policy_epoch, req.capability_epoch)?;
+        authorize_bounds(&req, &self.bounds)?;
         let broker_req = sign_broker_request(req, &url, &credentials).map_err(|error| {
             SdkError::Internal(Self::scrub_with_creds(&credentials, &error.to_string()))
         })?;
