@@ -101,15 +101,20 @@ pub fn scrub_aws_secrets_in_text(text: &str) -> String {
     out
 }
 
-/// Replace the secret key and session token of `creds` in `text`.
-pub(crate) fn scrub_aws_credentials(creds: &AwsCredentials, text: &str) -> String {
-    scrub_literals(
-        text,
-        &[
-            &creds.secret_access_key,
-            creds.session_token.as_deref().unwrap_or_default(),
-        ],
-    )
+/// Replace the secret keys and session tokens of `credentials` in `text`.
+///
+/// Takes all of them at once, because one can start with another.
+pub(crate) fn scrub_aws_credentials<'a>(
+    credentials: impl IntoIterator<Item = &'a AwsCredentials>,
+    text: &str,
+) -> String {
+    let secrets: Vec<&str> = credentials
+        .into_iter()
+        .flat_map(|creds| [Some(&creds.secret_access_key), creds.session_token.as_ref()])
+        .flatten()
+        .map(String::as_str)
+        .collect();
+    scrub_literals(text, &secrets)
 }
 
 /// Split `text` after `prefix.len()` bytes when those bytes equal `prefix` ignoring ASCII case.

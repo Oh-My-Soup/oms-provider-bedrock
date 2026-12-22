@@ -1,7 +1,7 @@
 //! `SigV4` signing broker with registered credentials.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::BTreeMap,
     fmt,
     sync::{Arc, RwLock},
 };
@@ -12,12 +12,13 @@ use oms_contracts::{
 };
 use oms_sdk::{HttpBrokerStreamResponse, HttpCredentialBroker, SdkError};
 use oms_security_runtime::{
-    CredentialBounds, LiveEpochFence, ProtectedSecret, ScopedHttpCredentialBroker,
-    canonical_origin, parse_canonical_origin, path_matches_prefixes,
+    CredentialBounds, LiveEpochFence, ScopedHttpCredentialBroker, canonical_origin,
+    parse_canonical_origin, path_matches_prefixes,
 };
 use url::Url;
 
 use super::{
+    secret_scrubbing::scrub_aws_credentials,
     signature::{AwsCredentials, SIGNER_OWNED_HEADERS, SigV4SignRequest, sign_request},
     signing_broker::{AwsSignedHttpRequest, AwsSigningBroker, wire_host_header},
 };
@@ -115,7 +116,7 @@ impl fmt::Debug for AwsBrokerSecretEntry {
 pub struct ScopedAwsCredentialBroker {
     http_broker: Arc<dyn HttpCredentialBroker>,
     epochs: LiveEpochFence,
-    secrets: Arc<RwLock<HashMap<SecretHandleId, AwsBrokerSecretEntry>>>,
+    secrets: Arc<RwLock<BTreeMap<SecretHandleId, AwsBrokerSecretEntry>>>,
 }
 
 impl fmt::Debug for ScopedAwsCredentialBroker {
@@ -134,7 +135,7 @@ impl ScopedAwsCredentialBroker {
         Self {
             http_broker,
             epochs,
-            secrets: Arc::new(RwLock::new(HashMap::new())),
+            secrets: Arc::new(RwLock::new(BTreeMap::new())),
         }
     }
 
@@ -175,32 +176,7 @@ impl ScopedAwsCredentialBroker {
             .secrets
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut protected = Vec::new();
-        for entry in guard.values() {
-            if !entry.credentials.secret_access_key.is_empty() {
-                protected.push(ProtectedSecret::new(
-                    format!("{}:secret", entry.handle),
-                    entry.credentials.secret_access_key.as_bytes().to_vec(),
-                    b"[REDACTED]".to_vec(),
-                ));
-            }
-            if let Some(ref tok) = entry.credentials.session_token {
-                if !tok.is_empty() {
-                    protected.push(ProtectedSecret::new(
-                        format!("{}:session", entry.handle),
-                        tok.as_bytes().to_vec(),
-                        b"[REDACTED]".to_vec(),
-                    ));
-                }
-            }
-        }
-        if protected.is_empty() {
-            return text.to_owned();
-        }
-        match oms_security_runtime::redact_whole(&protected, text.as_bytes()) {
-            Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
-            Err(_) => text.to_owned(),
-        }
+        scrub_aws_credentials(guard.values().map(|entry| &entry.credentials), text)
     }
 
     fn lookup(&self, handle: &SecretHandleId) -> Option<AwsBrokerSecretEntry> {

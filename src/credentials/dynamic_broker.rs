@@ -12,8 +12,8 @@ use oms_contracts::{
 };
 use oms_sdk::{HttpBrokerStreamResponse, HttpCredentialBroker, SdkError};
 use oms_security_runtime::{
-    CredentialBounds, LiveEpochFence, ProtectedSecret, ScopedHttpCredentialBroker,
-    canonical_origin, parse_canonical_origin, path_matches_prefixes,
+    CredentialBounds, LiveEpochFence, ScopedHttpCredentialBroker, canonical_origin,
+    parse_canonical_origin, path_matches_prefixes,
 };
 use url::Url;
 
@@ -166,32 +166,7 @@ impl DynamicAwsCredentialBroker {
     }
 
     fn scrub_with_creds(creds: &AwsCredentials, text: &str) -> String {
-        let mut protected = Vec::new();
-        if !creds.secret_access_key.is_empty() {
-            protected.push(ProtectedSecret::new(
-                "aws_secret_access_key".to_owned(),
-                creds.secret_access_key.as_bytes().to_vec(),
-                b"[REDACTED]".to_vec(),
-            ));
-        }
-        if let Some(ref tok) = creds.session_token {
-            if !tok.is_empty() {
-                protected.push(ProtectedSecret::new(
-                    "aws_session_token".to_owned(),
-                    tok.as_bytes().to_vec(),
-                    b"[REDACTED]".to_vec(),
-                ));
-            }
-        }
-        let partially = if protected.is_empty() {
-            text.to_owned()
-        } else {
-            match oms_security_runtime::redact_whole(&protected, text.as_bytes()) {
-                Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
-                Err(_) => text.to_owned(),
-            }
-        };
-        scrub_aws_secrets_in_text(&partially)
+        scrub_aws_secrets_in_text(&scrub_aws_credentials([creds], text))
     }
 
     async fn prepare_signed_broker_request(
@@ -365,12 +340,10 @@ impl AwsSigningBroker for DynamicAwsCredentialBroker {
     }
 
     fn scrub_upstream_text(&self, text: &str) -> String {
-        self.signed_with
+        let recent = self
+            .signed_with
             .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .iter()
-            .fold(text.to_owned(), |scrubbed, creds| {
-                scrub_aws_credentials(creds, &scrubbed)
-            })
+            .unwrap_or_else(PoisonError::into_inner);
+        scrub_aws_credentials(recent.iter(), text)
     }
 }
