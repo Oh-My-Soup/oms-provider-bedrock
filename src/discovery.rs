@@ -23,15 +23,12 @@ use crate::{
     credentials::{
         AwsCredentialChain, AwsHttpRequest, AwsHttpResponse, AwsHttpTransport, ReqwestAwsTransport,
     },
-    error::{BedrockError, is_retryable_status},
+    error::{BedrockError, is_retryable_status, upstream_body_excerpt},
     profiles::{
         BedrockModelCapabilities, bedrock_foundation_key, bedrock_foundation_name,
         bedrock_profile_name, bedrock_profile_rank,
     },
-    sigv4::{
-        BEDROCK_SERVICE_NAME, SigV4SignRequest, encode_rfc3986, scrub_aws_secrets_in_text,
-        sign_request,
-    },
+    sigv4::{BEDROCK_SERVICE_NAME, SigV4SignRequest, encode_rfc3986, sign_request},
 };
 
 /// Maximum pagination pages fetched from `GET /inference-profiles` to prevent unbounded loops.
@@ -196,16 +193,16 @@ impl BedrockDiscoveryClient {
             None => host.to_owned(),
         };
 
-        let resp = self
+        let (resp, sent_secrets) = self
             .send_authorized_get(&full_url, &parsed, &host_header, region)
             .await?;
 
         if !(200..300).contains(&resp.status) {
-            let excerpt = scrub_aws_secrets_in_text(&String::from_utf8_lossy(&resp.body));
+            let secrets: Vec<&str> = sent_secrets.iter().map(String::as_str).collect();
             return Err(BedrockError::HttpStatus {
                 status: resp.status,
                 provider_code: None,
-                body_excerpt: excerpt.trim().chars().take(512).collect(),
+                body_excerpt: upstream_body_excerpt(&resp.body, &secrets),
                 retryable: is_retryable_status(resp.status),
             });
         }
@@ -217,19 +214,22 @@ impl BedrockDiscoveryClient {
         })
     }
 
+    /// Send the request and return the response with the secrets that authorized it, so that
+    /// the caller can remove them from error text.
     async fn send_authorized_get(
         &self,
         full_url: &str,
         parsed: &Url,
         host_header: &str,
         region: &str,
-    ) -> Result<AwsHttpResponse, BedrockError> {
+    ) -> Result<(AwsHttpResponse, Vec<String>), BedrockError> {
         match &self.auth {
             BedrockDiscoveryAuth::BearerToken(token) => {
                 let mut headers = BTreeMap::new();
                 headers.insert("accept".to_owned(), "application/json".to_owned());
                 headers.insert("authorization".to_owned(), format!("Bearer {token}"));
-                self.transport
+                let resp = self
+                    .transport
                     .send(AwsHttpRequest {
                         method: "GET".to_owned(),
                         url: full_url.to_owned(),
@@ -237,7 +237,8 @@ impl BedrockDiscoveryClient {
                         body: Vec::new(),
                         timeout_ms: self.timeout_ms,
                     })
-                    .await
+                    .await?;
+                Ok((resp, vec![token.clone()]))
             }
             BedrockDiscoveryAuth::SigV4 { chain, profile } => {
                 let resolved = chain.resolve(profile.as_deref(), Some(region)).await?;
@@ -265,7 +266,8 @@ impl BedrockDiscoveryClient {
                 if let Some(tok) = signed.x_amz_security_token {
                     wire_headers.insert("x-amz-security-token".to_owned(), tok);
                 }
-                self.transport
+                let resp = self
+                    .transport
                     .send(AwsHttpRequest {
                         method: "GET".to_owned(),
                         url: full_url.to_owned(),
@@ -273,7 +275,10 @@ impl BedrockDiscoveryClient {
                         body: Vec::new(),
                         timeout_ms: self.timeout_ms,
                     })
-                    .await
+                    .await?;
+                let mut secrets = vec![resolved.credentials.secret_access_key];
+                secrets.extend(resolved.credentials.session_token);
+                Ok((resp, secrets))
             }
         }
     }

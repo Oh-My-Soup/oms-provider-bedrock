@@ -34,7 +34,7 @@ use oms_security_runtime::{
 use sha2::{Digest, Sha256};
 use url::Url;
 
-use crate::error::BedrockError;
+use crate::error::{BedrockError, scrub_literals};
 
 /// AWS Signature V4 algorithm identifier.
 pub const AWS4_ALGORITHM: &str = "AWS4-HMAC-SHA256";
@@ -604,11 +604,20 @@ pub trait AwsSigningBroker: Send + Sync {
     async fn invalidate_credentials(&self, _secret_handle: &SecretHandleId, _region: &str) -> bool {
         false
     }
+
+    /// Replace the secret keys and session tokens this broker signs with in upstream error text.
+    ///
+    /// The default returns `text` unchanged. Brokers that hold credentials should override it,
+    /// because a secret access key has no recognizable pattern.
+    fn scrub_upstream_text(&self, text: &str) -> String {
+        text.to_owned()
+    }
 }
 
-/// Scrub AWS access keys (`AKIA*`/`ASIA*`/`ABIA*`/`ACCA*`), `Bearer` tokens,
-/// `SigV4` `Credential=`/`Signature=` clauses, and `x-amz-security-token` header
-/// values from error excerpts or diagnostic strings.
+/// Scrub AWS access keys (`AKIA*`/`ASIA*`/`ABIA*`/`ACCA*`), Bedrock API keys
+/// (`ABSK*`/`bedrock-api-key-*`), `Bearer` tokens, `SigV4` `Credential=`/`Signature=`
+/// clauses, and `x-amz-security-token` header values from error excerpts or diagnostic
+/// strings.
 pub fn scrub_aws_secrets_in_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
@@ -631,13 +640,32 @@ pub fn scrub_aws_secrets_in_text(text: &str) -> String {
             }
         }
 
+        // Bedrock API keys, at the start of a word.
+        if !out.ends_with(|prev: char| prev.is_ascii_alphanumeric()) {
+            if let Some(tail) = rest
+                .strip_prefix("ABSK")
+                .or_else(|| rest.strip_prefix("bedrock-api-key-"))
+            {
+                let after = tail.trim_start_matches(|next: char| {
+                    next.is_ascii_alphanumeric() || matches!(next, '+' | '/' | '=' | '-' | '_')
+                });
+                if after.len() < tail.len() {
+                    out.push_str("[REDACTED]");
+                    rest = after;
+                    continue;
+                }
+            }
+        }
+
         // 2. Bearer <token> (case-insensitive prefix)
         if let Some((prefix, tail)) = split_prefix_ignore_ascii_case(rest, "bearer ") {
             out.push_str(prefix);
             out.push_str("[REDACTED]");
-            rest = tail.trim_start_matches(|next: char| {
-                !(next.is_ascii_whitespace() || matches!(next, '"' | '\'' | ',' | '}' | ')'))
-            });
+            rest = tail
+                .trim_start_matches(' ')
+                .trim_start_matches(|next: char| {
+                    !(next.is_ascii_whitespace() || matches!(next, '"' | '\'' | ',' | '}' | ')'))
+                });
             continue;
         }
 
@@ -682,6 +710,17 @@ pub fn scrub_aws_secrets_in_text(text: &str) -> String {
     }
 
     out
+}
+
+/// Replace the secret key and session token of `creds` in `text`.
+pub(crate) fn scrub_aws_credentials(creds: &AwsCredentials, text: &str) -> String {
+    scrub_literals(
+        text,
+        &[
+            &creds.secret_access_key,
+            creds.session_token.as_deref().unwrap_or_default(),
+        ],
+    )
 }
 
 /// Split `text` after `prefix.len()` bytes when those bytes equal `prefix` ignoring ASCII case.
@@ -1029,5 +1068,9 @@ impl AwsSigningBroker for ScopedAwsCredentialBroker {
             .execute_http_stream(broker_req)
             .await
             .map_err(|err| self.scrub_sdk_error(err))
+    }
+
+    fn scrub_upstream_text(&self, text: &str) -> String {
+        self.scrub_diagnostic(text)
     }
 }

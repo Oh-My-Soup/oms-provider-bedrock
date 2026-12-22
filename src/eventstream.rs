@@ -21,7 +21,7 @@ use std::collections::BTreeMap;
 use base64::Engine as _;
 use serde_json::Value;
 
-use crate::error::BedrockError;
+use crate::error::{BedrockError, scrub_error_label};
 
 /// Prelude byte length (`total_len` + `headers_len`).
 pub const PRELUDE_LEN: usize = 8;
@@ -481,7 +481,8 @@ fn parse_headers(buf: &[u8]) -> Result<BTreeMap<String, EventStreamHeaderValue>,
                 pos += len;
                 let text = std::str::from_utf8(data).map_err(|error| {
                     BedrockError::EventStreamFrame(format!(
-                        "invalid UTF-8 string value for header `{name}`: {error}"
+                        "invalid UTF-8 string value for header `{}`: {error}",
+                        scrub_error_label(&name)
                     ))
                 })?;
                 EventStreamHeaderValue::String(text.to_owned())

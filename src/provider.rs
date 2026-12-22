@@ -8,7 +8,7 @@
 //!   (stripping `reasoningContent` unless `BedrockPrefixMismatchBehavior::Error`)
 //! - Optional pre-delta transient retries (`408/424/429/500/502/503/504`, retryable in-stream
 //!   exceptions, and premature EOF before any delta) with `Retry-After` & exponential backoff
-//! - AWS secret scrubbing on every surfaced HTTP error excerpt.
+//! - AWS secret scrubbing and size limits on every surfaced HTTP and in-stream error.
 
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
@@ -35,12 +35,13 @@ use crate::{
         ContributionResolver, EncodeOptions, EncodedConverseRequest, ImageBlobResolver,
         encode_converse_request_with_options, strip_reasoning_content_from_body,
     },
-    error::{BedrockError, is_retryable_status},
-    parse::{ParseContext, ParseOptions, parse_converse_stream_receiver},
-    replay::{InMemoryReplayPayloadStore, ReplayPayloadStore},
-    sigv4::{
-        AwsSignedHttpRequest, AwsSigningBroker, BEDROCK_SERVICE_NAME, scrub_aws_secrets_in_text,
+    error::{
+        BedrockError, is_retryable_status, scrub_error_label, scrub_error_message,
+        upstream_body_excerpt,
     },
+    parse::{ParseContext, ParseOptions, UpstreamScrub, parse_converse_stream_receiver_scrubbed},
+    replay::{InMemoryReplayPayloadStore, ReplayPayloadStore},
+    sigv4::{AwsSignedHttpRequest, AwsSigningBroker, BEDROCK_SERVICE_NAME},
 };
 
 enum TransportBroker {
@@ -208,6 +209,15 @@ impl BedrockConverseProvider {
             policy_epoch: epochs.policy_epoch,
             capability_epoch: epochs.capability_epoch,
         })
+    }
+
+    /// Remove the active AWS credentials from upstream error text. A bearer token is matched by
+    /// pattern later, because [`HttpCredentialBroker`] does not reveal it.
+    fn scrub_upstream_text(&self, text: &str) -> String {
+        match &self.broker {
+            TransportBroker::SigV4(aws_broker) => aws_broker.scrub_upstream_text(text),
+            TransportBroker::Bearer(_) => text.to_owned(),
+        }
     }
 
     async fn execute_encoded_stream(
@@ -451,6 +461,7 @@ impl BedrockConverseProvider {
             sentinel_injected: encoded.sentinel_injected,
         };
 
+        let scrub = |text: &str| self.scrub_upstream_text(text);
         let mut auth_refreshed = false;
         let mut prefix_binding_retried = false;
         let mut transient_retries = 0u32;
@@ -462,15 +473,14 @@ impl BedrockConverseProvider {
                 let mut err_body = Vec::new();
                 while let Some(chunk_res) = http_stream.chunks.recv().await {
                     if let Ok(chunk) = chunk_res {
-                        let remaining = 64 * 1024usize.saturating_sub(err_body.len());
+                        let remaining = (64 * 1024usize).saturating_sub(err_body.len());
                         if remaining == 0 {
                             break;
                         }
                         err_body.extend(chunk.iter().take(remaining).copied());
                     }
                 }
-                let (provider_code, raw_excerpt) = parse_http_error_excerpt(&err_body);
-                let body_excerpt = scrub_aws_secrets_in_text(&raw_excerpt);
+                let (provider_code, body_excerpt) = parse_http_error_excerpt(&err_body, &scrub);
                 let err = BedrockError::HttpStatus {
                     status: http_stream.status,
                     provider_code,
@@ -544,7 +554,7 @@ impl BedrockConverseProvider {
             };
 
             let mut emitted_any_observable = false;
-            match parse_converse_stream_receiver(
+            match parse_converse_stream_receiver_scrubbed(
                 http_stream.chunks,
                 &parse_ctx,
                 &parse_options,
@@ -552,6 +562,7 @@ impl BedrockConverseProvider {
                 Some(self.replay_store.as_ref()),
                 &event_tx,
                 &mut emitted_any_observable,
+                &scrub,
             )
             .await
             {
@@ -638,38 +649,21 @@ fn estimate_input_tokens(plan: &ProviderRequestPlan) -> u64 {
     ((chars / 4) as u64).max(1)
 }
 
-fn parse_http_error_excerpt(body: &[u8]) -> (Option<String>, String) {
+fn parse_http_error_excerpt(body: &[u8], scrub: UpstreamScrub<'_>) -> (Option<String>, String) {
     if let Ok(val) = serde_json::from_slice::<Value>(body) {
         let code = val
             .get("__type")
             .or_else(|| val.get("code"))
             .and_then(Value::as_str)
-            .map(ToOwned::to_owned);
+            .map(|raw_code| scrub_error_label(&scrub(raw_code)));
         if let Some(msg) = val
             .get("message")
             .or_else(|| val.get("Message"))
             .and_then(Value::as_str)
         {
-            return (code, truncate_utf8(msg, 512));
+            return (code, scrub_error_message(&scrub(msg)));
         }
     }
-    let text = String::from_utf8_lossy(body);
-    (None, truncate_utf8(text.trim(), 512))
-}
-
-fn truncate_utf8(text: &str, max_bytes: usize) -> String {
-    if text.len() <= max_bytes {
-        return text.to_owned();
-    }
-    let mut end = max_bytes;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    #[expect(
-        clippy::string_slice,
-        reason = "`end` is below `text.len()` and was walked back to a char boundary"
-    )]
-    let mut out = text[..end].to_owned();
-    out.push_str("...");
-    out
+    let text = scrub(&String::from_utf8_lossy(body));
+    (None, upstream_body_excerpt(text.as_bytes(), &[]))
 }

@@ -28,7 +28,7 @@ use crate::{
     config::{BEDROCK_NO_TOOLS_SENTINEL, LogicalCallIdAllocator, PROVIDER_MODULE_ID},
     error::{
         BedrockError, MalformedCorrelationKind, bedrock_stream_exception_status,
-        is_retryable_status,
+        is_retryable_status, scrub_error_label, scrub_error_message,
     },
     eventstream::{EventStreamDecoder, EventStreamMessage},
     replay::{
@@ -66,6 +66,9 @@ pub struct ParseStreamOutcome {
     pub input_transformations: Option<Value>,
     pub emitted_any_delta: bool,
 }
+
+/// Removes the active credentials from upstream error text before it is truncated.
+pub(crate) type UpstreamScrub<'a> = &'a (dyn Fn(&str) -> String + Send + Sync);
 
 enum InProgressBlock {
     Text {
@@ -179,6 +182,33 @@ where
 /// [`tokio::sync::mpsc::Receiver`] directly into persistent [`EventStreamDecoder`] state,
 /// forwarding deltas as soon as each binary `EventStream` frame completes.
 pub async fn parse_converse_stream_receiver(
+    chunks: mpsc::Receiver<Result<Vec<u8>, SdkError>>,
+    ctx: &ParseContext,
+    options: &ParseOptions,
+    call_ids: &LogicalCallIdAllocator,
+    replay_store: Option<&dyn ReplayPayloadStore>,
+    event_tx: &mpsc::Sender<ProviderEvent>,
+    emitted_any_observable: &mut bool,
+) -> Result<ParseStreamOutcome, BedrockError> {
+    parse_converse_stream_receiver_scrubbed(
+        chunks,
+        ctx,
+        options,
+        call_ids,
+        replay_store,
+        event_tx,
+        emitted_any_observable,
+        &str::to_owned,
+    )
+    .await
+}
+
+/// [`parse_converse_stream_receiver`] that also passes in-stream error text through `scrub`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the public signature of `parse_converse_stream_receiver` plus the scrubber"
+)]
+pub(crate) async fn parse_converse_stream_receiver_scrubbed(
     mut chunks: mpsc::Receiver<Result<Vec<u8>, SdkError>>,
     ctx: &ParseContext,
     options: &ParseOptions,
@@ -186,6 +216,7 @@ pub async fn parse_converse_stream_receiver(
     replay_store: Option<&dyn ReplayPayloadStore>,
     event_tx: &mpsc::Sender<ProviderEvent>,
     emitted_any_observable: &mut bool,
+    scrub: UpstreamScrub<'_>,
 ) -> Result<ParseStreamOutcome, BedrockError> {
     let mut decoder = EventStreamDecoder::new();
     let mut state = ConverseStreamState::default();
@@ -194,7 +225,7 @@ pub async fn parse_converse_stream_receiver(
         let chunk = chunk_res.map_err(BedrockError::Broker)?;
         let frames = decoder.push(&chunk)?;
         for frame in frames {
-            let res = state.handle_frame(frame, ctx, event_tx).await;
+            let res = state.handle_frame(frame, ctx, event_tx, scrub).await;
             *emitted_any_observable = state.emitted_any_observable;
             res?;
         }
@@ -230,7 +261,9 @@ where
     for chunk in chunks {
         let frames = decoder.push(chunk)?;
         for frame in frames {
-            let res = state.handle_frame(frame, ctx, event_tx).await;
+            let res = state
+                .handle_frame(frame, ctx, event_tx, &str::to_owned)
+                .await;
             *emitted_any_observable = state.emitted_any_observable;
             res?;
         }
@@ -291,34 +324,28 @@ impl ConverseStreamState {
         frame: EventStreamMessage,
         ctx: &ParseContext,
         event_tx: &mpsc::Sender<ProviderEvent>,
+        scrub: UpstreamScrub<'_>,
     ) -> Result<(), BedrockError> {
         let message_type = frame.message_type().unwrap_or("");
 
         if message_type == "exception" {
-            let code = frame.exception_type().unwrap_or("Exception").to_owned();
-            let status = bedrock_stream_exception_status(&code);
-            let message = extract_exception_message(&frame.payload);
-            return Err(BedrockError::StreamException {
-                code,
-                status,
-                message,
-                retryable: is_retryable_status(status),
-            });
+            return Err(stream_exception(
+                frame.exception_type().unwrap_or("Exception"),
+                &extract_exception_message(&frame.payload),
+                scrub,
+            ));
         }
 
         if message_type == "error" {
-            let code = frame.error_code().unwrap_or("UnknownError").to_owned();
-            let status = bedrock_stream_exception_status(&code);
             let message = frame.error_message().map_or_else(
                 || extract_exception_message(&frame.payload),
                 ToOwned::to_owned,
             );
-            return Err(BedrockError::StreamException {
-                code,
-                status,
-                message,
-                retryable: is_retryable_status(status),
-            });
+            return Err(stream_exception(
+                frame.error_code().unwrap_or("UnknownError"),
+                &message,
+                scrub,
+            ));
         }
 
         if message_type != "event" {
@@ -331,7 +358,8 @@ impl ConverseStreamState {
         } else {
             serde_json::from_slice(&frame.payload).map_err(|error| {
                 BedrockError::MalformedResponse(format!(
-                    "invalid JSON payload for Bedrock event `{event_type}`: {error}"
+                    "invalid JSON payload for Bedrock event `{}`: {error}",
+                    scrub_error_label(&scrub(event_type))
                 ))
             })?
         };
@@ -341,7 +369,8 @@ impl ConverseStreamState {
                 if let Some(role) = payload.get("role").and_then(Value::as_str) {
                     if role != "assistant" {
                         return Err(BedrockError::MalformedResponse(format!(
-                            "unexpected messageStart role `{role}`; expected `assistant`"
+                            "unexpected messageStart role `{}`; expected `assistant`",
+                            scrub_error_label(&scrub(role))
                         )));
                     }
                 }
@@ -525,7 +554,7 @@ impl ConverseStreamState {
                         .and_then(Value::as_str)
                         .filter(|reason| !reason.trim().is_empty())
                     {
-                        self.guardrail_trace_note = Some(action.to_owned());
+                        self.guardrail_trace_note = Some(scrub_error_message(&scrub(action)));
                     }
                 }
             }
@@ -679,7 +708,8 @@ impl ConverseStreamState {
                             logical_call_ids: vec![logical_call_id],
                             native_call_id: None,
                             detail: format!(
-                                "Bedrock toolUse `{name}` at contentBlockIndex {block_idx} has missing or empty toolUseId"
+                                "Bedrock toolUse `{}` at contentBlockIndex {block_idx} has missing or empty toolUseId",
+                                scrub_error_label(&name)
                             ),
                         });
                     }
@@ -691,7 +721,8 @@ impl ConverseStreamState {
                             logical_call_ids: vec![first_logical_id, logical_call_id],
                             native_call_id: Some(tool_use_id.clone()),
                             detail: format!(
-                                "Bedrock toolUse batch contained duplicate toolUseId `{tool_use_id}`"
+                                "Bedrock toolUse batch contained duplicate toolUseId `{}`",
+                                scrub_error_label(&tool_use_id)
                             ),
                         });
                     }
@@ -701,7 +732,8 @@ impl ConverseStreamState {
                     let (arguments_json, raw_args) = if input_json_buf.trim().is_empty() {
                         if !stopped && finish_reason != ProviderFinishReason::ToolCalls {
                             return Err(BedrockError::MalformedResponse(format!(
-                                "toolUse `{name}` at contentBlockIndex {block_idx} did not complete before messageStop"
+                                "toolUse `{}` at contentBlockIndex {block_idx} did not complete before messageStop",
+                                scrub_error_label(&name)
                             )));
                         }
                         (Value::Object(serde_json::Map::new()), "{}".to_owned())
@@ -709,12 +741,14 @@ impl ConverseStreamState {
                         let parsed: Value =
                             serde_json::from_str(&input_json_buf).map_err(|error| {
                                 BedrockError::MalformedResponse(format!(
-                                    "invalid JSON toolUse.input for `{name}`: {error}"
+                                    "invalid JSON toolUse.input for `{}`: {error}",
+                                    scrub_error_label(&name)
                                 ))
                             })?;
                         if !parsed.is_object() {
                             return Err(BedrockError::MalformedResponse(format!(
-                                "toolUse.input for `{name}` must decode to a JSON object"
+                                "toolUse.input for `{}` must decode to a JSON object",
+                                scrub_error_label(&name)
                             )));
                         }
                         (parsed, input_json_buf)
@@ -869,6 +903,16 @@ fn map_stop_reason(reason: Option<&str>) -> ProviderFinishReason {
         Some("max_tokens" | "model_context_window_exceeded") => ProviderFinishReason::Length,
         Some("guardrail_intervened" | "content_filtered") => ProviderFinishReason::ContentFilter,
         _ => ProviderFinishReason::Error,
+    }
+}
+
+fn stream_exception(code: &str, message: &str, scrub: UpstreamScrub<'_>) -> BedrockError {
+    let status = bedrock_stream_exception_status(code);
+    BedrockError::StreamException {
+        code: scrub_error_label(&scrub(code)),
+        status,
+        message: scrub_error_message(&scrub(message)),
+        retryable: is_retryable_status(status),
     }
 }
 

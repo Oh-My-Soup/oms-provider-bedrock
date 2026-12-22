@@ -33,20 +33,21 @@ use oms_contracts::{
     ToolCallSpec, ToolDescriptor, ToolOutcome, ToolOutput, ToolResultBlock, TurnId,
 };
 use oms_provider_bedrock::{
-    AwsCredentialChain, AwsCredentialChainOptions, AwsHttpRequest, AwsHttpResponse,
-    AwsHttpTransport, BEDROCK_NO_TOOLS_SENTINEL, BedrockAdaptiveEffort, BedrockAuthMode,
-    BedrockConfig, BedrockConverseProvider, BedrockDiscoveryAuth, BedrockDiscoveryClient,
-    BedrockError, BedrockGeoScope, BedrockGuardrailConfig, BedrockGuardrailTrace,
-    BedrockModelCapabilities, BedrockPrefixMismatchBehavior, BedrockReasoningApiKind,
-    BedrockReasoningSummary, BedrockRegionResolveInput, BedrockThinkingConfig,
-    BedrockThinkingDisplay, BedrockToolChoice, DynamicAwsCredentialBroker, EncodeOptions,
-    FILE_SESSION_CREDS_TTL_MS, FixedClock, InMemoryImageBlobResolver, LogicalCallIdAllocator,
-    MapAwsEnv, ParseContext, ParseOptions, bedrock_foundation_key, bedrock_profile_name,
+    AwsBrokerSecretEntry, AwsCredentialChain, AwsCredentialChainOptions, AwsCredentials,
+    AwsHttpRequest, AwsHttpResponse, AwsHttpTransport, AwsSigningBroker, BEDROCK_NO_TOOLS_SENTINEL,
+    BedrockAdaptiveEffort, BedrockAuthMode, BedrockConfig, BedrockConverseProvider,
+    BedrockDiscoveryAuth, BedrockDiscoveryClient, BedrockError, BedrockGeoScope,
+    BedrockGuardrailConfig, BedrockGuardrailTrace, BedrockModelCapabilities,
+    BedrockPrefixMismatchBehavior, BedrockReasoningApiKind, BedrockReasoningSummary,
+    BedrockRegionResolveInput, BedrockThinkingConfig, BedrockThinkingDisplay, BedrockToolChoice,
+    DynamicAwsCredentialBroker, EncodeOptions, EventStreamHeaderValue, FILE_SESSION_CREDS_TTL_MS,
+    FixedClock, InMemoryImageBlobResolver, LogicalCallIdAllocator, MapAwsEnv, ParseContext,
+    ParseOptions, ScopedAwsCredentialBroker, bedrock_foundation_key, bedrock_profile_name,
     bedrock_profile_rank, encode_converse_request, encode_converse_request_with_options,
-    encode_eventstream_exception, encode_eventstream_json_event, extract_xml_tag,
-    has_configured_aws_profile_with_env, is_bedrock_request_metadata_value, parse_aws_ini,
-    parse_converse_stream_bytes_with_options, parse_iso8601_utc_ms, parse_posix_command,
-    resolve_aws_ambient_region_with_env, resolve_bedrock_converse_endpoint,
+    encode_eventstream_exception, encode_eventstream_frame, encode_eventstream_json_event,
+    extract_xml_tag, has_configured_aws_profile_with_env, is_bedrock_request_metadata_value,
+    parse_aws_ini, parse_converse_stream_bytes_with_options, parse_iso8601_utc_ms,
+    parse_posix_command, resolve_aws_ambient_region_with_env, resolve_bedrock_converse_endpoint,
     resolve_bedrock_region_with_env, sanitize_request_metadata, scrub_aws_secrets_in_text,
     should_load_aws_shared_config_with_env, sts_endpoint_url,
 };
@@ -1541,6 +1542,343 @@ async fn test_encode_and_parse_full_converse_parity() {
     .unwrap_err();
     assert!(matches!(inc_err, BedrockError::IncompleteStream(_)));
     assert!(inc_err.is_retryable());
+}
+
+const SCRUB_SECRET_KEY: &str = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYsecretkey0";
+const SCRUB_SESSION_TOKEN: &str = "FwoGZXIvYXdzEsessiontokenvalue/abc+def==";
+
+/// Run one signed turn against a server that answers with `status_line` and `body`, once with a
+/// broker that holds static credentials and once with one that resolves them.
+async fn signed_turn_errors(status_line: &str, body: &[u8]) -> Vec<BedrockError> {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let mut resp = format!(
+        "HTTP/1.1 {status_line}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    resp.extend_from_slice(body);
+    let server = tokio::spawn(async move {
+        loop {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            read_http_request(&mut sock).await;
+            sock.write_all(&resp).await.unwrap();
+            let _ = sock.shutdown().await;
+        }
+    });
+
+    let model_id = "us.anthropic.claude-sonnet-4-6-v1:0";
+    let endpoint =
+        resolve_bedrock_converse_endpoint("us-east-1", model_id, Some(&base_url)).unwrap();
+    let origin = canonical_origin(&Url::parse(&endpoint).unwrap()).unwrap();
+    let handle = SecretHandleId::new("scrub-handle").unwrap();
+
+    let scoped =
+        ScopedAwsCredentialBroker::with_scoped_http_broker(LiveEpochFence::initial()).unwrap();
+    scoped
+        .register_credentials(
+            AwsBrokerSecretEntry::new(
+                handle.clone(),
+                AwsCredentials::new(
+                    "AKIASCRUBTEST0000001",
+                    SCRUB_SECRET_KEY,
+                    Some(SCRUB_SESSION_TOKEN.to_owned()),
+                ),
+                vec![origin.clone()],
+                vec!["/model/".to_owned()],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+    let (transport, _) = MockAwsTransport::new(|_| panic!("env credentials need no HTTP"));
+    let chain = Arc::new(AwsCredentialChain::new(
+        Arc::new(
+            MapAwsEnv::new()
+                .with_var("AWS_ACCESS_KEY_ID", "AKIASCRUBTEST0000001")
+                .with_var("AWS_SECRET_ACCESS_KEY", SCRUB_SECRET_KEY)
+                .with_var("AWS_SESSION_TOKEN", SCRUB_SESSION_TOKEN),
+        ),
+        Arc::new(transport),
+        Arc::new(FixedClock::new(1_781_000_000_000)),
+        AwsCredentialChainOptions::default(),
+    ));
+    let dynamic = DynamicAwsCredentialBroker::with_scoped_http_broker(
+        LiveEpochFence::initial(),
+        chain,
+        handle.clone(),
+        None,
+        vec![origin],
+        vec!["/model/".to_owned()],
+    )
+    .unwrap();
+
+    let brokers: [Arc<dyn AwsSigningBroker>; 2] = [Arc::new(scoped), Arc::new(dynamic)];
+    let mut errors = Vec::new();
+    for broker in brokers {
+        let cfg = BedrockConfig::new(
+            "us-east-1",
+            model_id,
+            ProviderAccountAffinity::new("acct-scrub").unwrap(),
+            BedrockAuthMode::SigV4 {
+                secret_handle: handle.clone(),
+            },
+        )
+        .with_base_url(&base_url)
+        .with_max_retries(0);
+        let provider = BedrockConverseProvider::new_with_sigv4(cfg, broker).unwrap();
+        let plan = mk_plan(
+            1,
+            model_id,
+            vec![mk_msg(
+                1,
+                None,
+                1,
+                MessageRole::User,
+                vec![ContentBlock::Text {
+                    text: "hello".to_owned(),
+                }],
+            )],
+            Vec::new(),
+        );
+        let (tx, _rx) = mpsc::channel(16);
+        errors.push(provider.stream_turn_typed(plan, tx).await.unwrap_err());
+    }
+    server.abort();
+    errors
+}
+
+#[tokio::test]
+async fn test_upstream_error_text_is_scrubbed_and_bounded() {
+    // HTTP error code and message.
+    let body = json!({
+        "__type": "Denied AKIAIOSFODNN7EXAMPLE",
+        "message": format!(
+            "key {SCRUB_SECRET_KEY} token {SCRUB_SESSION_TOKEN} other Bearer secret_tok_99 end"
+        )
+    });
+    for err in signed_turn_errors("400 Bad Request", body.to_string().as_bytes()).await {
+        assert_eq!(
+            err,
+            BedrockError::HttpStatus {
+                status: 400,
+                provider_code: Some("Denied [REDACTED_AWS_KEY]".to_owned()),
+                body_excerpt: "key [REDACTED] token [REDACTED] other Bearer [REDACTED] end"
+                    .to_owned(),
+                retryable: false,
+            }
+        );
+    }
+
+    // Secrets across the 512-byte limit, in a JSON message and in a raw body.
+    let pad = "x ".repeat(250);
+    for secret in [
+        SCRUB_SECRET_KEY,
+        SCRUB_SESSION_TOKEN,
+        "AKIAIOSFODNN7EXAMPLE",
+    ] {
+        let text = format!("{pad}{secret} tail");
+        for body in [json!({ "message": text }).to_string(), text.clone()] {
+            for err in signed_turn_errors("400 Bad Request", body.as_bytes()).await {
+                let BedrockError::HttpStatus { body_excerpt, .. } = err else {
+                    panic!("expected HttpStatus, got {err:?}");
+                };
+                assert!(
+                    !body_excerpt.contains(secret.split_at(4).0),
+                    "{body_excerpt}"
+                );
+                assert!(body_excerpt.len() <= 515);
+            }
+        }
+    }
+
+    // In-stream exception and error frames.
+    let long_message = format!(
+        "key {SCRUB_SECRET_KEY} Bearer secret_tok_99 {}",
+        "y ".repeat(600)
+    );
+    let exception = encode_eventstream_exception("validationException", &long_message).unwrap();
+    let error_frame = encode_eventstream_frame(
+        &[
+            (
+                ":message-type",
+                EventStreamHeaderValue::String("error".to_owned()),
+            ),
+            (
+                ":error-code",
+                EventStreamHeaderValue::String("AKIAIOSFODNN7EXAMPLE".to_owned()),
+            ),
+            (
+                ":error-message",
+                EventStreamHeaderValue::String(long_message),
+            ),
+        ],
+        b"",
+    )
+    .unwrap();
+    for (frame, expected_code) in [
+        (exception, "validationException"),
+        (error_frame, "[REDACTED_AWS_KEY]"),
+    ] {
+        for err in signed_turn_errors("200 OK", &frame).await {
+            let BedrockError::StreamException { code, message, .. } = err else {
+                panic!("expected StreamException, got {err:?}");
+            };
+            assert_eq!(code, expected_code);
+            assert!(
+                message.starts_with("key [REDACTED] Bearer [REDACTED] y"),
+                "{message}"
+            );
+            assert!(message.len() <= 515);
+        }
+    }
+
+    // Bedrock API keys have no broker that can name them, so they are matched by pattern.
+    assert_eq!(
+        scrub_aws_secrets_in_text(
+            "bad ABSKQmVkcm9jaw==, bedrock-api-key-YmVkcm9jaw== or Bearer  spaced_tok"
+        ),
+        "bad [REDACTED], [REDACTED] or Bearer [REDACTED]"
+    );
+}
+
+#[tokio::test]
+async fn test_credential_and_discovery_errors_hide_the_secrets_they_sent() {
+    let error_transport = |body: String| {
+        MockAwsTransport::new(move |_| {
+            Ok(AwsHttpResponse {
+                status: 400,
+                headers: BTreeMap::new(),
+                body: body.clone().into_bytes(),
+            })
+        })
+        .0
+    };
+    let resolve_error =
+        |env: MapAwsEnv, transport: MockAwsTransport, profile: Option<&'static str>| async move {
+            AwsCredentialChain::new(
+                Arc::new(env),
+                Arc::new(transport),
+                Arc::new(FixedClock::new(1_781_000_000_000)),
+                AwsCredentialChainOptions::default(),
+            )
+            .resolve(profile, Some("us-east-1"))
+            .await
+            .unwrap_err()
+            .to_string()
+        };
+    let long_tail = "y ".repeat(600);
+
+    let tmp = tempfile::tempdir().unwrap();
+    let aws_dir = tmp.path().join(".aws");
+    let sso_cache_dir = aws_dir.join("sso").join("cache");
+    std::fs::create_dir_all(&sso_cache_dir).unwrap();
+    std::fs::write(
+        aws_dir.join("config"),
+        "[profile sso-dev]\nsso_session = corp-sso\nsso_account_id = 123456789012\nsso_role_name = Dev\n\n[sso-session corp-sso]\nsso_start_url = https://corp.awsapps.com/start\nsso_region = us-east-1\n\n[profile assumed]\nrole_arn = arn:aws:iam::111122223333:role/RoleA\nsource_profile = base\n",
+    )
+    .unwrap();
+    std::fs::write(
+        aws_dir.join("credentials"),
+        "[base]\naws_access_key_id = AKIABASESTATIC000001\naws_secret_access_key = base_secret_value\n",
+    )
+    .unwrap();
+    let sso_cache_file =
+        sso_cache_dir.join(format!("{}.json", hex::encode(Sha1::digest(b"corp-sso"))));
+    let write_sso_cache = |expires_at: &str| {
+        std::fs::write(
+            &sso_cache_file,
+            json!({
+                "accessToken": "sso_access_value",
+                "expiresAt": expires_at,
+                "clientId": "cid-123",
+                "clientSecret": "sso_client_value",
+                "refreshToken": "sso_refresh_value"
+            })
+            .to_string(),
+        )
+        .unwrap();
+    };
+
+    // SSO token refresh.
+    write_sso_cache("2026-01-01T00:00:00Z");
+    let err = resolve_error(
+        MapAwsEnv::new().with_home(tmp.path()),
+        error_transport(format!(
+            "bad sso_client_value sso_refresh_value {long_tail}"
+        )),
+        Some("sso-dev"),
+    )
+    .await;
+    assert!(err.contains("bad [REDACTED] [REDACTED] y"), "{err}");
+    assert!(err.len() < 1_000, "{err}");
+
+    // SSO role credentials.
+    write_sso_cache("2027-01-01T00:00:00Z");
+    let err = resolve_error(
+        MapAwsEnv::new().with_home(tmp.path()),
+        error_transport(format!("bad sso_access_value {long_tail}")),
+        Some("sso-dev"),
+    )
+    .await;
+    assert!(err.contains("bad [REDACTED] y"), "{err}");
+    assert!(err.len() < 1_000, "{err}");
+
+    // STS AssumeRole.
+    let err = resolve_error(
+        MapAwsEnv::new().with_home(tmp.path()),
+        error_transport(format!(
+            "<Error><Code>Denied</Code><Message>bad base_secret_value {long_tail}</Message></Error>"
+        )),
+        Some("assumed"),
+    )
+    .await;
+    assert!(err.contains("Denied): bad [REDACTED] y"), "{err}");
+    assert!(err.len() < 1_000, "{err}");
+
+    // STS AssumeRoleWithWebIdentity.
+    let token_path = tmp.path().join("oidc-token");
+    std::fs::write(&token_path, "web_identity_value\n").unwrap();
+    let err = resolve_error(
+        MapAwsEnv::new()
+            .with_var(
+                "AWS_WEB_IDENTITY_TOKEN_FILE",
+                token_path.to_string_lossy().as_ref(),
+            )
+            .with_var("AWS_ROLE_ARN", "arn:aws:iam::123456789012:role/Eks"),
+        error_transport(format!("bad web_identity_value {long_tail}")),
+        None,
+    )
+    .await;
+    assert!(err.contains("bad [REDACTED] y"), "{err}");
+    assert!(err.len() < 1_000, "{err}");
+
+    // ECS container credentials.
+    let err = resolve_error(
+        MapAwsEnv::new()
+            .with_home(tmp.path())
+            .with_var("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "/creds")
+            .with_var("AWS_CONTAINER_AUTHORIZATION_TOKEN", "ecs_auth_value"),
+        error_transport(format!("bad ecs_auth_value {long_tail}")),
+        None,
+    )
+    .await;
+    assert!(err.contains("bad [REDACTED] y"), "{err}");
+    assert!(err.len() < 1_000, "{err}");
+
+    // Model discovery.
+    let client = BedrockDiscoveryClient::new(
+        BedrockDiscoveryAuth::BearerToken("discovery_value".to_owned()),
+        Arc::new(error_transport(format!("bad discovery_value {long_tail}"))),
+        Arc::new(FixedClock::new(1_781_000_000_000)),
+    );
+    let err = client
+        .list_foundation_models("us-east-1")
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("bad [REDACTED] y"), "{err}");
+    assert!(err.len() < 1_000, "{err}");
 }
 
 // ============================================================================

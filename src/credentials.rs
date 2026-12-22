@@ -33,7 +33,7 @@ use std::{
     path::{Path, PathBuf},
     pin::Pin,
     sync::{
-        Arc,
+        Arc, PoisonError, RwLock,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -53,7 +53,9 @@ use url::Url;
 
 use crate::{
     config::{Clock, SystemClock},
-    error::BedrockError,
+    error::{
+        BedrockError, scrub_error_label, scrub_error_message, scrub_literals, upstream_body_excerpt,
+    },
     profile::{
         AwsEnv, AwsIniFile, ProcessAwsEnv, aws_shared_file_paths_with_env,
         load_aws_profile_with_env, resolve_aws_profile_with_env, resolve_aws_region_with_env,
@@ -61,7 +63,8 @@ use crate::{
     },
     sigv4::{
         AwsCredentials, AwsSignedHttpRequest, AwsSigningBroker, SIGNER_OWNED_HEADERS,
-        SigV4SignRequest, encode_rfc3986, scrub_aws_secrets_in_text, sign_request,
+        SigV4SignRequest, encode_rfc3986, scrub_aws_credentials, scrub_aws_secrets_in_text,
+        sign_request,
     },
 };
 
@@ -887,12 +890,10 @@ impl AwsCredentialChain {
                         })
                         .await?;
                     if !(200..300).contains(&resp.status) {
-                        let excerpt =
-                            scrub_aws_secrets_in_text(&String::from_utf8_lossy(&resp.body));
                         return Err(BedrockError::CredentialResolution(format!(
                             "AWS SSO OIDC token refresh failed (HTTP {}) for profile `{profile}`: {}; run `aws sso login --profile {profile}`",
                             resp.status,
-                            excerpt.trim()
+                            upstream_body_excerpt(&resp.body, &[rt, csec])
                         )));
                     }
                     let refreshed: Value = serde_json::from_slice(&resp.body).map_err(|error| {
@@ -954,7 +955,7 @@ impl AwsCredentialChain {
             encode_rfc3986(role_name)
         );
         let mut headers = BTreeMap::new();
-        headers.insert("x-amz-sso_bearer_token".to_owned(), bearer);
+        headers.insert("x-amz-sso_bearer_token".to_owned(), bearer.clone());
         headers.insert("accept".to_owned(), "application/json".to_owned());
 
         let resp = self
@@ -969,11 +970,10 @@ impl AwsCredentialChain {
             .await?;
 
         if !(200..300).contains(&resp.status) {
-            let excerpt = scrub_aws_secrets_in_text(&String::from_utf8_lossy(&resp.body));
             return Err(BedrockError::CredentialResolution(format!(
                 "AWS SSO GetRoleCredentials failed (HTTP {}) for profile `{profile}`: {}",
                 resp.status,
-                excerpt.trim()
+                upstream_body_excerpt(&resp.body, &[&bearer])
             )));
         }
 
@@ -1078,7 +1078,12 @@ impl AwsCredentialChain {
             })
             .await?;
 
-        parse_sts_credentials_xml(&resp, "STS AssumeRoleWithWebIdentity", "web_identity")
+        parse_sts_credentials_xml(
+            &resp,
+            "STS AssumeRoleWithWebIdentity",
+            "web_identity",
+            &[token],
+        )
     }
 
     #[expect(
@@ -1161,6 +1166,10 @@ impl AwsCredentialChain {
             &resp,
             "STS AssumeRole",
             &format!("profile:{profile}(assume_role)"),
+            &[
+                &source_creds.secret_access_key,
+                source_creds.session_token.as_deref().unwrap_or_default(),
+            ],
         )
     }
 
@@ -1348,6 +1357,7 @@ impl AwsCredentialChain {
         } else if let Some(tok) = self.env.get("AWS_CONTAINER_AUTHORIZATION_TOKEN") {
             headers.insert("authorization".to_owned(), tok);
         }
+        let auth_token = headers.get("authorization").cloned().unwrap_or_default();
 
         let resp = self
             .transport
@@ -1361,11 +1371,10 @@ impl AwsCredentialChain {
             .await?;
 
         if !(200..300).contains(&resp.status) {
-            let excerpt = scrub_aws_secrets_in_text(&String::from_utf8_lossy(&resp.body));
             return Err(BedrockError::CredentialResolution(format!(
                 "ECS container credential endpoint returned HTTP {}: {}",
                 resp.status,
-                excerpt.trim()
+                upstream_body_excerpt(&resp.body, &[&auth_token])
             )));
         }
 
@@ -1457,7 +1466,8 @@ impl AwsCredentialChain {
 
         if !(200..300).contains(&creds_resp.status) {
             return Err(BedrockError::CredentialResolution(format!(
-                "EC2 IMDSv2 role `{role_name}` credentials returned HTTP {}",
+                "EC2 IMDSv2 role `{}` credentials returned HTTP {}",
+                scrub_error_label(role_name),
                 creds_resp.status
             )));
         }
@@ -1534,22 +1544,24 @@ fn is_allowed_ecs_http_host(url: &Url) -> bool {
     }
 }
 
+/// Parse an STS response. `sent_secrets` are the secrets its request carried, which are
+/// removed from error text.
 fn parse_sts_credentials_xml(
     resp: &AwsHttpResponse,
     op_name: &str,
     source: &str,
+    sent_secrets: &[&str],
 ) -> Result<ResolvedAwsCredentials, BedrockError> {
     let xml = String::from_utf8_lossy(&resp.body);
     if !(200..300).contains(&resp.status) {
         let code = extract_xml_tag(&xml, "Code").unwrap_or_else(|| "StsError".to_owned());
-        let msg = extract_xml_tag(&xml, "Message")
-            .unwrap_or_else(|| xml.trim().chars().take(256).collect());
-        return Err(BedrockError::CredentialResolution(
-            scrub_aws_secrets_in_text(&format!(
-                "{op_name} failed (HTTP {}, {code}): {msg}",
-                resp.status
-            )),
-        ));
+        let msg = extract_xml_tag(&xml, "Message").unwrap_or_else(|| xml.trim().to_owned());
+        return Err(BedrockError::CredentialResolution(format!(
+            "{op_name} failed (HTTP {}, {}): {}",
+            resp.status,
+            scrub_error_label(&scrub_literals(&code, sent_secrets)),
+            scrub_error_message(&scrub_literals(&msg, sent_secrets))
+        )));
     }
 
     let access_key_id = extract_xml_tag(&xml, "AccessKeyId")
@@ -2029,6 +2041,9 @@ pub struct DynamicAwsCredentialBroker {
     profile: Option<String>,
     allowed_origins: Vec<String>,
     allowed_path_prefixes: Vec<String>,
+    /// The last two credentials used to sign, newest first, for scrubbing upstream error text.
+    /// Two, because a turn signed before a refresh can still fail after it.
+    signed_with: RwLock<Vec<AwsCredentials>>,
 }
 
 impl fmt::Debug for DynamicAwsCredentialBroker {
@@ -2078,6 +2093,7 @@ impl DynamicAwsCredentialBroker {
             profile,
             allowed_origins: normalized_origins,
             allowed_path_prefixes,
+            signed_with: RwLock::new(Vec::new()),
         })
     }
 
@@ -2105,6 +2121,19 @@ impl DynamicAwsCredentialBroker {
     /// Borrow the underlying [`AwsCredentialChain`].
     pub fn chain(&self) -> &Arc<AwsCredentialChain> {
         &self.chain
+    }
+
+    fn remember_signing_credentials(&self, creds: &AwsCredentials) {
+        let mut recent = self
+            .signed_with
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        if recent.first() == Some(creds) {
+            return;
+        }
+        recent.retain(|known| known != creds);
+        recent.insert(0, creds.clone());
+        recent.truncate(2);
     }
 
     fn scrub_with_creds(creds: &AwsCredentials, text: &str) -> String {
@@ -2253,6 +2282,7 @@ impl DynamicAwsCredentialBroker {
                 &error.to_string(),
             ))
         })?;
+        self.remember_signing_credentials(&resolved.credentials);
 
         let mut wire_headers = sign_headers;
         wire_headers.insert("x-amz-date".to_owned(), signed.x_amz_date);
@@ -2334,5 +2364,15 @@ impl AwsSigningBroker for DynamicAwsCredentialBroker {
         self.chain
             .invalidate(Some(&target_profile), Some(region))
             .await
+    }
+
+    fn scrub_upstream_text(&self, text: &str) -> String {
+        self.signed_with
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .fold(text.to_owned(), |scrubbed, creds| {
+                scrub_aws_credentials(creds, &scrubbed)
+            })
     }
 }

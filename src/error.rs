@@ -1,11 +1,13 @@
 //! Error definitions and in-stream exception HTTP status mapping for
 //! `oms-provider-bedrock` (RFC-0001 v5 §4.4 Slot 1, R9–R11, R19, B4, B5).
 
-use std::fmt;
+use std::{cmp::Reverse, fmt};
 
 use oms_contracts::{ContractError, LogicalCallId};
 use oms_sdk::SdkError;
 use thiserror::Error;
+
+use crate::{scrub, sigv4::scrub_aws_secrets_in_text};
 
 /// Classification of an RFC-0001 B4 malformed native correlation failure for
 /// Amazon Bedrock Converse `toolUse` blocks.
@@ -198,4 +200,38 @@ impl From<BedrockError> for SdkError {
             other => Self::Internal(other.to_string()),
         }
     }
+}
+
+const REDACTED_CREDENTIAL: &str = "[REDACTED]";
+
+/// Replace every complete copy of `secrets` in `text`, longest first so that a secret
+/// containing another one leaves no remainder.
+pub(crate) fn scrub_literals(text: &str, secrets: &[&str]) -> String {
+    let mut ordered: Vec<&str> = secrets
+        .iter()
+        .copied()
+        .filter(|secret| !secret.is_empty())
+        .collect();
+    ordered.sort_unstable_by_key(|secret| Reverse(secret.len()));
+    ordered
+        .into_iter()
+        .fold(text.to_owned(), |scrubbed, secret| {
+            scrubbed.replace(secret, REDACTED_CREDENTIAL)
+        })
+}
+
+/// Scrub and bound an upstream error message.
+pub(crate) fn scrub_error_message(raw: &str) -> String {
+    scrub::scrub_error_message(&scrub_aws_secrets_in_text(raw))
+}
+
+/// Scrub and bound a short upstream value (error code, tool name or native ID) for error text.
+pub(crate) fn scrub_error_label(raw: &str) -> String {
+    scrub::scrub_error_label(&scrub_aws_secrets_in_text(raw))
+}
+
+/// Scrubbed excerpt of an upstream error body, without the `secrets` sent in its request.
+pub(crate) fn upstream_body_excerpt(body: &[u8], secrets: &[&str]) -> String {
+    let text = scrub_literals(&String::from_utf8_lossy(body), secrets);
+    scrub::scrub_raw_body_excerpt(scrub_aws_secrets_in_text(&text).as_bytes())
 }
