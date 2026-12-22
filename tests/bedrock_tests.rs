@@ -654,7 +654,7 @@ async fn test_3_live_tokio_converse_stream_sigv4_reasoning_replay_and_tool_turn2
 
     assert_eq!(res1.response_id.as_deref(), Some("req-bedrock-turn-1"));
     assert_eq!(res1.finish_reason, ProviderFinishReason::ToolCalls);
-    assert_eq!(res1.usage.input_tokens, 120);
+    assert_eq!(res1.usage.input_tokens, 220); // 120 + 80 + 20
     assert_eq!(res1.usage.output_tokens, 45);
     assert_eq!(res1.usage.cached_input_tokens, 80);
     assert_eq!(res1.tool_calls.len(), 1);

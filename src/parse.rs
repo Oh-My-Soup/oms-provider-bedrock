@@ -294,6 +294,8 @@ struct ConverseStreamState {
     guardrail_trace_note: Option<String>,
     blocks: BTreeMap<usize, InProgressBlock>,
     usage: TokenUsage,
+    /// `inputTokens`, which leaves out what was read from or written to the prompt cache.
+    uncached_input_tokens: u64,
     cache_write_input_tokens: u64,
 }
 
@@ -527,10 +529,9 @@ impl ConverseStreamState {
             }
             "metadata" => {
                 if let Some(usage) = payload.get("usage").and_then(Value::as_object) {
-                    self.usage.input_tokens = usage
-                        .get("inputTokens")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(self.usage.input_tokens);
+                    if let Some(uncached) = usage.get("inputTokens").and_then(Value::as_u64) {
+                        self.uncached_input_tokens = uncached;
+                    }
                     self.usage.output_tokens = usage
                         .get("outputTokens")
                         .and_then(Value::as_u64)
@@ -542,6 +543,10 @@ impl ConverseStreamState {
                     if let Some(cw) = usage.get("cacheWriteInputTokens").and_then(Value::as_u64) {
                         self.cache_write_input_tokens = cw;
                     }
+                    self.usage.input_tokens = self
+                        .uncached_input_tokens
+                        .saturating_add(self.usage.cached_input_tokens)
+                        .saturating_add(self.cache_write_input_tokens);
                     self.emit_observable(event_tx, ProviderEvent::UsageUpdate(self.usage))
                         .await?;
                 }
