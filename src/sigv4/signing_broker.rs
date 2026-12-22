@@ -67,9 +67,10 @@ pub trait AwsSigningBroker: Send + Sync {
         })
     }
 
-    /// Optionally invalidate cached dynamic AWS credentials (e.g., on HTTP 401/403).
-    /// Returns `true` when cached dynamic credentials were evicted and retrying once
-    /// with refreshed credentials is warranted; static brokers return `false`.
+    /// Forget cached AWS credentials after AWS refused them (HTTP 401/403).
+    ///
+    /// Returns `true` if the broker looks the credentials up again for the next request, so that
+    /// one retry is worthwhile. Brokers with fixed credentials return `false`.
     async fn invalidate_credentials(&self, _secret_handle: &SecretHandleId, _region: &str) -> bool {
         false
     }

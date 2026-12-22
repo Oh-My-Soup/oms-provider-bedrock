@@ -390,3 +390,34 @@ async fn a_revocation_during_the_credential_lookup_stops_the_request() {
     assert!(matches!(error, SdkError::StaleEpoch(_)), "{error:?}");
     assert_eq!(http.requests.lock().unwrap().len(), 1);
 }
+
+#[tokio::test]
+async fn every_turn_that_was_refused_may_retry_with_new_credentials() {
+    let handle = SecretHandleId::new("aws").unwrap();
+    let lookups = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&lookups);
+    let broker = container_broker(
+        LiveEpochFence::initial(),
+        move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+        },
+        Arc::new(RecordingHttp::default()),
+        &handle,
+    );
+    broker
+        .sign_and_execute(signed_request(&handle))
+        .await
+        .unwrap();
+
+    // Two turns were signed with these credentials, and AWS refuses both.
+    assert!(broker.invalidate_credentials(&handle, "us-east-1").await);
+    assert!(broker.invalidate_credentials(&handle, "us-east-1").await);
+    let other = SecretHandleId::new("other").unwrap();
+    assert!(!broker.invalidate_credentials(&other, "us-east-1").await);
+
+    broker
+        .sign_and_execute(signed_request(&handle))
+        .await
+        .unwrap();
+    assert_eq!(lookups.load(Ordering::SeqCst), 2);
+}

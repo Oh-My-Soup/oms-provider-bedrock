@@ -222,7 +222,10 @@ impl AwsSigningBroker for DynamicAwsCredentialBroker {
             resolve_aws_profile_with_env(self.profile.as_deref(), self.chain.env.as_ref());
         self.chain
             .invalidate(Some(&target_profile), Some(region))
-            .await
+            .await;
+        // Another turn that was refused at the same time may have emptied the cache already. This
+        // turn was signed with the old credentials too, so it needs its retry all the same.
+        true
     }
 
     fn scrub_upstream_text(&self, text: &str) -> String {
