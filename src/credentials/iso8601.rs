@@ -1,5 +1,7 @@
 //! UTC timestamps in AWS credential responses and SSO cache files.
 
+use std::str::FromStr;
+
 use crate::sigv4::format_amz_date;
 
 /// Pure-Rust RFC-3339 / ISO-8601 UTC timestamp parser returning Unix epoch milliseconds.
@@ -51,12 +53,12 @@ pub fn parse_iso8601_utc_ms(raw: &str) -> Option<u64> {
         return None;
     };
 
-    let year: i64 = text.get(0..4)?.parse().ok()?;
-    let month: u32 = text.get(5..7)?.parse().ok()?;
-    let day: u32 = text.get(8..10)?.parse().ok()?;
-    let hour: u64 = text.get(11..13)?.parse().ok()?;
-    let minute: u64 = text.get(14..16)?.parse().ok()?;
-    let second: u64 = text.get(17..19)?.parse().ok()?;
+    let year: i64 = parse_digits(text.get(0..4)?)?;
+    let month: u32 = parse_digits(text.get(5..7)?)?;
+    let day: u32 = parse_digits(text.get(8..10)?)?;
+    let hour: u64 = parse_digits(text.get(11..13)?)?;
+    let minute: u64 = parse_digits(text.get(14..16)?)?;
+    let second: u64 = parse_digits(text.get(17..19)?)?;
 
     if !(1..=12).contains(&month)
         || !(1..=31).contains(&day)
@@ -90,16 +92,16 @@ pub fn parse_iso8601_utc_ms(raw: &str) -> Option<u64> {
         0
     } else if let &[sign_byte @ (b'+' | b'-'), _, _, b':', _, _] = rest.as_bytes() {
         let sign: i64 = if sign_byte == b'+' { 1 } else { -1 };
-        let oh: i64 = rest.get(1..3)?.parse().ok()?;
-        let om: i64 = rest.get(4..6)?.parse().ok()?;
+        let oh: i64 = parse_digits(rest.get(1..3)?)?;
+        let om: i64 = parse_digits(rest.get(4..6)?)?;
         if oh > 23 || om > 59 {
             return None;
         }
         sign * (oh * 3_600 + om * 60)
     } else if let &[sign_byte @ (b'+' | b'-'), _, _, _, _] = rest.as_bytes() {
         let sign: i64 = if sign_byte == b'+' { 1 } else { -1 };
-        let oh: i64 = rest.get(1..3)?.parse().ok()?;
-        let om: i64 = rest.get(3..5)?.parse().ok()?;
+        let oh: i64 = parse_digits(rest.get(1..3)?)?;
+        let om: i64 = parse_digits(rest.get(3..5)?)?;
         if oh > 23 || om > 59 {
             return None;
         }
@@ -118,6 +120,15 @@ pub fn parse_iso8601_utc_ms(raw: &str) -> Option<u64> {
     }
     let ms = (secs_utc as u64).checked_mul(1_000)?.checked_add(millis)?;
     Some(ms)
+}
+
+/// Parse a field that has only digits. `parse` alone also accepts a sign.
+fn parse_digits<T: FromStr>(field: &str) -> Option<T> {
+    if field.bytes().all(|byte| byte.is_ascii_digit()) {
+        field.parse().ok()
+    } else {
+        None
+    }
 }
 
 /// Howard Hinnant's `days_from_civil` (days since 1970-01-01 in proleptic Gregorian calendar).
@@ -160,4 +171,26 @@ pub(super) fn format_iso8601_utc(unix_secs: u64) -> String {
         &long_date[11..13],
         &long_date[13..15],
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fields_with_a_sign_are_refused() {
+        assert_eq!(
+            parse_iso8601_utc_ms("2026-06-15T12:30:45+0200"),
+            Some(1_781_519_445_000)
+        );
+        for text in [
+            "+026-06-15T12:30:45Z",
+            "2026-+6-15T12:30:45Z",
+            "2026-06-15T12:30:+5Z",
+            "2026-06-15T12:30:45+-2:00",
+            "2026-06-15T12:30:45++200",
+        ] {
+            assert_eq!(parse_iso8601_utc_ms(text), None, "{text}");
+        }
+    }
 }
