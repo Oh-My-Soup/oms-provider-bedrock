@@ -1563,6 +1563,24 @@ async fn test_encode_and_parse_full_converse_parity() {
     .unwrap_err();
     assert!(matches!(inc_err, BedrockError::IncompleteStream(_)));
     assert!(inc_err.is_retryable());
+
+    // The same when the connection ends inside a frame.
+    for length in [5, truncated.len() - 1] {
+        let cut_err = parse_converse_stream_bytes_with_options(
+            &truncated[..length],
+            &ctx,
+            &ParseOptions::default(),
+            &alloc,
+            None,
+            &tx2,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(cut_err, BedrockError::IncompleteStream(_)),
+            "{cut_err:?}"
+        );
+    }
 }
 
 const SCRUB_SECRET_KEY: &str = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYsecretkey0";

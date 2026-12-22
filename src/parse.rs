@@ -165,17 +165,19 @@ pub async fn parse_converse_stream_chunks_with_options<'a, I>(
 where
     I: IntoIterator<Item = &'a [u8]>,
 {
-    let mut emitted_flag = false;
-    parse_converse_stream_chunks_tracked(
-        chunks,
-        ctx,
-        options,
-        call_ids,
-        replay_store,
-        event_tx,
-        &mut emitted_flag,
-    )
-    .await
+    let mut decoder = EventStreamDecoder::new();
+    let mut state = ConverseStreamState::default();
+    for chunk in chunks {
+        for frame in decoder.push(chunk)? {
+            state
+                .handle_frame(frame, ctx, event_tx, &str::to_owned)
+                .await?;
+        }
+    }
+    check_stream_end(&mut decoder)?;
+    state
+        .finalize(ctx, options, call_ids, replay_store, event_tx)
+        .await
 }
 
 /// Incrementally parse live HTTP response chunks arriving from an async
@@ -230,7 +232,7 @@ pub(crate) async fn parse_converse_stream_receiver_scrubbed(
             res?;
         }
     }
-    decoder.finish()?;
+    check_stream_end(&mut decoder)?;
 
     let outcome = state
         .finalize(ctx, options, call_ids, replay_store, event_tx)
@@ -241,42 +243,11 @@ pub(crate) async fn parse_converse_stream_receiver_scrubbed(
     outcome
 }
 
-/// Internal entry point for slice iterators tracking whether any externally observable event
-/// was emitted before an error occurred.
-pub(crate) async fn parse_converse_stream_chunks_tracked<'a, I>(
-    chunks: I,
-    ctx: &ParseContext,
-    options: &ParseOptions,
-    call_ids: &LogicalCallIdAllocator,
-    replay_store: Option<&dyn ReplayPayloadStore>,
-    event_tx: &mpsc::Sender<ProviderEvent>,
-    emitted_any_observable: &mut bool,
-) -> Result<ParseStreamOutcome, BedrockError>
-where
-    I: IntoIterator<Item = &'a [u8]>,
-{
-    let mut decoder = EventStreamDecoder::new();
-    let mut state = ConverseStreamState::default();
-
-    for chunk in chunks {
-        let frames = decoder.push(chunk)?;
-        for frame in frames {
-            let res = state
-                .handle_frame(frame, ctx, event_tx, &str::to_owned)
-                .await;
-            *emitted_any_observable = state.emitted_any_observable;
-            res?;
-        }
-    }
-    decoder.finish()?;
-
-    let outcome = state
-        .finalize(ctx, options, call_ids, replay_store, event_tx)
-        .await;
-    if let Ok(parsed) = &outcome {
-        *emitted_any_observable = parsed.emitted_any_delta;
-    }
-    outcome
+/// Report a stream that was cut off inside a frame like one that was cut off between two frames.
+fn check_stream_end(decoder: &mut EventStreamDecoder) -> Result<(), BedrockError> {
+    decoder
+        .finish()
+        .map_err(|error| BedrockError::IncompleteStream(error.to_string()))
 }
 
 #[derive(Default)]
