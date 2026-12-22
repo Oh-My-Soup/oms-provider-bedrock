@@ -4,7 +4,10 @@
 use std::{cmp::Reverse, fmt};
 
 use oms_contracts::{ContractError, LogicalCallId};
-use oms_provider_support::{LogicalCallIdsExhausted, REDACTED_CREDENTIAL, ReplayDigestMismatch};
+use oms_provider_support::{
+    LogicalCallIdsExhausted, REDACTED_CREDENTIAL, ReplayDigestMismatch, UnresolvedContribution,
+    WireCallIdConflict,
+};
 use oms_sdk::SdkError;
 use thiserror::Error;
 
@@ -123,6 +126,10 @@ pub enum BedrockError {
     #[error("replay payload integrity error: {0}")]
     ReplayIntegrityError(String),
 
+    /// A prompt contribution of the plan has no text. The request was not sent.
+    #[error(transparent)]
+    UnresolvedContribution(#[from] UnresolvedContribution),
+
     /// Checked non-wrapping identifier counter overflowed `u64::MAX`.
     #[error("checked identifier overflow: {0}")]
     IdOverflow(String),
@@ -191,6 +198,17 @@ impl BedrockError {
 impl From<LogicalCallIdsExhausted> for BedrockError {
     fn from(error: LogicalCallIdsExhausted) -> Self {
         Self::IdOverflow(error.to_string())
+    }
+}
+
+impl From<WireCallIdConflict> for BedrockError {
+    fn from(conflict: WireCallIdConflict) -> Self {
+        Self::MalformedNativeCorrelation {
+            kind: MalformedCorrelationKind::DuplicateToolUseId,
+            detail: scrub_error_label(&conflict.to_string()),
+            logical_call_ids: vec![conflict.logical_call_id],
+            native_call_id: Some(conflict.call_id.as_str().to_owned()),
+        }
     }
 }
 

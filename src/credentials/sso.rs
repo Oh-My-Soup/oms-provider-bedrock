@@ -96,6 +96,8 @@ impl AwsCredentialChain {
 
                 if let (Some(rt), Some(cid), Some(csec)) = (refresh_token, client_id, client_secret)
                 {
+                    self.protect_secret("aws_sso_refresh_token", rt)?;
+                    self.protect_secret("aws_sso_client_secret", csec)?;
                     let oidc_url = format!("https://oidc.{sso_region}.amazonaws.com/token");
                     let oidc_body = serde_json::to_vec(&json!({
                         "grantType": "refresh_token",
@@ -162,6 +164,9 @@ impl AwsCredentialChain {
                     }
                     // Propagate cache persistence failures so rotated refresh tokens are never silently dropped.
                     write_json_atomic_0600(&cache_file, &token_doc)?;
+                    if let Some(new_rt) = refreshed.get("refreshToken").and_then(Value::as_str) {
+                        self.protect_secret("aws_sso_refresh_token", new_rt)?;
+                    }
                     access_token = Some(new_access);
                 } else {
                     return Err(BedrockError::CredentialResolution(format!(
@@ -176,6 +181,7 @@ impl AwsCredentialChain {
                 ))
             })?
         };
+        self.protect_secret("aws_sso_access_token", &bearer)?;
 
         let portal_url = format!(
             "https://portal.sso.{sso_region}.amazonaws.com/federation/credentials?account_id={}&role_name={}",

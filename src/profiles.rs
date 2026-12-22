@@ -273,6 +273,28 @@ pub fn bedrock_foundation_key(model_id: &str) -> String {
     lower
 }
 
+/// Model family that signed reasoning can be replayed within: the foundation key without its
+/// context, version and date suffixes (`us.anthropic.claude-sonnet-4-20250514-v1:0` ->
+/// `anthropic.claude-sonnet-4`).
+///
+/// An ID that has none of these suffixes is a family of its own.
+pub fn bedrock_model_family(model_id: &str) -> String {
+    let key = bedrock_foundation_key(model_id);
+    if key.starts_with("arn:") {
+        return key;
+    }
+    let is_number = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+    let name = key.split_once(':').map_or(key.as_str(), |(head, _)| head);
+    let name = match name.rsplit_once("-v") {
+        Some((head, version)) if is_number(version) => head,
+        _ => name,
+    };
+    match name.rsplit_once('-') {
+        Some((head, date)) if date.len() == 8 && is_number(date) => head.to_owned(),
+        _ => name.to_owned(),
+    }
+}
+
 /// Preference rank for Bedrock model/profile IDs sharing a foundation model.
 /// Lower rank is preferred (`global.` = 0, regional geo = 1, bare foundation = 2).
 pub fn bedrock_profile_rank(model_id: &str) -> u8 {

@@ -1,12 +1,15 @@
 //! Amazon Bedrock Converse Stream request encoder (RFC-0001 v5 §4.4 Slot 1, R9–R11, B4).
 //!
 //! Encodes a frozen [`ProviderRequestPlan`] into a Bedrock Converse JSON body:
-//! - `system`: text blocks + optional `{ "cachePoint": { "type": "default" } }`
+//! - `system`: text blocks + optional `{ "cachePoint": { "type": "default" } }`. Prompt
+//!   contributions of the `SystemInstructions` region are here. Text of
+//!   the current turn (`TurnLocalRecall`, `VolatileTail`) follows the last user message, so that
+//!   the history before it stays the same. All other regions are in the first user message
 //! - `messages`: strictly alternating `user`/`assistant` Converse turns (merging consecutive
 //!   `user` turns automatically), `text`, multimodal `image` blocks, `toolUse`, merged
 //!   `toolResult` (ordered canonically by `toolUseId`, enforcing non-empty content on error
 //!   statuses, and hoisting images out of error/unsupported `toolResult`s), verbatim
-//!   signed/redacted `reasoningContent` replayed from compatible [`oms_contracts::ReplayAttachment`]s
+//!   signed/redacted `reasoningContent` replayed only from compatible [`oms_contracts::ReplayAttachment`]s
 //!   with dual-form redacted-over-summary preference, and prioritized cache checkpoints
 //! - `toolConfig`: `{ "tools": [...], "toolChoice"?: ... }` plus per-request `__no_tools__`
 //!   sentinel injection when history contains tools but the current turn disables tools
@@ -16,14 +19,15 @@
 //! - `additionalModelRequestFields` & `additionalModelResponseFieldPaths`: Anthropic adaptive /
 //!   fixed-budget / prefix-binding thinking, interleaved beta, and OpenAI/Ergo `reasoning.effort`.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use base64::Engine as _;
 use oms_contracts::{
     BlobRef, CanonicalMessage, ContentBlock, ContentDigest, ExecutionOwner, LogicalCallId,
-    MessageRole, PromptRegion, ProviderRequestPlan, ReplayCompatibilityKey, ReplayMode,
+    MessageRole, ProviderCallId, ProviderRequestPlan, ReplayCompatibilityKey, ReplayMode,
     ToolDescriptor, ToolOutcome, ToolResultBlock, TurnId,
 };
+use oms_provider_support::{full_history_call_ids, resolve_request_contributions};
 pub use oms_sdk::{ContributionResolver, InMemoryContributionResolver};
 use serde_json::{Map, Value, json};
 
@@ -33,7 +37,7 @@ use crate::{
         BedrockPrefixMismatchBehavior, BedrockPromptCacheTtl, BedrockThinkingConfig,
         BedrockToolChoice, PROVIDER_MODULE_ID, sanitize_request_metadata,
     },
-    error::BedrockError,
+    error::{BedrockError, MalformedCorrelationKind, scrub_error_label},
     replay::{
         BedrockReasoningBlockKind, BedrockSignedReasoningPayload, ReplayPayloadStore,
         load_verified_payload,
@@ -345,6 +349,23 @@ fn cache_point_block(ttl: Option<BedrockPromptCacheTtl>) -> Value {
     json!({ "cachePoint": Value::Object(cp) })
 }
 
+fn text_blocks(texts: Vec<String>) -> Vec<Value> {
+    texts
+        .into_iter()
+        .map(|text| json!({ "text": text }))
+        .collect()
+}
+
+/// Index of the last wire message and the number of its blocks, if it is a user message.
+fn end_of_last_user_message(wire_messages: &[Value]) -> Option<(usize, usize)> {
+    let last = wire_messages.last()?;
+    if last.get("role").and_then(Value::as_str) != Some("user") {
+        return None;
+    }
+    let block_count = last.get("content")?.as_array()?.len();
+    Some((wire_messages.len().checked_sub(1)?, block_count))
+}
+
 fn push_or_merge_user_message(wire_messages: &mut Vec<Value>, mut content: Vec<Value>) {
     if content.is_empty() {
         return;
@@ -515,8 +536,7 @@ pub fn encode_converse_request_with_options(
     config.validate()?;
     let model = effective_model(config, plan).to_owned();
     let endpoint_url = config.endpoint_url_for_model(&model)?;
-    let mut compat_key = config.compatibility_key();
-    compat_key.endpoint.clone_from(&endpoint_url);
+    let compat_key = config.compatibility_key_for_model(&model);
 
     // Load compatible signed/redacted reasoning ReplayAttachments indexed by TurnId -> block_index.
     let mut signed_by_turn: HashMap<TurnId, BTreeMap<usize, Vec<BedrockReasoningBlockKind>>> =
@@ -553,29 +573,35 @@ pub fn encode_converse_request_with_options(
             system_blocks.push(json!({ "text": sys }));
         }
     }
-    if let Some(resolver) = opts.contribution_resolver {
-        for receipt in &plan.rendered_contributions {
-            if matches!(
-                receipt.placement,
-                PromptRegion::SystemInstructions
-                    | PromptRegion::SessionStartMemory
-                    | PromptRegion::CompactionEpoch
-            ) {
-                if let Some(text) = resolver.resolve_contribution(receipt) {
-                    if !text.trim().is_empty() {
-                        system_blocks.push(json!({ "text": text }));
-                    }
-                }
-            }
-        }
-    }
+    let embedded_injection_ids: HashSet<&str> = plan
+        .messages
+        .iter()
+        .flat_map(|msg| &msg.injection_receipts)
+        .map(|receipt| receipt.injection_id.as_str())
+        .collect();
+    let contributions = resolve_request_contributions(
+        plan,
+        &embedded_injection_ids,
+        opts.contribution_resolver,
+        None,
+    )?;
+    system_blocks.extend(text_blocks(contributions.system));
 
-    // Track LogicalCallId -> native toolUseId from assistant messages so toolResult blocks correlate.
-    let mut logical_to_native_id: HashMap<LogicalCallId, String> = HashMap::new();
+    // toolUseId of every host call in the history. A call of a provider without native IDs gets
+    // one that is derived for this request only, so that a session can switch to Bedrock.
+    let call_id_by_logical = full_history_call_ids(&plan.messages)?;
     // Track canonical call order per assistant turn so parallel toolResult blocks stay ordered.
     let mut last_assistant_call_order: Vec<String> = Vec::new();
 
     let mut wire_messages: Vec<Value> = Vec::new();
+    push_or_merge_user_message(&mut wire_messages, text_blocks(contributions.prefix));
+    let mut turn_blocks = text_blocks(contributions.turn_local);
+    let last_user_idx = plan
+        .messages
+        .iter()
+        .rposition(|msg| msg.role == MessageRole::User);
+    // Wire message and block where the text of the current turn starts.
+    let mut turn_text_start: Option<(usize, usize)> = None;
     let mut covered_entries: Vec<u64> = Vec::with_capacity(plan.messages.len());
 
     let mut idx = 0usize;
@@ -621,6 +647,13 @@ pub fn encode_converse_request_with_options(
                     }
                 }
                 push_or_merge_user_message(&mut wire_messages, content);
+                if Some(idx) == last_user_idx && !turn_blocks.is_empty() {
+                    turn_text_start = end_of_last_user_message(&wire_messages);
+                    push_or_merge_user_message(
+                        &mut wire_messages,
+                        std::mem::take(&mut turn_blocks),
+                    );
+                }
                 idx += 1;
             }
             MessageRole::Assistant => {
@@ -693,18 +726,10 @@ pub fn encode_converse_request_with_options(
                                 content.push(signed_wire);
                                 continue;
                             }
-                            if let Some(sig) = signature {
-                                if !sig.is_empty() {
-                                    content.push(json!({
-                                        "reasoningContent": {
-                                            "reasoningText": {
-                                                "text": text,
-                                                "signature": sig
-                                            }
-                                        }
-                                    }));
-                                    continue;
-                                }
+                            // A signature without a compatible attachment belongs to another
+                            // provider, account or model, or its text was changed since.
+                            if !is_unsigned {
+                                continue;
                             }
                             // Unsigned reasoning cannot be replayed as reasoningContent on models
                             // like Nova; demote to plain text (matches upstream amazon-bedrock.ts).
@@ -723,11 +748,14 @@ pub fn encode_converse_request_with_options(
                             if spec.execution_owner != ExecutionOwner::Host {
                                 continue;
                             }
-                            let native_id = spec.provider_call_id.as_ref().map_or_else(
-                                || format!("call_{}", spec.logical_call_id.as_u64()),
-                                |id| id.as_str().to_owned(),
-                            );
-                            logical_to_native_id.insert(spec.logical_call_id, native_id.clone());
+                            let native_id = require_tool_use_id(
+                                call_id_by_logical
+                                    .get(&spec.logical_call_id)
+                                    .or(spec.provider_call_id.as_ref()),
+                                &spec.tool_name,
+                                spec.logical_call_id,
+                            )?
+                            .to_owned();
                             last_assistant_call_order.push(native_id.clone());
                             let input = if spec.arguments_json.is_object() {
                                 spec.arguments_json.clone()
@@ -770,12 +798,12 @@ pub fn encode_converse_request_with_options(
                 let mut hoisted_images: Vec<Value> = Vec::new();
                 collect_tool_results_from_msg(
                     msg,
-                    &logical_to_native_id,
+                    &call_id_by_logical,
                     opts.image_resolver,
                     config.requires_tool_result_image_hoisting,
                     &mut tool_results,
                     &mut hoisted_images,
-                );
+                )?;
                 let mut next = idx + 1;
                 while let Some(tool_msg) = plan
                     .messages
@@ -785,12 +813,12 @@ pub fn encode_converse_request_with_options(
                     covered_entries.push(tool_msg.entry_id);
                     collect_tool_results_from_msg(
                         tool_msg,
-                        &logical_to_native_id,
+                        &call_id_by_logical,
                         opts.image_resolver,
                         config.requires_tool_result_image_hoisting,
                         &mut tool_results,
                         &mut hoisted_images,
-                    );
+                    )?;
                     next += 1;
                 }
 
@@ -815,7 +843,11 @@ pub fn encode_converse_request_with_options(
         }
     }
 
-    // Apply prompt cache checkpoints (final user message first, then system), capped by budget.
+    // A plan without a user message still sends the text of the current turn.
+    push_or_merge_user_message(&mut wire_messages, turn_blocks);
+
+    // Apply prompt cache checkpoints, capped by budget: the final user message, the end of the
+    // history that the next turn repeats, then system.
     let caching_enabled = config.enable_prompt_caching || config.force_prompt_caching;
     let mut cache_budget = if config.force_prompt_caching && config.max_cache_checkpoints == 0 {
         2
@@ -827,6 +859,18 @@ pub fn encode_converse_request_with_options(
             if last_msg.get("role").and_then(Value::as_str) == Some("user") {
                 if let Some(arr) = last_msg.get_mut("content").and_then(Value::as_array_mut) {
                     arr.push(cache_point_block(config.cache_ttl));
+                    cache_budget = cache_budget.saturating_sub(1);
+                }
+            }
+        }
+        if cache_budget > 0 {
+            if let Some((message_idx, block_idx)) = turn_text_start {
+                if let Some(blocks) = wire_messages
+                    .get_mut(message_idx)
+                    .and_then(|msg| msg.get_mut("content"))
+                    .and_then(Value::as_array_mut)
+                {
+                    blocks.insert(block_idx, cache_point_block(config.cache_ttl));
                     cache_budget = cache_budget.saturating_sub(1);
                 }
             }
@@ -978,27 +1022,51 @@ pub fn encode_converse_request_with_options(
     })
 }
 
+/// `toolUseId` of a call or a result. A result without a call has none (RFC-0001 B4).
+fn require_tool_use_id<'a>(
+    call_id: Option<&'a ProviderCallId>,
+    tool_name: &str,
+    logical_call_id: LogicalCallId,
+) -> Result<&'a str, BedrockError> {
+    call_id
+        .map(ProviderCallId::as_str)
+        .filter(|id| !id.trim().is_empty())
+        .ok_or_else(|| BedrockError::MalformedNativeCorrelation {
+            kind: MalformedCorrelationKind::MissingOrEmptyToolUseId,
+            logical_call_ids: vec![logical_call_id],
+            native_call_id: None,
+            detail: format!(
+                "cannot replay a call or result of `{}` ({logical_call_id}) without a toolUseId",
+                scrub_error_label(tool_name)
+            ),
+        })
+}
+
 fn collect_tool_results_from_msg(
     msg: &CanonicalMessage,
-    logical_to_native_id: &HashMap<LogicalCallId, String>,
+    call_id_by_logical: &HashMap<LogicalCallId, ProviderCallId>,
     image_resolver: Option<&dyn ImageBlobResolver>,
     force_hoist_images: bool,
     out: &mut Vec<(String, Value)>,
     hoisted_images: &mut Vec<Value>,
-) {
+) -> Result<(), BedrockError> {
     for block in &msg.content {
         if let ContentBlock::ToolResult(ToolResultBlock {
             logical_call_id,
             provider_call_id,
+            tool_name,
             outcome,
             ..
         }) = block
         {
-            let tool_use_id = provider_call_id
-                .as_ref()
-                .map(|id| id.as_str().to_owned())
-                .or_else(|| logical_to_native_id.get(logical_call_id).cloned())
-                .unwrap_or_else(|| format!("call_{}", logical_call_id.as_u64()));
+            let tool_use_id = require_tool_use_id(
+                call_id_by_logical
+                    .get(logical_call_id)
+                    .or(provider_call_id.as_ref()),
+                tool_name,
+                *logical_call_id,
+            )?
+            .to_owned();
             let (text, images, is_error) = encode_tool_outcome_multimodal(outcome, image_resolver);
             let status = if is_error { "error" } else { "success" };
 
@@ -1026,4 +1094,5 @@ fn collect_tool_results_from_msg(
             ));
         }
     }
+    Ok(())
 }

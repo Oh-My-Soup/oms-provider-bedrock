@@ -21,6 +21,8 @@
 //! # Security Guarantees
 //! - `#![forbid(unsafe_code)]`
 //! - Redacted `Debug` on all credential & broker structs
+//! - Every resolved secret key and token is registered with the session redactor before its first
+//!   use ([`AwsCredentialChain::with_secret_redactor`])
 //! - Single-flight per-`(profile, region, load_shared_config)` coalescing with 60s expiry skew
 //! - `RedirectPolicy::DenyAll` & `LiveEpochFence` enforcement inside [`DynamicAwsCredentialBroker`]
 //! - Explicit [`crate::AwsSigningBroker::invalidate_credentials`] hook so 401/403 responses refresh once.
@@ -31,6 +33,7 @@ mod dynamic_broker;
 mod http_transport;
 mod instance_metadata;
 mod iso8601;
+mod secret_protection;
 mod sso;
 mod sts;
 

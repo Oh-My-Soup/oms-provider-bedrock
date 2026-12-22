@@ -34,6 +34,7 @@ impl AwsCredentialChain {
                 "AWS web identity token file `{token_file}` is empty"
             )));
         }
+        self.protect_secret("aws_web_identity_token", token)?;
 
         let mut form = format!(
             "Action=AssumeRoleWithWebIdentity&Version=2011-06-15&RoleArn={}&RoleSessionName={}&WebIdentityToken={}",
@@ -87,6 +88,7 @@ impl AwsCredentialChain {
         region: &str,
         profile: &str,
     ) -> Result<ResolvedAwsCredentials, BedrockError> {
+        self.protect_credentials(source_creds)?;
         let mut form = format!(
             "Action=AssumeRole&Version=2011-06-15&RoleArn={}&RoleSessionName={}",
             encode_rfc3986(role_arn),

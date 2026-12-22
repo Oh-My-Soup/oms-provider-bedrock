@@ -100,9 +100,9 @@ pub use profile::{
 };
 pub use profiles::{
     BedrockGeoScope, BedrockModelCapabilities, BedrockReasoningApiKind, BedrockRegionResolveInput,
-    bedrock_foundation_key, bedrock_foundation_name, bedrock_profile_name, bedrock_profile_rank,
-    default_region_for_geo, extract_aws_regional_bedrock_host_region, parse_bedrock_arn_region,
-    parse_bedrock_geo_prefix, region_serves_geo, resolve_bedrock_region,
+    bedrock_foundation_key, bedrock_foundation_name, bedrock_model_family, bedrock_profile_name,
+    bedrock_profile_rank, default_region_for_geo, extract_aws_regional_bedrock_host_region,
+    parse_bedrock_arn_region, parse_bedrock_geo_prefix, region_serves_geo, resolve_bedrock_region,
     resolve_bedrock_region_with_env,
 };
 pub use provider::BedrockConverseProvider;

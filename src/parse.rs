@@ -6,8 +6,8 @@
 //! using [`bedrock_stream_exception_status`], enforces RFC-0001 B4 `toolUseId` uniqueness
 //! BEFORE emitting `ToolCallProposed` or `Completed`, tracks `contentBlockStop` so truncated
 //! `max_tokens` tool calls never fail with bogus JSON errors or fabricate empty `{}` proposals,
-//! defers `RequestAcknowledged` until the first committed frame so retries never duplicate
-//! acknowledgments, suppresses `__no_tools__` sentinel tool calls when injected, supports
+//! returns no content for refusals and guardrail stops, defers `RequestAcknowledged` until the
+//! first committed frame so retries never duplicate acknowledgments, suppresses `__no_tools__` sentinel tool calls when injected, supports
 //! dual-form summary+redacted reasoning, parses `input_transformations`, tracks
 //! `cacheWriteInputTokens`, and persists verbatim signed `reasoningContent` into durable
 //! `ReplayAttachment`s.
@@ -583,13 +583,19 @@ impl ConverseStreamState {
         self.flush_pending_ack(event_tx).await?;
 
         let finish_reason = map_stop_reason(self.stop_reason.as_deref());
-        if finish_reason == ProviderFinishReason::ContentFilter {
+        if matches!(
+            finish_reason,
+            ProviderFinishReason::ContentFilter | ProviderFinishReason::Refusal
+        ) {
             let reason = self.stop_reason.as_deref().unwrap_or("content_filtered");
+            let summary = if finish_reason == ProviderFinishReason::Refusal {
+                "The model refused to answer"
+            } else {
+                "Amazon Bedrock filtered or blocked response"
+            };
             let detail = match self.guardrail_trace_note.as_deref() {
-                Some(note) => {
-                    format!("Amazon Bedrock filtered or blocked response ({reason}): {note}")
-                }
-                None => format!("Amazon Bedrock filtered or blocked response ({reason})"),
+                Some(note) => format!("{summary} ({reason}): {note}"),
+                None => format!("{summary} ({reason})"),
             };
             self.emit_observable(
                 event_tx,
@@ -599,12 +605,31 @@ impl ConverseStreamState {
                 },
             )
             .await?;
+
+            // Blocked or refused output never becomes an assistant turn, so it is not replayed
+            // (RFC-0001 §4.4, refusals).
+            let result = oms_contracts::ProviderTurnResult {
+                response_id: ctx.response_id.clone(),
+                assistant_content: Vec::new(),
+                tool_calls: Vec::new(),
+                finish_reason,
+                usage: self.usage,
+                replay_attachments: Vec::new(),
+                continuation: None,
+            };
+            send_event(event_tx, ProviderEvent::Completed(result.clone())).await?;
+            return Ok(ParseStreamOutcome {
+                turn_result: result,
+                cache_write_input_tokens: self.cache_write_input_tokens,
+                input_transformations: self.input_transformations,
+                emitted_any_delta: true,
+            });
         }
 
         // Only emit executable tool proposals when the model finished naturally (`ToolCalls`/`Stop`).
-        // On `Length` (`max_tokens` / `model_context_window_exceeded`) or `ContentFilter`,
-        // tool generation may be truncated mid-JSON or partial across a batch — do NOT fail with
-        // a malformed-JSON error and do NOT fabricate empty `{}` arguments or partial proposals.
+        // On `Length` (`max_tokens` / `model_context_window_exceeded`), tool generation may be
+        // truncated mid-JSON or partial across a batch — do NOT fail with a malformed-JSON error
+        // and do NOT fabricate empty `{}` arguments or partial proposals.
         let allow_tool_proposals = matches!(
             finish_reason,
             ProviderFinishReason::ToolCalls | ProviderFinishReason::Stop
@@ -677,9 +702,9 @@ impl ConverseStreamState {
                         continue;
                     }
 
-                    // Truncated or content-filtered turn: discard incomplete/truncated tool calls
-                    // cleanly so callers receive truthful `Length` / `ContentFilter` termination
-                    // instead of malformed-JSON errors or fabricated `{}` proposals.
+                    // Truncated turn: discard incomplete/truncated tool calls cleanly so callers
+                    // receive truthful `Length` termination instead of malformed-JSON errors or
+                    // fabricated `{}` proposals.
                     if !allow_tool_proposals {
                         continue;
                     }
@@ -902,6 +927,7 @@ fn map_stop_reason(reason: Option<&str>) -> ProviderFinishReason {
         Some("tool_use") => ProviderFinishReason::ToolCalls,
         Some("max_tokens" | "model_context_window_exceeded") => ProviderFinishReason::Length,
         Some("guardrail_intervened" | "content_filtered") => ProviderFinishReason::ContentFilter,
+        Some("refusal") => ProviderFinishReason::Refusal,
         _ => ProviderFinishReason::Error,
     }
 }

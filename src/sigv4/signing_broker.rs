@@ -4,7 +4,8 @@ use std::collections::BTreeMap;
 
 use async_trait::async_trait;
 use oms_contracts::{
-    CapabilityEpoch, HttpBrokerResponse, LeaseEpoch, PolicyEpoch, RedirectPolicy, SecretHandleId,
+    CapabilityEpoch, CredentialScope, HttpBrokerResponse, LeaseEpoch, PolicyEpoch, RedirectPolicy,
+    SecretHandleId,
 };
 use oms_sdk::{HttpBrokerStreamResponse, SdkError};
 use url::Url;
@@ -18,9 +19,13 @@ pub struct AwsSignedHttpRequest {
     pub headers: BTreeMap<String, String>,
     pub body: Vec<u8>,
     pub secret_handle: SecretHandleId,
+    /// Provider instance and account that the request acts for.
+    pub credential_scope: Option<CredentialScope>,
     pub region: String,
     pub service: String,
     pub timestamp_unix_secs: u64,
+    /// Widest redirect policy the caller accepts. The brokers of this crate follow no redirect,
+    /// because a signature is valid for one method, host and path only.
     pub redirect_policy: RedirectPolicy,
     pub timeout_ms: u64,
     pub lease_epoch: LeaseEpoch,

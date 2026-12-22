@@ -12,6 +12,7 @@ use std::{
     },
 };
 
+use oms_security_runtime::StreamingLiteralRedactor;
 use tokio::sync::Mutex;
 
 use super::http_transport::{AwsHttpTransport, ReqwestAwsTransport};
@@ -133,6 +134,7 @@ pub struct AwsCredentialChain {
     pub(super) transport: Arc<dyn AwsHttpTransport>,
     pub(super) clock: Arc<dyn Clock>,
     pub(super) options: AwsCredentialChainOptions,
+    pub(super) secret_redactor: Option<StreamingLiteralRedactor>,
     cache: Arc<Mutex<HashMap<CacheKey, ResolvedAwsCredentials>>>,
     locks: Arc<Mutex<HashMap<CacheKey, Arc<Mutex<()>>>>>,
     pub(super) sso_locks: Arc<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>>,
@@ -172,6 +174,7 @@ impl AwsCredentialChain {
             transport,
             clock,
             options,
+            secret_redactor: None,
             cache: Arc::new(Mutex::new(HashMap::new())),
             locks: Arc::new(Mutex::new(HashMap::new())),
             sso_locks: Arc::new(Mutex::new(HashMap::new())),
@@ -247,6 +250,7 @@ impl AwsCredentialChain {
         let resolved = self
             .resolve_fresh(normalized_explicit, &profile, &region)
             .await?;
+        self.protect_credentials(&resolved.credentials)?;
 
         let now_after = self.clock.now_unix_ms();
         if self.is_fresh(&resolved, now_after)

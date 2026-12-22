@@ -14,8 +14,8 @@ use std::{sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use oms_contracts::{
-    ContentBlock, HttpBrokerRequest, LogicalCallId, ProjectionConstraints, ProviderEvent,
-    ProviderRequestPlan, ProviderTurnResult, ReplayMode,
+    ContentBlock, CredentialScope, HttpBrokerRequest, LogicalCallId, ProjectionConstraints,
+    ProviderEvent, ProviderRequestPlan, ProviderTurnResult, ReplayMode,
 };
 use oms_provider_support::ProjectionOutline;
 use oms_sdk::{HttpBrokerStreamResponse, HttpCredentialBroker, Provider, SdkError};
@@ -148,6 +148,13 @@ impl BedrockConverseProvider {
         &self.replay_store
     }
 
+    fn credential_scope(&self) -> CredentialScope {
+        CredentialScope {
+            provider_instance: PROVIDER_MODULE_ID.to_owned(),
+            account: self.config.account_affinity.clone(),
+        }
+    }
+
     /// Build the brokered [`AwsSignedHttpRequest`] for `SigV4` mode.
     pub fn build_sigv4_request(
         &self,
@@ -167,6 +174,7 @@ impl BedrockConverseProvider {
             headers,
             body: encoded.body_bytes.clone(),
             secret_handle: self.config.auth.secret_handle().clone(),
+            credential_scope: Some(self.credential_scope()),
             region: self.config.region.clone(),
             service: BEDROCK_SERVICE_NAME.to_owned(),
             timestamp_unix_secs: self.clock.now_unix_secs(),
@@ -199,6 +207,7 @@ impl BedrockConverseProvider {
             secret_handle: Some(self.config.auth.secret_handle().clone()),
             credential_header: Some("authorization".to_owned()),
             credential_prefix: Some("Bearer ".to_owned()),
+            credential_scope: Some(self.credential_scope()),
             redirect_policy: self.config.redirect_policy.clone(),
             timeout_ms: self.config.timeout_ms,
             lease_epoch: epochs.lease_epoch,

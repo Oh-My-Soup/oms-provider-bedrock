@@ -17,7 +17,7 @@ use url::Url;
 
 use crate::{
     error::BedrockError,
-    profiles::BedrockModelCapabilities,
+    profiles::{BedrockModelCapabilities, bedrock_model_family},
     sigv4::{encode_rfc3986, sanitize_bedrock_caller_headers},
 };
 
@@ -448,7 +448,7 @@ pub struct BedrockConfig {
     pub account_affinity: ProviderAccountAffinity,
     /// Opaque brokered authentication handle (`SigV4` or Bedrock Bearer Token).
     pub auth: BedrockAuthMode,
-    /// Model compatibility class scoped into [`ReplayCompatibilityKey`].
+    /// Model compatibility class. [`ReplayCompatibilityKey`] gets it with the model family added.
     pub compat_class: String,
     /// Encoding revision scoped into [`ReplayCompatibilityKey`].
     pub encoding_rev: String,
@@ -813,17 +813,24 @@ impl BedrockConfig {
         Ok(())
     }
 
-    /// Derive the [`ReplayCompatibilityKey`] scoping durable `ReplayAttachment`s.
+    /// Derive the [`ReplayCompatibilityKey`] scoping durable `ReplayAttachment`s of the
+    /// configured model.
     pub fn compatibility_key(&self) -> ReplayCompatibilityKey {
+        self.compatibility_key_for_model(&self.model)
+    }
+
+    /// Derive the [`ReplayCompatibilityKey`] for a request to `model_id`. It differs between
+    /// accounts, endpoints and model families.
+    pub fn compatibility_key_for_model(&self, model_id: &str) -> ReplayCompatibilityKey {
         let endpoint = self
-            .endpoint_url_for_model(&self.model)
+            .endpoint_url_for_model(model_id)
             .unwrap_or_else(|_| format!("bedrock://{}", self.region));
         ReplayCompatibilityKey {
             provider_impl: PROVIDER_MODULE_ID.to_owned(),
             api_family: BEDROCK_CONVERSE_API_FAMILY.to_owned(),
             endpoint,
             account_scope: self.account_affinity.clone(),
-            model_compat_class: self.compat_class.clone(),
+            model_compat_class: format!("{}:{}", self.compat_class, bedrock_model_family(model_id)),
             encoding_rev: self.encoding_rev.clone(),
         }
     }

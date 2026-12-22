@@ -7,11 +7,13 @@ use std::{
 };
 
 use async_trait::async_trait;
-use oms_contracts::{HttpBrokerRequest, HttpBrokerResponse, SecretHandleId};
+use oms_contracts::{
+    CredentialScope, HttpBrokerRequest, HttpBrokerResponse, RedirectPolicy, SecretHandleId,
+};
 use oms_sdk::{HttpBrokerStreamResponse, HttpCredentialBroker, SdkError};
 use oms_security_runtime::{
-    LiveEpochFence, ProtectedSecret, ScopedHttpCredentialBroker, canonical_origin,
-    parse_canonical_origin, path_matches_prefixes,
+    CredentialBounds, LiveEpochFence, ProtectedSecret, ScopedHttpCredentialBroker,
+    canonical_origin, parse_canonical_origin, path_matches_prefixes,
 };
 use url::Url;
 
@@ -30,6 +32,7 @@ use crate::{
 /// Enforces:
 /// - [`LiveEpochFence`] validation on every outbound call
 /// - Origin & path-prefix allow-listing per opaque [`SecretHandleId`]
+/// - Provider instance, account, method and expiry limits ([`CredentialBounds`]), and no redirects
 /// - Anti-smuggling checks rejecting caller-supplied `host` or `authorization`
 /// - Dynamic 5-tier AWS credential resolution with proactive 60s expiry refresh
 /// - Explicit cache invalidation via [`AwsSigningBroker::invalidate_credentials`] so
@@ -42,6 +45,7 @@ pub struct DynamicAwsCredentialBroker {
     profile: Option<String>,
     allowed_origins: Vec<String>,
     allowed_path_prefixes: Vec<String>,
+    bounds: CredentialBounds,
     /// The last two credentials used to sign, newest first, for scrubbing upstream error text.
     /// Two, because a turn signed before a refresh can still fail after it.
     signed_with: RwLock<Vec<AwsCredentials>>,
@@ -55,6 +59,7 @@ impl fmt::Debug for DynamicAwsCredentialBroker {
             .field("profile", &self.profile)
             .field("allowed_origins", &self.allowed_origins)
             .field("allowed_path_prefixes", &self.allowed_path_prefixes)
+            .field("bounds", &self.bounds)
             .finish_non_exhaustive()
     }
 }
@@ -94,8 +99,31 @@ impl DynamicAwsCredentialBroker {
             profile,
             allowed_origins: normalized_origins,
             allowed_path_prefixes,
+            bounds: CredentialBounds::default(),
             signed_with: RwLock::new(Vec::new()),
         })
+    }
+
+    /// Accept only requests that name this provider instance and account.
+    pub fn with_credential_scope(mut self, scope: CredentialScope) -> Self {
+        self.bounds.scope = Some(scope);
+        self
+    }
+
+    /// Accept only these HTTP methods, given in upper case.
+    pub fn with_allowed_methods<I, M>(mut self, methods: I) -> Self
+    where
+        I: IntoIterator<Item = M>,
+        M: Into<String>,
+    {
+        self.bounds.allowed_methods = methods.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Refuse the credentials from this time on.
+    pub fn with_expires_at_unix_ms(mut self, expires_at_unix_ms: u64) -> Self {
+        self.bounds.expires_at_unix_ms = Some(expires_at_unix_ms);
+        self
     }
 
     /// Convenience constructor backed by an internal [`ScopedHttpCredentialBroker`].
@@ -201,6 +229,12 @@ impl DynamicAwsCredentialBroker {
                 origin
             )));
         }
+        self.bounds.authorize(
+            &req.secret_handle,
+            req.credential_scope.as_ref(),
+            &req.method,
+            &RedirectPolicy::DenyAll,
+        )?;
 
         for name in req.headers.keys() {
             let lower = name.trim().to_ascii_lowercase();
@@ -266,7 +300,8 @@ impl DynamicAwsCredentialBroker {
             secret_handle: None,
             credential_header: None,
             credential_prefix: None,
-            redirect_policy: req.redirect_policy,
+            credential_scope: req.credential_scope,
+            redirect_policy: RedirectPolicy::DenyAll,
             timeout_ms: req.timeout_ms,
             lease_epoch: req.lease_epoch,
             policy_epoch: req.policy_epoch,

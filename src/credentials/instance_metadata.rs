@@ -60,6 +60,7 @@ impl AwsCredentialChain {
             headers.insert("authorization".to_owned(), tok);
         }
         let auth_token = headers.get("authorization").cloned().unwrap_or_default();
+        self.protect_secret("aws_container_authorization_token", &auth_token)?;
 
         let resp = self
             .transport
@@ -126,6 +127,7 @@ impl AwsCredentialChain {
         if imds_token.is_empty() {
             return Ok(None);
         }
+        self.protect_secret("aws_instance_metadata_token", &imds_token)?;
 
         // 2. Discover IAM role name attached to instance.
         let mut role_headers = BTreeMap::new();

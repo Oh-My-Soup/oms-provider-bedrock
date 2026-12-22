@@ -7,11 +7,13 @@ use std::{
 };
 
 use async_trait::async_trait;
-use oms_contracts::{HttpBrokerRequest, HttpBrokerResponse, SecretHandleId};
+use oms_contracts::{
+    CredentialScope, HttpBrokerRequest, HttpBrokerResponse, RedirectPolicy, SecretHandleId,
+};
 use oms_sdk::{HttpBrokerStreamResponse, HttpCredentialBroker, SdkError};
 use oms_security_runtime::{
-    LiveEpochFence, ProtectedSecret, ScopedHttpCredentialBroker, canonical_origin,
-    parse_canonical_origin, path_matches_prefixes,
+    CredentialBounds, LiveEpochFence, ProtectedSecret, ScopedHttpCredentialBroker,
+    canonical_origin, parse_canonical_origin, path_matches_prefixes,
 };
 use url::Url;
 
@@ -31,6 +33,8 @@ pub struct AwsBrokerSecretEntry {
     pub allowed_origins: Vec<String>,
     /// Allowed URL path prefixes on authorized origins (empty allows any path on allowed origins).
     pub allowed_path_prefixes: Vec<String>,
+    /// Provider instance, account, methods and expiry that the credentials are bound to.
+    pub bounds: CredentialBounds,
 }
 
 impl AwsBrokerSecretEntry {
@@ -61,7 +65,30 @@ impl AwsBrokerSecretEntry {
             credentials,
             allowed_origins: normalized_origins,
             allowed_path_prefixes,
+            bounds: CredentialBounds::default(),
         })
+    }
+
+    /// Accept only requests that name this provider instance and account.
+    pub fn with_credential_scope(mut self, scope: CredentialScope) -> Self {
+        self.bounds.scope = Some(scope);
+        self
+    }
+
+    /// Accept only these HTTP methods, given in upper case.
+    pub fn with_allowed_methods<I, M>(mut self, methods: I) -> Self
+    where
+        I: IntoIterator<Item = M>,
+        M: Into<String>,
+    {
+        self.bounds.allowed_methods = methods.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Refuse the credentials from this time on.
+    pub fn with_expires_at_unix_ms(mut self, expires_at_unix_ms: u64) -> Self {
+        self.bounds.expires_at_unix_ms = Some(expires_at_unix_ms);
+        self
     }
 
     pub fn access_key_id(&self) -> &str {
@@ -76,14 +103,15 @@ impl fmt::Debug for AwsBrokerSecretEntry {
             .field("credentials", &self.credentials)
             .field("allowed_origins", &self.allowed_origins)
             .field("allowed_path_prefixes", &self.allowed_path_prefixes)
+            .field("bounds", &self.bounds)
             .finish()
     }
 }
 
 /// Scoped AWS `SigV4` Credential Broker holding AWS secrets strictly behind opaque
 /// [`SecretHandleId`]s with redacted [`fmt::Debug`], enforcing live epoch fencing,
-/// origin/path allow-lists, and [`oms_contracts::RedirectPolicy`] via an underlying
-/// [`HttpCredentialBroker`].
+/// origin/path allow-lists and [`CredentialBounds`]. Requests go through an underlying
+/// [`HttpCredentialBroker`] with [`RedirectPolicy::DenyAll`].
 pub struct ScopedAwsCredentialBroker {
     http_broker: Arc<dyn HttpCredentialBroker>,
     epochs: LiveEpochFence,
@@ -222,6 +250,12 @@ impl ScopedAwsCredentialBroker {
                 origin
             )));
         }
+        entry.bounds.authorize(
+            &entry.handle,
+            req.credential_scope.as_ref(),
+            &req.method,
+            &RedirectPolicy::DenyAll,
+        )?;
 
         // 4. Anti-smuggling: reject caller-supplied `host` or `authorization` headers.
         for name in req.headers.keys() {
@@ -279,7 +313,8 @@ impl ScopedAwsCredentialBroker {
             secret_handle: None,
             credential_header: None,
             credential_prefix: None,
-            redirect_policy: req.redirect_policy,
+            credential_scope: req.credential_scope,
+            redirect_policy: RedirectPolicy::DenyAll,
             timeout_ms: req.timeout_ms,
             lease_epoch: req.lease_epoch,
             policy_epoch: req.policy_epoch,

@@ -35,13 +35,20 @@ oms-next bedrock models --region us-east-1 --profile default
 
 Here, only `--profile` puts a profile ahead of environment keys. `AWS_PROFILE` does not.
 
+## What is sent and kept
+
+- Prompt text from memory and other modules is sent in a fixed order. Only system instructions go into the system prompt. Text recalled for the current turn follows your last message, the rest goes into the first user message. If the text of one is missing, the request is not sent.
+- Signed reasoning is sent back only to the account, endpoint and model family that produced it. Otherwise it is left out.
+- A reply that the model refuses or that a guardrail stops adds no text and no tool calls to the session. The reason is shown.
+- A tool call from a provider that has no call IDs is sent with an ID derived for that request, so a session can switch to Bedrock. A reply from Bedrock without a call ID, and a tool result without a call, are errors.
+
 ## Permissions
 
 - Network: `https://bedrock-runtime.us-east-1.amazonaws.com`
 - Secret: `aws-bedrock-sigv4`, for `https://bedrock-runtime.us-east-1.amazonaws.com`
 - Secret: `aws-bedrock-bearer-token`, for `https://bedrock-runtime.us-east-1.amazonaws.com`
 
-These are the manifest defaults. `oms-next` connects to the configured endpoint, including a custom one, and sends the credential there. Credential lookup can also contact AWS STS, SSO, ECS or instance metadata endpoints.
+These are the manifest defaults. `oms-next` connects to the configured endpoint, including a custom one, and sends the credential there. Credential lookup can also contact AWS STS, SSO, ECS or instance metadata endpoints. Signed requests never follow a redirect. Every secret key and token that is looked up is hidden from the session output before it is first used.
 
 ## Development
 

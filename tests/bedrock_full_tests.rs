@@ -27,10 +27,11 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use oms_contracts::{
     ApprovalSeverity, AttemptId, AuthorizationDomain, BlobRef, BranchId, CanonicalMessage,
-    ContentBlock, ContentDigest, ExecutionOwner, LogicalCallId, MessageRole, MountMode,
+    ContentBlock, ContentDigest, ExecutionOwner, LogicalCallId, MessageRole, ModuleId, MountMode,
     ProviderAccountAffinity, ProviderCallId, ProviderEvent, ProviderFinishReason,
-    ProviderRequestPlan, RunId, SchedulingClass, SecretHandleId, SessionId, SpeculationClass,
-    ToolCallSpec, ToolDescriptor, ToolOutcome, ToolOutput, ToolResultBlock, TurnId,
+    ProviderRequestPlan, ReplayAttachment, ReplayMode, RunId, SchedulingClass, SecretHandleId,
+    SessionId, SpeculationClass, ToolCallSpec, ToolDescriptor, ToolOutcome, ToolOutput,
+    ToolResultBlock, TurnId,
 };
 use oms_provider_bedrock::{
     AwsBrokerSecretEntry, AwsCredentialChain, AwsCredentialChainOptions, AwsCredentials,
@@ -38,18 +39,20 @@ use oms_provider_bedrock::{
     BedrockAdaptiveEffort, BedrockAuthMode, BedrockConfig, BedrockConverseProvider,
     BedrockDiscoveryAuth, BedrockDiscoveryClient, BedrockError, BedrockGeoScope,
     BedrockGuardrailConfig, BedrockGuardrailTrace, BedrockModelCapabilities,
-    BedrockPrefixMismatchBehavior, BedrockReasoningApiKind, BedrockReasoningSummary,
-    BedrockRegionResolveInput, BedrockThinkingConfig, BedrockThinkingDisplay, BedrockToolChoice,
-    DynamicAwsCredentialBroker, EncodeOptions, EventStreamHeaderValue, FILE_SESSION_CREDS_TTL_MS,
-    FixedClock, InMemoryImageBlobResolver, LogicalCallIdAllocator, MapAwsEnv, ParseContext,
-    ParseOptions, ScopedAwsCredentialBroker, bedrock_foundation_key, bedrock_profile_name,
-    bedrock_profile_rank, encode_converse_request, encode_converse_request_with_options,
-    encode_eventstream_exception, encode_eventstream_frame, encode_eventstream_json_event,
-    extract_xml_tag, has_configured_aws_profile_with_env, is_bedrock_request_metadata_value,
-    parse_aws_ini, parse_converse_stream_bytes_with_options, parse_iso8601_utc_ms,
-    parse_posix_command, resolve_aws_ambient_region_with_env, resolve_bedrock_converse_endpoint,
-    resolve_bedrock_region_with_env, sanitize_request_metadata, scrub_aws_secrets_in_text,
-    should_load_aws_shared_config_with_env, sts_endpoint_url,
+    BedrockPrefixMismatchBehavior, BedrockReasoningApiKind, BedrockReasoningBlockKind,
+    BedrockReasoningBlockRecord, BedrockReasoningSummary, BedrockRegionResolveInput,
+    BedrockSignedReasoningPayload, BedrockThinkingConfig, BedrockThinkingDisplay,
+    BedrockToolChoice, DynamicAwsCredentialBroker, EncodeOptions, EventStreamHeaderValue,
+    FILE_SESSION_CREDS_TTL_MS, FixedClock, InMemoryImageBlobResolver, LogicalCallIdAllocator,
+    MapAwsEnv, PROVIDER_MODULE_ID, ParseContext, ParseOptions, ScopedAwsCredentialBroker,
+    bedrock_foundation_key, bedrock_profile_name, bedrock_profile_rank, encode_converse_request,
+    encode_converse_request_with_options, encode_eventstream_exception, encode_eventstream_frame,
+    encode_eventstream_json_event, extract_xml_tag, has_configured_aws_profile_with_env,
+    is_bedrock_request_metadata_value, parse_aws_ini, parse_converse_stream_bytes_with_options,
+    parse_iso8601_utc_ms, parse_posix_command, resolve_aws_ambient_region_with_env,
+    resolve_bedrock_converse_endpoint, resolve_bedrock_region_with_env, sanitize_request_metadata,
+    scrub_aws_secrets_in_text, should_load_aws_shared_config_with_env, store_verified_payload,
+    sts_endpoint_url,
 };
 use oms_security_runtime::{
     BrokerSecretEntry, LiveEpochFence, ScopedHttpCredentialBroker, canonical_origin,
@@ -2081,7 +2084,7 @@ async fn test_dynamic_broker_403_refresh_and_prefix_binding_and_transient_retrie
 
     let prov2 =
         BedrockConverseProvider::new_with_bearer(cfg2, Arc::clone(&http_broker) as _).unwrap();
-    let plan_with_reasoning = mk_plan(
+    let mut plan_with_reasoning = mk_plan(
         2,
         model_id,
         vec![
@@ -2121,6 +2124,32 @@ async fn test_dynamic_broker_403_refresh_and_prefix_binding_and_transient_retrie
         ],
         Vec::new(),
     );
+    let payload = BedrockSignedReasoningPayload {
+        response_id: None,
+        turn_id: TurnId::new(1),
+        covered_entries: vec![1],
+        blocks: vec![BedrockReasoningBlockRecord {
+            block_index: 0,
+            kind: BedrockReasoningBlockKind::SignedText {
+                text: "old thought".to_owned(),
+                signature: "stale-sig".to_owned(),
+            },
+        }],
+    };
+    plan_with_reasoning.replay_attachments = vec![ReplayAttachment {
+        owner: ModuleId::new(PROVIDER_MODULE_ID).unwrap(),
+        format_version: semver::Version::new(1, 0, 0),
+        scope: "turn:1".to_owned(),
+        covered_entries: vec![1],
+        base_projection_digest: ContentDigest::sha256_of(b"turn-1"),
+        compatibility_key: prov2.config().compatibility_key(),
+        payload_ref: store_verified_payload(
+            Some(prov2.replay_store().as_ref()),
+            serde_json::to_vec(&payload).unwrap(),
+        )
+        .unwrap(),
+        replay_mode: ReplayMode::SignedBlock,
+    }];
     let (tx2, _rx2) = mpsc::channel(16);
     let res2 = prov2
         .stream_turn_typed(plan_with_reasoning, tx2)
