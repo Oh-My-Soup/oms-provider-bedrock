@@ -7,6 +7,9 @@ use url::Url;
 
 use crate::{error::BedrockError, sigv4::scrub_aws_secrets_in_text};
 
+/// Longest response body that is read. The largest ones list the models of a region.
+const MAX_AWS_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
 /// Minimal HTTP request DTO used by [`AwsHttpTransport`] for STS, SSO, ECS, `IMDSv2`, and discovery.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AwsHttpRequest {
@@ -137,7 +140,7 @@ impl AwsHttpTransport for ReqwestAwsTransport {
             builder = builder.body(req.body);
         }
 
-        let resp = builder.send().await.map_err(|error| {
+        let mut resp = builder.send().await.map_err(|error| {
             BedrockError::CredentialResolution(scrub_aws_secrets_in_text(&format!(
                 "AWS HTTP request failed: {error}"
             )))
@@ -149,15 +152,23 @@ impl AwsHttpTransport for ReqwestAwsTransport {
                 headers.insert(name.as_str().to_ascii_lowercase(), val.to_owned());
             }
         }
-        let body = resp.bytes().await.map_err(|error| {
+        let mut body = Vec::new();
+        while let Some(chunk) = resp.chunk().await.map_err(|error| {
             BedrockError::CredentialResolution(format!(
                 "failed reading AWS HTTP response body: {error}"
             ))
-        })?;
+        })? {
+            if body.len().saturating_add(chunk.len()) > MAX_AWS_RESPONSE_BYTES {
+                return Err(BedrockError::CredentialResolution(format!(
+                    "AWS HTTP response body is longer than {MAX_AWS_RESPONSE_BYTES} bytes"
+                )));
+            }
+            body.extend_from_slice(&chunk);
+        }
         Ok(AwsHttpResponse {
             status,
             headers,
-            body: body.to_vec(),
+            body,
         })
     }
 }

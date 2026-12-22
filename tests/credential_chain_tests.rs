@@ -11,10 +11,11 @@ use std::{
 use async_trait::async_trait;
 use oms_provider_bedrock::{
     AwsCredentialChain, AwsCredentialChainOptions, AwsHttpRequest, AwsHttpResponse,
-    AwsHttpTransport, BedrockError, FixedClock, MapAwsEnv,
+    AwsHttpTransport, BedrockError, FixedClock, MapAwsEnv, ReqwestAwsTransport,
 };
 use serde_json::json;
 use sha1::{Digest as _, Sha1};
+use tokio::{io::AsyncWriteExt as _, net::TcpListener};
 
 const NOW_MS: u64 = 1_781_000_000_000;
 
@@ -161,4 +162,66 @@ async fn a_region_cannot_send_credentials_to_another_host() {
         assert!(error.to_string().contains("invalid AWS region"), "{error}");
     }
     assert!(urls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn an_endless_response_body_is_refused() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/creds", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        // Until the client hangs up.
+        while socket.write_all(&[b' '; 8 * 1024]).await.is_ok() {}
+    });
+
+    let request = AwsHttpRequest {
+        method: "GET".to_owned(),
+        url,
+        headers: BTreeMap::new(),
+        body: Vec::new(),
+        timeout_ms: 60_000,
+    };
+    let transport = ReqwestAwsTransport::new().unwrap();
+    let error = transport.send(request).await.unwrap_err();
+    assert!(error.to_string().contains("is longer than"), "{error}");
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn too_much_output_of_a_credential_process_is_refused() {
+    let home = tempfile::tempdir().unwrap();
+    let print = if cfg!(windows) {
+        "cmd.exe /d /c type"
+    } else {
+        "/bin/cat"
+    };
+    for (padding, expected) in [(0, None), (1024 * 1024, Some("wrote more than"))] {
+        let output = home.path().join("output.json");
+        let credentials = r#"{"Version":1,"AccessKeyId":"AKIAPROCESS000000001","SecretAccessKey":"process-secret"}"#;
+        std::fs::write(&output, format!("{credentials}{}", " ".repeat(padding))).unwrap();
+        let config = format!(
+            "[profile process]\ncredential_process = {print} \"{}\"\n",
+            output.display()
+        );
+        write_aws_files(home.path(), config.as_bytes(), b"");
+
+        let chain = AwsCredentialChain::new(
+            Arc::new(MapAwsEnv::new().with_home(home.path())),
+            Arc::new(ReqwestAwsTransport::new().unwrap()),
+            Arc::new(FixedClock::new(NOW_MS)),
+            AwsCredentialChainOptions::default().with_allow_credential_process(true),
+        );
+        let result = chain.resolve(Some("process"), Some("us-east-1")).await;
+        match expected {
+            None => assert!(result.is_ok(), "{result:?}"),
+            Some(text) => {
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains(text), "{error}");
+            }
+        }
+    }
 }

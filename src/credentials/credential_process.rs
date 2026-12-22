@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 use serde_json::Value;
+use tokio::io::{AsyncRead, AsyncReadExt as _};
 
 use super::{
     chain::{AwsCredentialChain, ResolvedAwsCredentials},
@@ -12,6 +13,9 @@ use crate::{
     error::BedrockError,
     sigv4::{AwsCredentials, scrub_aws_secrets_in_text},
 };
+
+/// Most output that is read from each pipe of a `credential_process`.
+const MAX_PROCESS_OUTPUT_BYTES: u64 = 1024 * 1024;
 
 impl AwsCredentialChain {
     #[expect(
@@ -45,25 +49,12 @@ impl AwsCredentialChain {
         let mut stdout_pipe = child.stdout.take();
         let mut stderr_pipe = child.stderr.take();
         let wait_fut = async {
-            use tokio::io::AsyncReadExt as _;
-            let read_out = async {
-                let mut buf = Vec::new();
-                if let Some(ref mut pipe) = stdout_pipe {
-                    pipe.read_to_end(&mut buf).await?;
-                }
-                Ok::<Vec<u8>, std::io::Error>(buf)
-            };
-            let read_err = async {
-                let mut buf = Vec::new();
-                if let Some(ref mut pipe) = stderr_pipe {
-                    pipe.read_to_end(&mut buf).await?;
-                }
-                Ok::<Vec<u8>, std::io::Error>(buf)
-            };
-            let (status_res, out_res, err_res) = tokio::join!(child.wait(), read_out, read_err);
-            let status = status_res?;
-            let stdout = out_res?;
-            let stderr = err_res?;
+            // An error of a reader must not wait for the process, which can block on a full pipe.
+            let (status, stdout, stderr) = tokio::try_join!(
+                child.wait(),
+                read_output(stdout_pipe.as_mut()),
+                read_output(stderr_pipe.as_mut())
+            )?;
             Ok::<std::process::Output, std::io::Error>(std::process::Output {
                 status,
                 stdout,
@@ -154,6 +145,22 @@ impl AwsCredentialChain {
             source: format!("profile:{profile}(credential_process)"),
         })
     }
+}
+
+/// Read an output pipe to its end, or fail when it has more than [`MAX_PROCESS_OUTPUT_BYTES`].
+async fn read_output(pipe: Option<&mut (impl AsyncRead + Unpin)>) -> std::io::Result<Vec<u8>> {
+    let mut output = Vec::new();
+    if let Some(pipe) = pipe {
+        pipe.take(MAX_PROCESS_OUTPUT_BYTES + 1)
+            .read_to_end(&mut output)
+            .await?;
+    }
+    if output.len() as u64 > MAX_PROCESS_OUTPUT_BYTES {
+        return Err(std::io::Error::other(format!(
+            "it wrote more than {MAX_PROCESS_OUTPUT_BYTES} bytes"
+        )));
+    }
+    Ok(output)
 }
 
 /// Split a `credential_process` command by the rules of this system, as botocore does.
