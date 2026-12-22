@@ -8,25 +8,31 @@
 //! foundation-model metadata, and surfaces pagination truncation and partial-operation
 //! warnings explicitly via [`BedrockDiscoveryResult`].
 
-use crate::config::{Clock, SystemClock};
-use crate::credentials::{
-    AwsCredentialChain, AwsHttpRequest, AwsHttpResponse, AwsHttpTransport, ReqwestAwsTransport,
+use std::{
+    collections::{BTreeMap, HashMap},
+    fmt,
+    sync::Arc,
 };
-use crate::error::{is_retryable_status, BedrockError};
-use crate::profiles::{
-    bedrock_foundation_key, bedrock_foundation_name, bedrock_profile_name, bedrock_profile_rank,
-    BedrockModelCapabilities,
-};
-use crate::sigv4::{
-    encode_rfc3986, scrub_aws_secrets_in_text, sign_request, SigV4SignRequest,
-    BEDROCK_SERVICE_NAME,
-};
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap};
-use std::fmt;
-use std::sync::Arc;
 use url::Url;
+
+use crate::{
+    config::{Clock, SystemClock},
+    credentials::{
+        AwsCredentialChain, AwsHttpRequest, AwsHttpResponse, AwsHttpTransport, ReqwestAwsTransport,
+    },
+    error::{BedrockError, is_retryable_status},
+    profiles::{
+        BedrockModelCapabilities, bedrock_foundation_key, bedrock_foundation_name,
+        bedrock_profile_name, bedrock_profile_rank,
+    },
+    sigv4::{
+        BEDROCK_SERVICE_NAME, SigV4SignRequest, encode_rfc3986, scrub_aws_secrets_in_text,
+        sign_request,
+    },
+};
 
 /// Maximum pagination pages fetched from `GET /inference-profiles` to prevent unbounded loops.
 pub const MAX_DISCOVERY_PAGES: usize = 10;

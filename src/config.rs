@@ -3,19 +3,27 @@
 //! clock abstraction, and checked `LogicalCallId` allocator for
 //! `oms-provider-bedrock` (RFC-0001 v5 §4.3, §4.4 Slot 1, R19, B5).
 
-use crate::error::BedrockError;
-use crate::profiles::BedrockModelCapabilities;
-use crate::sigv4::{encode_rfc3986, sanitize_bedrock_caller_headers};
+use std::{
+    collections::BTreeMap,
+    sync::{
+        RwLock,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{SystemTime, UNIX_EPOCH},
+};
+
 use oms_contracts::{
     CapabilityEpoch, LeaseEpoch, LogicalCallId, PolicyEpoch, ProviderAccountAffinity,
     RedirectPolicy, ReplayCompatibilityKey, SecretHandleId,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::RwLock;
-use std::time::{SystemTime, UNIX_EPOCH};
 use url::Url;
+
+use crate::{
+    error::BedrockError,
+    profiles::BedrockModelCapabilities,
+    sigv4::{encode_rfc3986, sanitize_bedrock_caller_headers},
+};
 
 /// Canonical OMS module identifier advertised in `oms-module.toml`.
 pub const PROVIDER_MODULE_ID: &str = "oms/provider-bedrock";
@@ -112,7 +120,9 @@ pub fn resolve_bedrock_converse_endpoint(
         None => Url::parse(&format!(
             "https://bedrock-runtime.{region}.{default_domain}"
         ))
-        .map_err(|e| BedrockError::InvalidConfig(format!("invalid Bedrock region `{region}`: {e}")))?,
+        .map_err(|e| {
+            BedrockError::InvalidConfig(format!("invalid Bedrock region `{region}`: {e}"))
+        })?,
     };
 
     if !matches!(base.scheme(), "https" | "http") {
@@ -129,23 +139,18 @@ pub fn resolve_bedrock_converse_endpoint(
 
     if let Some(host) = base.host_str() {
         if is_aws_regional_bedrock_host(host) {
-            base.set_host(Some(&format!(
-                "bedrock-runtime.{region}.{default_domain}"
-            )))
-            .map_err(|e| {
-                BedrockError::InvalidConfig(format!(
-                    "failed setting regional Bedrock host for `{region}`: {e}"
-                ))
-            })?;
+            base.set_host(Some(&format!("bedrock-runtime.{region}.{default_domain}")))
+                .map_err(|e| {
+                    BedrockError::InvalidConfig(format!(
+                        "failed setting regional Bedrock host for `{region}`: {e}"
+                    ))
+                })?;
         }
     }
 
     let prefix = base.path().trim_end_matches('/');
     let full_path = format!("{prefix}/model/{encoded_model}/converse-stream");
-    let query_suffix = base
-        .query()
-        .map(|q| format!("?{q}"))
-        .unwrap_or_default();
+    let query_suffix = base.query().map(|q| format!("?{q}")).unwrap_or_default();
 
     let host = base
         .host_str()
@@ -178,9 +183,7 @@ pub fn is_bedrock_request_metadata_value(value: &str) -> bool {
 /// Sanitize caller-provided `requestMetadata` according to AWS Bedrock Converse limits:
 /// drops invalid keys (empty, >256, disallowed chars) and invalid values, and retains
 /// at most [`BEDROCK_REQUEST_METADATA_MAX_ENTRIES`] (16) entries without failing turns.
-pub fn sanitize_request_metadata(
-    raw: &BTreeMap<String, String>,
-) -> BTreeMap<String, String> {
+pub fn sanitize_request_metadata(raw: &BTreeMap<String, String>) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     for (k, v) in raw {
         if out.len() >= BEDROCK_REQUEST_METADATA_MAX_ENTRIES {
@@ -703,11 +706,7 @@ impl BedrockConfig {
         self
     }
 
-    pub fn with_custom_header(
-        mut self,
-        name: impl Into<String>,
-        value: impl Into<String>,
-    ) -> Self {
+    pub fn with_custom_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.custom_headers.insert(name.into(), value.into());
         self
     }

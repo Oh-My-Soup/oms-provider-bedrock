@@ -5,13 +5,16 @@
 //! Mirrors upstream `oh-my-soup/packages/catalog/src/provider-models/bedrock-profiles.ts`
 //! and `amazon-bedrock.ts` region routing rules in pure Rust (`#![forbid(unsafe_code)]`).
 
-use crate::config::{
-    BedrockAdaptiveEffort, BedrockReasoningSummary, BedrockThinkingConfig, BedrockThinkingDisplay,
-    DEFAULT_BEDROCK_REGION,
-};
-use crate::profile::{resolve_aws_ambient_region_with_env, AwsEnv, ProcessAwsEnv};
 use serde::{Deserialize, Serialize};
 use url::Url;
+
+use crate::{
+    config::{
+        BedrockAdaptiveEffort, BedrockReasoningSummary, BedrockThinkingConfig,
+        BedrockThinkingDisplay, DEFAULT_BEDROCK_REGION,
+    },
+    profile::{AwsEnv, ProcessAwsEnv, resolve_aws_ambient_region_with_env},
+};
 
 /// Cross-region geographic prefix on Amazon Bedrock inference profile IDs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

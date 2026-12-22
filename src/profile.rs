@@ -7,8 +7,10 @@
 //! deterministically in parallel without mutating global process environment
 //! variables.
 
-use std::collections::{BTreeMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::{
+    collections::{BTreeMap, HashSet},
+    path::{Path, PathBuf},
+};
 
 /// Parsed AWS INI file: normalized section name -> key/value pairs.
 ///
@@ -408,7 +410,10 @@ pub fn has_configured_aws_profile(explicit_profile: Option<&str>) -> bool {
 }
 
 fn non_empty_field<'a>(map: &'a BTreeMap<String, String>, key: &str) -> Option<&'a str> {
-    map.get(key).map(String::as_str).map(str::trim).filter(|s| !s.is_empty())
+    map.get(key)
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
 }
 
 fn profile_has_credential_source(

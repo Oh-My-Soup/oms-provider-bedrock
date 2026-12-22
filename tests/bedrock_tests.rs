@@ -3,38 +3,44 @@
 
 #![forbid(unsafe_code)]
 
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
+
 use base64::Engine as _;
 use oms_contracts::{
     ApprovalSeverity, AttemptId, AuthorizationDomain, BranchId, CanonicalMessage, CapabilitySpec,
-    ContentBlock, ContentDigest, ContractSlot, MessageRole,
-    ModuleManifest, ModuleTransport, MountMode, NetworkProtocol, ProviderAccountAffinity,
-    ProviderEvent, ProviderFinishReason, ProviderRequestPlan, RedirectPolicy, ReplayMode, RunId,
-    SchedulingClass, SecretHandleId, SessionId, SpeculationClass, ToolDescriptor, ToolOutcome,
-    ToolOutput, ToolResultBlock, TrustClass, TurnId,
+    ContentBlock, ContentDigest, ContractSlot, MessageRole, ModuleManifest, ModuleTransport,
+    MountMode, NetworkProtocol, ProviderAccountAffinity, ProviderEvent, ProviderFinishReason,
+    ProviderRequestPlan, RedirectPolicy, ReplayMode, RunId, SchedulingClass, SecretHandleId,
+    SessionId, SpeculationClass, ToolDescriptor, ToolOutcome, ToolOutput, ToolResultBlock,
+    TrustClass, TurnId,
 };
 use oms_provider_bedrock::{
-    bedrock_stream_exception_status, canonical_query, crc32_ieee, decode_eventstream_frame,
-    derive_signing_key, encode_eventstream_exception, encode_eventstream_frame,
-    encode_eventstream_json_event, format_amz_date, is_retryable_status,
+    AwsBrokerSecretEntry, AwsCredentials, BEDROCK_INTERLEAVED_THINKING_BETA, BedrockAdaptiveEffort,
+    BedrockAuthMode, BedrockConfig, BedrockConverseProvider, BedrockError, BedrockThinkingConfig,
+    BedrockThinkingDisplay, EventStreamDecoder, EventStreamHeaderValue, FixedClock,
+    MAX_EVENTSTREAM_FRAME_BYTES, MalformedCorrelationKind, PROVIDER_MODULE_ID,
+    ScopedAwsCredentialBroker, SigV4SignRequest, bedrock_stream_exception_status, canonical_query,
+    crc32_ieee, decode_eventstream_frame, derive_signing_key, encode_eventstream_exception,
+    encode_eventstream_frame, encode_eventstream_json_event, format_amz_date, is_retryable_status,
     resolve_bedrock_converse_endpoint, sanitize_bedrock_caller_headers, sha256_hex, sign_request,
-    AwsBrokerSecretEntry, AwsCredentials, BedrockAdaptiveEffort, BedrockAuthMode, BedrockConfig,
-    BedrockConverseProvider, BedrockError, BedrockThinkingConfig, BedrockThinkingDisplay,
-    EventStreamDecoder, EventStreamHeaderValue, FixedClock, MalformedCorrelationKind,
-    ScopedAwsCredentialBroker, SigV4SignRequest, BEDROCK_INTERLEAVED_THINKING_BETA,
-    MAX_EVENTSTREAM_FRAME_BYTES, PROVIDER_MODULE_ID,
 };
 use oms_sdk::{Provider, SdkError};
 use oms_security_runtime::{
-    canonical_origin, BrokerSecretEntry, LiveEpochFence, ProtectedSecret,
-    ScopedHttpCredentialBroker, StreamingLiteralRedactor,
+    BrokerSecretEntry, LiveEpochFence, ProtectedSecret, ScopedHttpCredentialBroker,
+    StreamingLiteralRedactor, canonical_origin,
 };
-use serde_json::{json, Value};
-use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
+use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    sync::mpsc,
+};
 use url::Url;
 
 // ============================================================================
@@ -199,10 +205,18 @@ fn test_1_official_aws_sigv4_vectors_and_header_sanitization() {
         "Content-Type".to_owned(),
         "application/x-www-form-urlencoded; charset=utf-8".to_owned(),
     );
-    let iam_req = SigV4SignRequest::new("GET", "iam.amazonaws.com", "/", Vec::new(), "us-east-1", "iam", ts)
-        .with_query(Some("Action=ListUsers&Version=2010-05-08".to_owned()))
-        .with_headers(iam_headers)
-        .with_include_content_sha256_header(false);
+    let iam_req = SigV4SignRequest::new(
+        "GET",
+        "iam.amazonaws.com",
+        "/",
+        Vec::new(),
+        "us-east-1",
+        "iam",
+        ts,
+    )
+    .with_query(Some("Action=ListUsers&Version=2010-05-08".to_owned()))
+    .with_headers(iam_headers)
+    .with_include_content_sha256_header(false);
     let iam_signed = sign_request(&iam_req, &creds).unwrap();
     assert_eq!(
         iam_signed.signature,
@@ -274,18 +288,30 @@ fn test_1_official_aws_sigv4_vectors_and_header_sanitization() {
 
     let clean = sanitize_bedrock_caller_headers(&dirty);
     assert_eq!(clean.len(), 1);
-    assert_eq!(clean.get("x-trace-id").map(String::as_str), Some("trace-keep-me"));
+    assert_eq!(
+        clean.get("x-trace-id").map(String::as_str),
+        Some("trace-keep-me")
+    );
 
     // Even if passed directly into sign_request, signer-owned headers cannot spoof the signature!
     let mut spoof_req = smithy_post.clone();
-    spoof_req.headers.insert("Host".to_owned(), "evil.example.com".to_owned());
-    spoof_req.headers.insert("x-amz-date".to_owned(), "19990101T000000Z".to_owned());
+    spoof_req
+        .headers
+        .insert("Host".to_owned(), "evil.example.com".to_owned());
+    spoof_req
+        .headers
+        .insert("x-amz-date".to_owned(), "19990101T000000Z".to_owned());
     let spoof_signed = sign_request(&spoof_req, &creds).unwrap();
     assert_eq!(spoof_signed.signature, smithy_post_signed.signature);
 
     // Endpoint builder verification: default regional, regional re-point, and verbatim VPC gateway
     assert_eq!(
-        resolve_bedrock_converse_endpoint("us-west-2", "anthropic.claude-3-5-sonnet-20241022-v2:0", None).unwrap(),
+        resolve_bedrock_converse_endpoint(
+            "us-west-2",
+            "anthropic.claude-3-5-sonnet-20241022-v2:0",
+            None
+        )
+        .unwrap(),
         "https://bedrock-runtime.us-west-2.amazonaws.com/model/anthropic.claude-3-5-sonnet-20241022-v2%3A0/converse-stream"
     );
     assert_eq!(
@@ -329,14 +355,22 @@ fn test_2_binary_eventstream_chunk_splits_typed_headers_and_crc_corruption() {
         ("h_short", EventStreamHeaderValue::Short(-12_345)),
         ("h_int", EventStreamHeaderValue::Int(123_456_789)),
         ("h_long", EventStreamHeaderValue::Long(-9_000_000_000_123)),
-        ("h_bytes", EventStreamHeaderValue::Bytes(vec![0xDE, 0xAD, 0xBE, 0xEF])),
-        (":event-type", EventStreamHeaderValue::String("customEvent".to_owned())),
+        (
+            "h_bytes",
+            EventStreamHeaderValue::Bytes(vec![0xDE, 0xAD, 0xBE, 0xEF]),
+        ),
+        (
+            ":event-type",
+            EventStreamHeaderValue::String("customEvent".to_owned()),
+        ),
         ("h_ts", EventStreamHeaderValue::Timestamp(1_750_000_000_123)),
         ("h_uuid", EventStreamHeaderValue::Uuid(uuid_bytes)),
     ];
 
     let frame1 = encode_eventstream_frame(&typed_headers, br#"{"ok":true}"#).unwrap();
-    let frame2 = encode_eventstream_json_event("contentBlockDelta", &json!({"delta": {"text": "hello 🦀"}})).unwrap();
+    let frame2 =
+        encode_eventstream_json_event("contentBlockDelta", &json!({"delta": {"text": "hello 🦀"}}))
+            .unwrap();
     let mut combined = Vec::new();
     combined.extend_from_slice(&frame1);
     combined.extend_from_slice(&frame2);
@@ -350,12 +384,30 @@ fn test_2_binary_eventstream_chunk_splits_typed_headers_and_crc_corruption() {
         }
         decoder.finish().unwrap();
         assert_eq!(decoded.len(), 2);
-        assert_eq!(decoded[0].headers.get("h_bool_t"), Some(&EventStreamHeaderValue::Bool(true)));
-        assert_eq!(decoded[0].headers.get("h_bool_f"), Some(&EventStreamHeaderValue::Bool(false)));
-        assert_eq!(decoded[0].headers.get("h_byte"), Some(&EventStreamHeaderValue::Byte(-42)));
-        assert_eq!(decoded[0].headers.get("h_short"), Some(&EventStreamHeaderValue::Short(-12_345)));
-        assert_eq!(decoded[0].headers.get("h_int"), Some(&EventStreamHeaderValue::Int(123_456_789)));
-        assert_eq!(decoded[0].headers.get("h_long"), Some(&EventStreamHeaderValue::Long(-9_000_000_000_123)));
+        assert_eq!(
+            decoded[0].headers.get("h_bool_t"),
+            Some(&EventStreamHeaderValue::Bool(true))
+        );
+        assert_eq!(
+            decoded[0].headers.get("h_bool_f"),
+            Some(&EventStreamHeaderValue::Bool(false))
+        );
+        assert_eq!(
+            decoded[0].headers.get("h_byte"),
+            Some(&EventStreamHeaderValue::Byte(-42))
+        );
+        assert_eq!(
+            decoded[0].headers.get("h_short"),
+            Some(&EventStreamHeaderValue::Short(-12_345))
+        );
+        assert_eq!(
+            decoded[0].headers.get("h_int"),
+            Some(&EventStreamHeaderValue::Int(123_456_789))
+        );
+        assert_eq!(
+            decoded[0].headers.get("h_long"),
+            Some(&EventStreamHeaderValue::Long(-9_000_000_000_123))
+        );
         assert_eq!(
             decoded[0].headers.get("h_bytes"),
             Some(&EventStreamHeaderValue::Bytes(vec![0xDE, 0xAD, 0xBE, 0xEF]))
@@ -366,7 +418,11 @@ fn test_2_binary_eventstream_chunk_splits_typed_headers_and_crc_corruption() {
             Some(&EventStreamHeaderValue::Timestamp(1_750_000_000_123))
         );
         assert_eq!(
-            decoded[0].headers.get("h_uuid").map(EventStreamHeaderValue::to_display_string).as_deref(),
+            decoded[0]
+                .headers
+                .get("h_uuid")
+                .map(EventStreamHeaderValue::to_display_string)
+                .as_deref(),
             Some("12345678-9abc-def0-1122-334455667788")
         );
         assert_eq!(decoded[0].payload, br#"{"ok":true}"#);
@@ -524,9 +580,9 @@ async fn test_3_live_tokio_converse_stream_sigv4_reasoning_replay_and_tool_turn2
     let parsed_ep = Url::parse(&expected_endpoint).unwrap();
     let origin = canonical_origin(&parsed_ep).unwrap();
     let secret_handle = SecretHandleId::new("aws-bedrock-sigv4-test").unwrap();
-    let aws_broker = Arc::new(ScopedAwsCredentialBroker::with_scoped_http_broker(
-        LiveEpochFence::initial(),
-    ).unwrap());
+    let aws_broker = Arc::new(
+        ScopedAwsCredentialBroker::with_scoped_http_broker(LiveEpochFence::initial()).unwrap(),
+    );
     aws_broker
         .register_credentials(
             AwsBrokerSecretEntry::new(
@@ -576,7 +632,12 @@ async fn test_3_live_tokio_converse_stream_sigv4_reasoning_replay_and_tool_turn2
             text: "Read Cargo.toml and tell me the package name.".to_owned(),
         }],
     )];
-    let plan1 = mk_plan(1, model_id, turn1_msgs.clone(), vec![sample_read_file_tool()]);
+    let plan1 = mk_plan(
+        1,
+        model_id,
+        turn1_msgs.clone(),
+        vec![sample_read_file_tool()],
+    );
 
     let (tx1, rx1) = mpsc::channel(64);
     let res1 = Provider::stream_turn(&provider, plan1, tx1).await.unwrap();
@@ -589,10 +650,16 @@ async fn test_3_live_tokio_converse_stream_sigv4_reasoning_replay_and_tool_turn2
     assert_eq!(res1.usage.cached_input_tokens, 80);
     assert_eq!(res1.tool_calls.len(), 1);
     assert_eq!(
-        res1.tool_calls[0].provider_call_id.as_ref().map(|id| id.as_str()),
+        res1.tool_calls[0]
+            .provider_call_id
+            .as_ref()
+            .map(|id| id.as_str()),
         Some("tooluse_bdrk_01")
     );
-    assert_eq!(res1.tool_calls[0].arguments_json, json!({ "path": "Cargo.toml" }));
+    assert_eq!(
+        res1.tool_calls[0].arguments_json,
+        json!({ "path": "Cargo.toml" })
+    );
 
     // Verify ReplayAttachment captured signed reasoning verbatim!
     let signed_att = res1
@@ -604,13 +671,19 @@ async fn test_3_live_tokio_converse_stream_sigv4_reasoning_replay_and_tool_turn2
     assert!(events1
         .iter()
         .any(|e| matches!(e, ProviderEvent::ReasoningDelta { delta } if delta == "Inspecting file path. ")));
-    assert!(events1
-        .iter()
-        .any(|e| matches!(e, ProviderEvent::TextDelta { delta } if delta == "Reading Cargo.toml now.")));
+    assert!(events1.iter().any(
+        |e| matches!(e, ProviderEvent::TextDelta { delta } if delta == "Reading Cargo.toml now.")
+    ));
 
     // Execute Turn 2 replaying Turn 1 assistant content + ReplayAttachment + ToolResult!
     let mut turn2_msgs = turn1_msgs;
-    turn2_msgs.push(mk_msg(2, Some(1), 1, MessageRole::Assistant, res1.assistant_content.clone()));
+    turn2_msgs.push(mk_msg(
+        2,
+        Some(1),
+        1,
+        MessageRole::Assistant,
+        res1.assistant_content.clone(),
+    ));
     turn2_msgs.push(mk_msg(
         3,
         Some(2),
@@ -648,9 +721,11 @@ async fn test_3_live_tokio_converse_stream_sigv4_reasoning_replay_and_tool_turn2
 
     // Turn 1 wire checks: SigV4 headers, payload hash, sanitized custom headers, thinking beta & cachePoint
     let r1 = &reqs[0];
-    assert!(r1
-        .request_line
-        .starts_with("POST /model/anthropic.claude-sonnet-4-5-20250929-v1%3A0/converse-stream "));
+    assert!(
+        r1.request_line.starts_with(
+            "POST /model/anthropic.claude-sonnet-4-5-20250929-v1%3A0/converse-stream "
+        )
+    );
     assert_eq!(
         r1.headers.get("x-amz-content-sha256").map(String::as_str),
         Some(sha256_hex(&r1.body).as_str())
@@ -663,18 +738,22 @@ async fn test_3_live_tokio_converse_stream_sigv4_reasoning_replay_and_tool_turn2
         r1.headers.get("x-trace-id").map(String::as_str),
         Some("oms-trace-42")
     );
-    assert!(r1
-        .headers
-        .get("authorization")
-        .unwrap()
-        .starts_with("AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/"));
+    assert!(
+        r1.headers
+            .get("authorization")
+            .unwrap()
+            .starts_with("AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/")
+    );
     let body1: Value = serde_json::from_slice(&r1.body).unwrap();
     assert_eq!(
         body1["additionalModelRequestFields"]["anthropic_beta"],
         json!([BEDROCK_INTERLEAVED_THINKING_BETA])
     );
     assert_eq!(body1["system"][1]["cachePoint"]["type"], "default");
-    assert_eq!(body1["messages"][0]["content"][1]["cachePoint"]["type"], "default");
+    assert_eq!(
+        body1["messages"][0]["content"][1]["cachePoint"]["type"],
+        "default"
+    );
 
     // Turn 2 wire checks: verbatim signed reasoningContent + toolUse + toolResult replay!
     let body2: Value = serde_json::from_slice(&reqs[1].body).unwrap();
@@ -813,15 +892,39 @@ async fn test_4_bearer_token_redacted_reasoning_and_projection_constraints() {
         2,
         model_id,
         vec![
-            mk_msg(1, None, 1, MessageRole::User, vec![ContentBlock::Text { text: "Think privately".to_owned() }]),
-            mk_msg(2, Some(1), 1, MessageRole::Assistant, r1.assistant_content.clone()),
-            mk_msg(3, Some(2), 2, MessageRole::User, vec![ContentBlock::Text { text: "Continue".to_owned() }]),
+            mk_msg(
+                1,
+                None,
+                1,
+                MessageRole::User,
+                vec![ContentBlock::Text {
+                    text: "Think privately".to_owned(),
+                }],
+            ),
+            mk_msg(
+                2,
+                Some(1),
+                1,
+                MessageRole::Assistant,
+                r1.assistant_content.clone(),
+            ),
+            mk_msg(
+                3,
+                Some(2),
+                2,
+                MessageRole::User,
+                vec![ContentBlock::Text {
+                    text: "Continue".to_owned(),
+                }],
+            ),
         ],
         Vec::new(),
     );
     plan2.replay_attachments = r1.replay_attachments.clone();
 
-    let constraints = Provider::projection_constraints(&provider, &plan2).await.unwrap();
+    let constraints = Provider::projection_constraints(&provider, &plan2)
+        .await
+        .unwrap();
     assert!(!constraints.protected_spans.is_empty());
 
     let (tx2, _rx2) = mpsc::channel(32);
@@ -857,11 +960,23 @@ async fn test_5_in_stream_exception_classification_retryable_vs_deterministic() 
     // Exhaustive status mapping table verification
     assert_eq!(bedrock_stream_exception_status("throttlingException"), 429);
     assert_eq!(bedrock_stream_exception_status("ThrottlingException"), 429);
-    assert_eq!(bedrock_stream_exception_status("internalServerException"), 500);
-    assert_eq!(bedrock_stream_exception_status("accessDeniedException"), 403);
-    assert_eq!(bedrock_stream_exception_status("serviceUnavailableException"), 503);
+    assert_eq!(
+        bedrock_stream_exception_status("internalServerException"),
+        500
+    );
+    assert_eq!(
+        bedrock_stream_exception_status("accessDeniedException"),
+        403
+    );
+    assert_eq!(
+        bedrock_stream_exception_status("serviceUnavailableException"),
+        503
+    );
     assert_eq!(bedrock_stream_exception_status("validationException"), 400);
-    assert_eq!(bedrock_stream_exception_status("unknownFutureException"), 400);
+    assert_eq!(
+        bedrock_stream_exception_status("unknownFutureException"),
+        400
+    );
     assert!(is_retryable_status(500));
     assert!(is_retryable_status(429));
     assert!(is_retryable_status(503));
@@ -876,11 +991,26 @@ async fn test_5_in_stream_exception_classification_retryable_vs_deterministic() 
         resolve_bedrock_converse_endpoint("us-east-1", model_id, Some(&base_url)).unwrap();
 
     let cases = [
-        ("internalServerException", "Transient backend hiccup", 500u16, true),
+        (
+            "internalServerException",
+            "Transient backend hiccup",
+            500u16,
+            true,
+        ),
         ("throttlingException", "Rate limit exceeded", 429u16, true),
         ("validationException", "Invalid input schema", 400u16, false),
-        ("accessDeniedException", "Missing IAM permission", 403u16, false),
-        ("someFutureCustomException", "Unrecognized failure", 400u16, false),
+        (
+            "accessDeniedException",
+            "Missing IAM permission",
+            403u16,
+            false,
+        ),
+        (
+            "someFutureCustomException",
+            "Unrecognized failure",
+            400u16,
+            false,
+        ),
     ];
 
     let frames: Vec<Vec<u8>> = cases
@@ -1098,9 +1228,10 @@ async fn test_6_b4_duplicate_and_empty_tool_use_id_rejected_fail_closed() {
         }
         other => panic!("expected MalformedNativeCorrelation(DuplicateToolUseId), got {other:?}"),
     }
-    assert!(!ev_dup
-        .iter()
-        .any(|e| matches!(e, ProviderEvent::ToolCallProposed(_) | ProviderEvent::Completed(_))));
+    assert!(!ev_dup.iter().any(|e| matches!(
+        e,
+        ProviderEvent::ToolCallProposed(_) | ProviderEvent::Completed(_)
+    )));
 
     // Case B: Empty toolUseId rejected fail-closed with ZERO ToolCallProposed!
     let (tx_empty, rx_empty) = mpsc::channel(32);
@@ -1116,9 +1247,10 @@ async fn test_6_b4_duplicate_and_empty_tool_use_id_rejected_fail_closed() {
             ..
         }
     ));
-    assert!(!ev_empty
-        .iter()
-        .any(|e| matches!(e, ProviderEvent::ToolCallProposed(_) | ProviderEvent::Completed(_))));
+    assert!(!ev_empty.iter().any(|e| matches!(
+        e,
+        ProviderEvent::ToolCallProposed(_) | ProviderEvent::Completed(_)
+    )));
 
     server_task.await.unwrap();
 }
@@ -1199,9 +1331,7 @@ async fn test_7_b5_http_302_redirect_rejected_fail_closed_and_debug_redacted() {
     assert_eq!(sigv4_cfg.redirect_policy, RedirectPolicy::DenyAll);
 
     // Verify Debug redaction across config, creds, entry, and broker!
-    let debug_blob = format!(
-        "{sigv4_cfg:?} | {aws_creds:?} | {aws_entry:?} | {aws_broker:?}"
-    );
+    let debug_blob = format!("{sigv4_cfg:?} | {aws_creds:?} | {aws_entry:?} | {aws_broker:?}");
     assert!(!debug_blob.contains(raw_secret_key));
     assert!(!debug_blob.contains(raw_session_token));
     assert!(debug_blob.contains("<REDACTED>"));
@@ -1227,7 +1357,10 @@ async fn test_7_b5_http_302_redirect_rejected_fail_closed_and_debug_redacted() {
         .stream_turn_typed(plan.clone(), tx1)
         .await
         .expect_err("HTTP 302 MUST be rejected fail-closed in SigV4 mode");
-    assert!(matches!(err1, BedrockError::Broker(SdkError::CapabilityDenied(_))));
+    assert!(matches!(
+        err1,
+        BedrockError::Broker(SdkError::CapabilityDenied(_))
+    ));
     let err1_str = format!("{err1:?} {err1}");
     assert!(!err1_str.contains(raw_secret_key));
     assert!(!err1_str.contains(raw_session_token));
@@ -1274,7 +1407,10 @@ async fn test_7_b5_http_302_redirect_rejected_fail_closed_and_debug_redacted() {
         .stream_turn_typed(plan, tx2)
         .await
         .expect_err("HTTP 302 MUST be rejected fail-closed in Bearer mode");
-    assert!(matches!(err2, BedrockError::Broker(SdkError::CapabilityDenied(_))));
+    assert!(matches!(
+        err2,
+        BedrockError::Broker(SdkError::CapabilityDenied(_))
+    ));
     assert!(!format!("{err2:?} {err2}").contains(raw_bearer_token));
 
     origin_task.await.unwrap();
@@ -1302,9 +1438,24 @@ fn test_8_oms_module_toml_contract_validation() {
 
     let iface = &manifest.interfaces[0];
     assert_eq!(iface.slot, ContractSlot::Provider);
-    assert!(iface.negotiated_features.iter().any(|f| f == "streaming_eventstream"));
-    assert!(iface.negotiated_features.iter().any(|f| f == "aws_sigv4_brokered"));
-    assert!(iface.negotiated_features.iter().any(|f| f == "aws_bearer_token"));
+    assert!(
+        iface
+            .negotiated_features
+            .iter()
+            .any(|f| f == "streaming_eventstream")
+    );
+    assert!(
+        iface
+            .negotiated_features
+            .iter()
+            .any(|f| f == "aws_sigv4_brokered")
+    );
+    assert!(
+        iface
+            .negotiated_features
+            .iter()
+            .any(|f| f == "aws_bearer_token")
+    );
 
     assert!(iface.capabilities.iter().any(|cap| matches!(
         cap,

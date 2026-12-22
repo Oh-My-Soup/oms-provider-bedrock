@@ -2,13 +2,14 @@
 //! signed `reasoningContent` (`reasoningText.signature` & `redactedContent`) and
 //! tool call correlation metadata (RFC-0001 v5 §4.4 Slot 1, R9).
 
-use crate::error::BedrockError;
+use std::{collections::BTreeMap, sync::RwLock};
+
 use oms_contracts::{
     BlobRef, ContentDigest, ExecutionOwner, LogicalCallId, ProviderCallId, TurnId,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
-use std::sync::RwLock;
+
+use crate::error::BedrockError;
 
 /// Content-addressed blob store persisting immutable [`oms_contracts::ReplayAttachment`]
 /// payloads referenced by [`BlobRef`].

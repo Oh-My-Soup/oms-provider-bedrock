@@ -25,37 +25,45 @@
 //! - `RedirectPolicy::DenyAll` & `LiveEpochFence` enforcement inside [`DynamicAwsCredentialBroker`]
 //! - Explicit [`AwsSigningBroker::invalidate_credentials`] hook so 401/403 responses refresh once.
 
-use crate::config::{Clock, SystemClock};
-use crate::error::BedrockError;
-use crate::profile::{
-    aws_shared_file_paths_with_env, load_aws_profile_with_env, resolve_aws_profile_with_env,
-    resolve_aws_region_with_env, should_load_aws_shared_config_with_env, AwsEnv, AwsIniFile,
-    ProcessAwsEnv,
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    fmt,
+    future::Future,
+    net::IpAddr,
+    path::{Path, PathBuf},
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use crate::sigv4::{
-    encode_rfc3986, scrub_aws_secrets_in_text, sign_request, AwsCredentials, AwsSignedHttpRequest,
-    AwsSigningBroker, SigV4SignRequest, SIGNER_OWNED_HEADERS,
-};
+
 use async_trait::async_trait;
 use oms_contracts::{HttpBrokerRequest, HttpBrokerResponse, SecretHandleId};
 use oms_sdk::{HttpBrokerStreamResponse, HttpCredentialBroker, SdkError};
 use oms_security_runtime::{
-    canonical_origin, parse_canonical_origin, LiveEpochFence, ProtectedSecret,
-    ScopedHttpCredentialBroker,
+    LiveEpochFence, ProtectedSecret, ScopedHttpCredentialBroker, canonical_origin,
+    parse_canonical_origin,
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sha1::{Digest as _, Sha1};
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fmt;
-use std::future::Future;
-use std::net::IpAddr;
-use std::path::{Path, PathBuf};
-use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::Mutex;
 use url::Url;
+
+use crate::{
+    config::{Clock, SystemClock},
+    error::BedrockError,
+    profile::{
+        AwsEnv, AwsIniFile, ProcessAwsEnv, aws_shared_file_paths_with_env,
+        load_aws_profile_with_env, resolve_aws_profile_with_env, resolve_aws_region_with_env,
+        should_load_aws_shared_config_with_env,
+    },
+    sigv4::{
+        AwsCredentials, AwsSignedHttpRequest, AwsSigningBroker, SIGNER_OWNED_HEADERS,
+        SigV4SignRequest, encode_rfc3986, scrub_aws_secrets_in_text, sign_request,
+    },
+};
 
 /// Default expiration skew window (60 seconds) before proactively refreshing cached credentials.
 pub const DEFAULT_EXPIRY_SKEW_MS: u64 = 60_000;
@@ -116,9 +124,7 @@ impl ReqwestAwsTransport {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| {
-                BedrockError::CredentialResolution(format!(
-                    "failed to build AWS HTTP client: {e}"
-                ))
+                BedrockError::CredentialResolution(format!("failed to build AWS HTTP client: {e}"))
             })?;
         let local_client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
@@ -205,7 +211,9 @@ impl AwsHttpTransport for ReqwestAwsTransport {
             }
         }
         let body = resp.bytes().await.map_err(|e| {
-            BedrockError::CredentialResolution(format!("failed reading AWS HTTP response body: {e}"))
+            BedrockError::CredentialResolution(format!(
+                "failed reading AWS HTTP response body: {e}"
+            ))
         })?;
         Ok(AwsHttpResponse {
             status,
@@ -567,8 +575,9 @@ impl AwsCredentialChain {
         credentials_ini: Option<&'a AwsIniFile>,
         config_ini: Option<&'a AwsIniFile>,
         visited: &'a mut HashSet<String>,
-    ) -> Pin<Box<dyn Future<Output = Result<Option<ResolvedAwsCredentials>, BedrockError>> + Send + 'a>>
-    {
+    ) -> Pin<
+        Box<dyn Future<Output = Result<Option<ResolvedAwsCredentials>, BedrockError>> + Send + 'a>,
+    > {
         Box::pin(async move {
             if !visited.insert(profile.to_owned()) {
                 return Err(BedrockError::CredentialResolution(format!(
@@ -605,8 +614,8 @@ impl AwsCredentialChain {
                 let session_name = non_empty(&merged, "role_session_name")
                     .map(ToOwned::to_owned)
                     .unwrap_or_else(|| format!("oms-bedrock-{}", sanitize_session_name(profile)));
-                let duration_secs = non_empty(&merged, "duration_seconds")
-                    .and_then(|s| s.parse::<u32>().ok());
+                let duration_secs =
+                    non_empty(&merged, "duration_seconds").and_then(|s| s.parse::<u32>().ok());
                 let external_id = non_empty(&merged, "external_id");
 
                 if let Some(token_file) = non_empty(&merged, "web_identity_token_file") {
@@ -907,10 +916,7 @@ impl AwsCredentialChain {
                             .and_then(Value::as_str)
                             .filter(|s| !s.is_empty())
                         {
-                            obj.insert(
-                                "refreshToken".to_owned(),
-                                Value::String(new_rt.to_owned()),
-                            );
+                            obj.insert("refreshToken".to_owned(), Value::String(new_rt.to_owned()));
                         }
                     }
                     // Propagate cache persistence failures so rotated refresh tokens are never silently dropped.
@@ -1133,7 +1139,11 @@ impl AwsCredentialChain {
             })
             .await?;
 
-        parse_sts_credentials_xml(&resp, "STS AssumeRole", &format!("profile:{profile}(assume_role)"))
+        parse_sts_credentials_xml(
+            &resp,
+            "STS AssumeRole",
+            &format!("profile:{profile}(assume_role)"),
+        )
     }
 
     async fn run_credential_process(
@@ -1423,11 +1433,8 @@ impl AwsCredentialChain {
             )));
         }
 
-        let creds = parse_aws_metadata_json(
-            &creds_resp.body,
-            "EC2 IMDSv2",
-            &format!("imds:{role_name}"),
-        )?;
+        let creds =
+            parse_aws_metadata_json(&creds_resp.body, "EC2 IMDSv2", &format!("imds:{role_name}"))?;
         Ok(Some(creds))
     }
 }
@@ -1508,9 +1515,12 @@ fn parse_sts_credentials_xml(
         let code = extract_xml_tag(&xml, "Code").unwrap_or_else(|| "StsError".to_owned());
         let msg = extract_xml_tag(&xml, "Message")
             .unwrap_or_else(|| xml.trim().chars().take(256).collect());
-        return Err(BedrockError::CredentialResolution(scrub_aws_secrets_in_text(
-            &format!("{op_name} failed (HTTP {}, {code}): {msg}", resp.status),
-        )));
+        return Err(BedrockError::CredentialResolution(
+            scrub_aws_secrets_in_text(&format!(
+                "{op_name} failed (HTTP {}, {code}): {msg}",
+                resp.status
+            )),
+        ));
     }
 
     let access_key_id = extract_xml_tag(&xml, "AccessKeyId")
@@ -1521,9 +1531,7 @@ fn parse_sts_credentials_xml(
     let secret_access_key = extract_xml_tag(&xml, "SecretAccessKey")
         .filter(|s| !s.is_empty())
         .ok_or_else(|| {
-            BedrockError::CredentialResolution(format!(
-                "{op_name} XML missing `<SecretAccessKey>`"
-            ))
+            BedrockError::CredentialResolution(format!("{op_name} XML missing `<SecretAccessKey>`"))
         })?;
     let session_token = extract_xml_tag(&xml, "SessionToken").filter(|s| !s.is_empty());
     let exp_raw = extract_xml_tag(&xml, "Expiration");
@@ -1683,7 +1691,8 @@ pub fn parse_posix_command(command: &str) -> Result<Vec<String>, BedrockError> {
                         }
                     } else {
                         return Err(BedrockError::CredentialResolution(
-                            "unterminated escape inside double-quoted credential_process".to_owned(),
+                            "unterminated escape inside double-quoted credential_process"
+                                .to_owned(),
                         ));
                     }
                 }
@@ -1786,10 +1795,7 @@ pub fn parse_iso8601_utc_ms(raw: &str) -> Option<u64> {
     let mut rest = &s[19..];
     let mut millis: u64 = 0;
     if let Some(after_dot) = rest.strip_prefix('.') {
-        let frac_len = after_dot
-            .bytes()
-            .take_while(|b| b.is_ascii_digit())
-            .count();
+        let frac_len = after_dot.bytes().take_while(|b| b.is_ascii_digit()).count();
         if frac_len == 0 {
             return None;
         }
@@ -1807,7 +1813,10 @@ pub fn parse_iso8601_utc_ms(raw: &str) -> Option<u64> {
 
     let offset_secs: i64 = if rest.eq_ignore_ascii_case("Z") {
         0
-    } else if rest.len() == 6 && matches!(rest.as_bytes()[0], b'+' | b'-') && rest.as_bytes()[3] == b':' {
+    } else if rest.len() == 6
+        && matches!(rest.as_bytes()[0], b'+' | b'-')
+        && rest.as_bytes()[3] == b':'
+    {
         let sign: i64 = if rest.as_bytes()[0] == b'+' { 1 } else { -1 };
         let oh: i64 = rest[1..3].parse().ok()?;
         let om: i64 = rest[4..6].parse().ok()?;
@@ -1899,8 +1908,7 @@ fn write_json_atomic_0600(target: &Path, value: &Value) -> Result<(), BedrockErr
 
     #[cfg(unix)]
     {
-        use std::io::Write as _;
-        use std::os::unix::fs::OpenOptionsExt as _;
+        use std::{io::Write as _, os::unix::fs::OpenOptionsExt as _};
         let mut f = std::fs::OpenOptions::new()
             .create_new(true)
             .write(true)
@@ -2180,7 +2188,10 @@ impl DynamicAwsCredentialBroker {
         .with_headers(sign_headers.clone());
 
         let signed = sign_request(&sign_params, &resolved.credentials).map_err(|e| {
-            SdkError::Internal(Self::scrub_with_creds(&resolved.credentials, &e.to_string()))
+            SdkError::Internal(Self::scrub_with_creds(
+                &resolved.credentials,
+                &e.to_string(),
+            ))
         })?;
 
         let mut wire_headers = sign_headers;

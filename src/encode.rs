@@ -16,24 +16,28 @@
 //! - `additionalModelRequestFields` & `additionalModelResponseFieldPaths`: Anthropic adaptive /
 //!   fixed-budget / prefix-binding thinking, interleaved beta, and OpenAI/Ergo `reasoning.effort`.
 
-use crate::config::{
-    sanitize_request_metadata, BedrockConfig, BedrockPrefixMismatchBehavior,
-    BedrockPromptCacheTtl, BedrockThinkingConfig, BedrockToolChoice,
-    BEDROCK_INTERLEAVED_THINKING_BETA, BEDROCK_NO_TOOLS_SENTINEL, PROVIDER_MODULE_ID,
-};
-use crate::error::BedrockError;
-use crate::replay::{
-    load_verified_payload, BedrockReasoningBlockKind, BedrockSignedReasoningPayload,
-    ReplayPayloadStore,
-};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+
 use base64::Engine as _;
 use oms_contracts::{
     BlobRef, CanonicalMessage, ContentBlock, ContentDigest, ExecutionOwner, InjectionReceipt,
     LogicalCallId, MessageRole, PromptRegion, ProviderRequestPlan, ReplayCompatibilityKey,
     ReplayMode, ToolDescriptor, ToolOutcome, ToolResultBlock, TurnId,
 };
-use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use serde_json::{Map, Value, json};
+
+use crate::{
+    config::{
+        BEDROCK_INTERLEAVED_THINKING_BETA, BEDROCK_NO_TOOLS_SENTINEL, BedrockConfig,
+        BedrockPrefixMismatchBehavior, BedrockPromptCacheTtl, BedrockThinkingConfig,
+        BedrockToolChoice, PROVIDER_MODULE_ID, sanitize_request_metadata,
+    },
+    error::BedrockError,
+    replay::{
+        BedrockReasoningBlockKind, BedrockSignedReasoningPayload, ReplayPayloadStore,
+        load_verified_payload,
+    },
+};
 
 /// Optional resolver for frozen [`InjectionReceipt`] payloads stored outside `messages`.
 pub trait ContributionResolver: Send + Sync {
@@ -457,7 +461,10 @@ fn build_additional_model_request_fields(
             if let Some(sum) = summary {
                 reasoning.insert("summary".to_owned(), Value::String(sum.as_str().to_owned()));
             }
-            (Some(json!({ "reasoning": Value::Object(reasoning) })), false)
+            (
+                Some(json!({ "reasoning": Value::Object(reasoning) })),
+                false,
+            )
         }
     }
 }
@@ -742,7 +749,9 @@ pub fn encode_converse_request_with_options(
                                 .provider_call_id
                                 .as_ref()
                                 .map(|id| id.as_str().to_owned())
-                                .unwrap_or_else(|| format!("call_{}", spec.logical_call_id.as_u64()));
+                                .unwrap_or_else(|| {
+                                    format!("call_{}", spec.logical_call_id.as_u64())
+                                });
                             logical_to_native_id.insert(spec.logical_call_id, native_id.clone());
                             last_assistant_call_order.push(native_id.clone());
                             let input = if spec.arguments_json.is_object() {
@@ -767,9 +776,8 @@ pub fn encode_converse_request_with_options(
                 // Fallback for plans whose `msg.content` stripped reasoning/redacted blocks
                 // while retaining the durable ReplayAttachment: prepend any unconsumed records.
                 if !att_redacted.is_empty() || !att_signed.is_empty() {
-                    let mut prefix = Vec::with_capacity(
-                        att_redacted.len() + att_signed.len() + content.len(),
-                    );
+                    let mut prefix =
+                        Vec::with_capacity(att_redacted.len() + att_signed.len() + content.len());
                     prefix.extend(att_signed);
                     prefix.extend(att_redacted);
                     prefix.extend(content);
@@ -852,8 +860,8 @@ pub fn encode_converse_request_with_options(
     let history_has_tools = wire_messages_contain_tools(&wire_messages);
     let mut effective_thinking = config.thinking.clone();
     let mut effective_tool_choice = config.tool_choice.clone();
-    let tools_disabled_for_turn = plan.tools.is_empty()
-        || matches!(effective_tool_choice, Some(BedrockToolChoice::None));
+    let tools_disabled_for_turn =
+        plan.tools.is_empty() || matches!(effective_tool_choice, Some(BedrockToolChoice::None));
 
     let mut sentinel_injected = false;
     let tool_config_val = if tools_disabled_for_turn {
@@ -890,8 +898,7 @@ pub fn encode_converse_request_with_options(
                 )
             );
             let prefix_binding_configured = config.prefix_mismatch_behavior.is_some();
-            if !config.supports_forced_tool_choice
-                || (thinking_active && prefix_binding_configured)
+            if !config.supports_forced_tool_choice || (thinking_active && prefix_binding_configured)
             {
                 effective_tool_choice = Some(BedrockToolChoice::Auto);
             } else if thinking_active {

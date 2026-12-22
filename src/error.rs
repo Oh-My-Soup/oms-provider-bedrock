@@ -1,9 +1,10 @@
 //! Error definitions and in-stream exception HTTP status mapping for
 //! `oms-provider-bedrock` (RFC-0001 v5 §4.4 Slot 1, R9–R11, R19, B4, B5).
 
+use std::fmt;
+
 use oms_contracts::{ContractError, LogicalCallId};
 use oms_sdk::SdkError;
-use std::fmt;
 use thiserror::Error;
 
 /// Classification of an RFC-0001 B4 malformed native correlation failure for
@@ -94,7 +95,9 @@ pub enum BedrockError {
     },
 
     /// HTTP credential/signing broker returned a non-2xx status code.
-    #[error("Bedrock HTTP error {status} (code={provider_code:?}, retryable={retryable}): {body_excerpt}")]
+    #[error(
+        "Bedrock HTTP error {status} (code={provider_code:?}, retryable={retryable}): {body_excerpt}"
+    )]
     HttpStatus {
         status: u16,
         provider_code: Option<String>,

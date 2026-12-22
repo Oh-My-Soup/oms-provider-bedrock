@@ -10,20 +10,12 @@
 //!   exceptions, and premature EOF before any delta) with `Retry-After` & exponential backoff
 //! - AWS secret scrubbing on every surfaced HTTP error excerpt.
 
-use crate::config::{
-    BedrockAuthMode, BedrockConfig, BedrockPrefixMismatchBehavior, Clock, EpochProvider,
-    LogicalCallIdAllocator, StaticEpochProvider, SystemClock, PROVIDER_MODULE_ID,
+use std::{
+    collections::{BTreeSet, HashMap, HashSet},
+    sync::Arc,
+    time::Duration,
 };
-use crate::encode::{
-    encode_converse_request_with_options, strip_reasoning_content_from_body, ContributionResolver,
-    EncodeOptions, EncodedConverseRequest, ImageBlobResolver,
-};
-use crate::error::{is_retryable_status, BedrockError};
-use crate::parse::{parse_converse_stream_receiver, ParseContext, ParseOptions};
-use crate::replay::{InMemoryReplayPayloadStore, ReplayPayloadStore};
-use crate::sigv4::{
-    scrub_aws_secrets_in_text, AwsSignedHttpRequest, AwsSigningBroker, BEDROCK_SERVICE_NAME,
-};
+
 use async_trait::async_trait;
 use oms_contracts::{
     ContentBlock, ExecutionOwner, HttpBrokerRequest, LogicalCallId, MessageRole,
@@ -32,10 +24,24 @@ use oms_contracts::{
 };
 use oms_sdk::{HttpBrokerStreamResponse, HttpCredentialBroker, Provider, SdkError};
 use serde_json::Value;
-use std::collections::{BTreeSet, HashMap, HashSet};
-use std::sync::Arc;
-use std::time::Duration;
 use tokio::sync::mpsc;
+
+use crate::{
+    config::{
+        BedrockAuthMode, BedrockConfig, BedrockPrefixMismatchBehavior, Clock, EpochProvider,
+        LogicalCallIdAllocator, PROVIDER_MODULE_ID, StaticEpochProvider, SystemClock,
+    },
+    encode::{
+        ContributionResolver, EncodeOptions, EncodedConverseRequest, ImageBlobResolver,
+        encode_converse_request_with_options, strip_reasoning_content_from_body,
+    },
+    error::{BedrockError, is_retryable_status},
+    parse::{ParseContext, ParseOptions, parse_converse_stream_receiver},
+    replay::{InMemoryReplayPayloadStore, ReplayPayloadStore},
+    sigv4::{
+        AwsSignedHttpRequest, AwsSigningBroker, BEDROCK_SERVICE_NAME, scrub_aws_secrets_in_text,
+    },
+};
 
 enum TransportBroker {
     SigV4(Arc<dyn AwsSigningBroker>),
@@ -315,7 +321,8 @@ impl BedrockConverseProvider {
             .map(|(i, m)| (m.entry_id, i))
             .collect();
         for att in &plan.replay_attachments {
-            if att.owner.as_str() == PROVIDER_MODULE_ID && att.replay_mode == ReplayMode::SignedBlock
+            if att.owner.as_str() == PROVIDER_MODULE_ID
+                && att.replay_mode == ReplayMode::SignedBlock
             {
                 if let (Some(&first), Some(&last)) =
                     (att.covered_entries.first(), att.covered_entries.last())

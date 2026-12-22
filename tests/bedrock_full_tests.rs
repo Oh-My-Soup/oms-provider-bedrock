@@ -14,6 +14,14 @@
 
 #![forbid(unsafe_code)]
 
+use std::{
+    collections::{BTreeMap, VecDeque},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
+
 use async_trait::async_trait;
 use base64::Engine as _;
 use oms_contracts::{
@@ -24,41 +32,41 @@ use oms_contracts::{
     ToolCallSpec, ToolDescriptor, ToolOutcome, ToolOutput, ToolResultBlock, TurnId,
 };
 use oms_provider_bedrock::{
-    bedrock_foundation_key, bedrock_profile_name, bedrock_profile_rank, encode_converse_request,
-    encode_converse_request_with_options, encode_eventstream_exception,
-    encode_eventstream_json_event, extract_xml_tag, has_configured_aws_profile_with_env,
-    is_bedrock_request_metadata_value, parse_aws_ini, parse_converse_stream_bytes_with_options,
-    parse_iso8601_utc_ms, parse_posix_command, resolve_aws_ambient_region_with_env,
-    resolve_bedrock_converse_endpoint, resolve_bedrock_region_with_env, sanitize_request_metadata,
-    scrub_aws_secrets_in_text, should_load_aws_shared_config_with_env, sts_endpoint_url,
     AwsCredentialChain, AwsCredentialChainOptions, AwsHttpRequest, AwsHttpResponse,
-    AwsHttpTransport, BedrockAdaptiveEffort, BedrockAuthMode, BedrockConfig,
-    BedrockConverseProvider, BedrockDiscoveryAuth, BedrockDiscoveryClient, BedrockError,
-    BedrockGeoScope, BedrockGuardrailConfig, BedrockGuardrailTrace, BedrockModelCapabilities,
-    BedrockPrefixMismatchBehavior, BedrockReasoningApiKind, BedrockReasoningSummary,
-    BedrockRegionResolveInput, BedrockThinkingConfig, BedrockThinkingDisplay, BedrockToolChoice,
-    DynamicAwsCredentialBroker, EncodeOptions, FixedClock, InMemoryImageBlobResolver,
-    LogicalCallIdAllocator, MapAwsEnv, ParseContext, ParseOptions, BEDROCK_NO_TOOLS_SENTINEL,
-    FILE_SESSION_CREDS_TTL_MS,
+    AwsHttpTransport, BEDROCK_NO_TOOLS_SENTINEL, BedrockAdaptiveEffort, BedrockAuthMode,
+    BedrockConfig, BedrockConverseProvider, BedrockDiscoveryAuth, BedrockDiscoveryClient,
+    BedrockError, BedrockGeoScope, BedrockGuardrailConfig, BedrockGuardrailTrace,
+    BedrockModelCapabilities, BedrockPrefixMismatchBehavior, BedrockReasoningApiKind,
+    BedrockReasoningSummary, BedrockRegionResolveInput, BedrockThinkingConfig,
+    BedrockThinkingDisplay, BedrockToolChoice, DynamicAwsCredentialBroker, EncodeOptions,
+    FILE_SESSION_CREDS_TTL_MS, FixedClock, InMemoryImageBlobResolver, LogicalCallIdAllocator,
+    MapAwsEnv, ParseContext, ParseOptions, bedrock_foundation_key, bedrock_profile_name,
+    bedrock_profile_rank, encode_converse_request, encode_converse_request_with_options,
+    encode_eventstream_exception, encode_eventstream_json_event, extract_xml_tag,
+    has_configured_aws_profile_with_env, is_bedrock_request_metadata_value, parse_aws_ini,
+    parse_converse_stream_bytes_with_options, parse_iso8601_utc_ms, parse_posix_command,
+    resolve_aws_ambient_region_with_env, resolve_bedrock_converse_endpoint,
+    resolve_bedrock_region_with_env, sanitize_request_metadata, scrub_aws_secrets_in_text,
+    should_load_aws_shared_config_with_env, sts_endpoint_url,
 };
 use oms_security_runtime::{
-    canonical_origin, BrokerSecretEntry, LiveEpochFence, ScopedHttpCredentialBroker,
+    BrokerSecretEntry, LiveEpochFence, ScopedHttpCredentialBroker, canonical_origin,
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sha1::{Digest as _, Sha1};
-use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    sync::mpsc,
+};
 use url::Url;
 
 // ============================================================================
 // Mock AwsHttpTransport & Test Helpers
 // ============================================================================
 
-type MockResponder = Box<dyn Fn(&AwsHttpRequest) -> Result<AwsHttpResponse, BedrockError> + Send + Sync>;
+type MockResponder =
+    Box<dyn Fn(&AwsHttpRequest) -> Result<AwsHttpResponse, BedrockError> + Send + Sync>;
 
 struct MockAwsTransport {
     requests: Arc<Mutex<Vec<AwsHttpRequest>>>,
@@ -209,8 +217,7 @@ fn minimal_ok_converse_stream(reply_text: &str) -> Vec<u8> {
         .unwrap(),
     );
     out.extend(
-        encode_eventstream_json_event("messageStop", &json!({ "stopReason": "end_turn" }))
-            .unwrap(),
+        encode_eventstream_json_event("messageStop", &json!({ "stopReason": "end_turn" })).unwrap(),
     );
     out.extend(
         encode_eventstream_json_event(
@@ -274,7 +281,10 @@ mfa_serial = arn:aws:iam::1:mfa/user
         ini["sso-session:corp"]["sso_start_url"],
         "https://d-12345.awsapps.com/start#?a=b"
     );
-    assert_eq!(ini["base"]["aws_secret_access_key"], "secret-with=equals=inside");
+    assert_eq!(
+        ini["base"]["aws_secret_access_key"],
+        "secret-with=equals=inside"
+    );
 
     let tmp = tempfile::tempdir().unwrap();
     let aws_dir = tmp.path().join(".aws");
@@ -385,7 +395,10 @@ async fn test_credential_chain_env_web_identity_and_single_flight() {
     );
     let resolved = chain.resolve(None, Some("us-east-1")).await.unwrap();
     assert_eq!(resolved.credentials.access_key_id, "AKIAENVTEST000000001");
-    assert_eq!(resolved.credentials.session_token.as_deref(), Some("env-session-tok"));
+    assert_eq!(
+        resolved.credentials.session_token.as_deref(),
+        Some("env-session-tok")
+    );
     assert_eq!(resolved.source, "env");
     assert!(reqs.lock().unwrap().is_empty());
     assert!(!format!("{resolved:?}").contains("env-secret-key"));
@@ -419,7 +432,10 @@ async fn test_credential_chain_env_web_identity_and_single_flight() {
     let env2 = Arc::new(
         MapAwsEnv::new()
             .with_home(tmp.path())
-            .with_var("AWS_WEB_IDENTITY_TOKEN_FILE", token_path.to_string_lossy().as_ref())
+            .with_var(
+                "AWS_WEB_IDENTITY_TOKEN_FILE",
+                token_path.to_string_lossy().as_ref(),
+            )
             .with_var("AWS_ROLE_ARN", "arn:aws:iam::123456789012:role/EksBedrock")
             .with_var("AWS_REGION", "cn-northwest-1"),
     );
@@ -433,14 +449,20 @@ async fn test_credential_chain_env_web_identity_and_single_flight() {
     let mut handles = Vec::new();
     for _ in 0..8 {
         let c = Arc::clone(&chain2);
-        handles.push(tokio::spawn(async move { c.resolve(None, None).await.unwrap() }));
+        handles.push(tokio::spawn(
+            async move { c.resolve(None, None).await.unwrap() },
+        ));
     }
     for h in handles {
         let r = h.await.unwrap();
         assert_eq!(r.credentials.access_key_id, "ASIAWEBIDENTITY00001");
         assert_eq!(r.credentials.secret_access_key, "web-id-secret&key");
     }
-    assert_eq!(sts_hits.load(Ordering::SeqCst), 1, "8 concurrent calls must coalesce into 1 STS call");
+    assert_eq!(
+        sts_hits.load(Ordering::SeqCst),
+        1,
+        "8 concurrent calls must coalesce into 1 STS call"
+    );
     assert_eq!(
         reqs2.lock().unwrap()[0].url,
         "https://sts.cn-northwest-1.amazonaws.com.cn/"
@@ -472,7 +494,10 @@ async fn test_credential_chain_file_session_5m_ttl_sso_refresh_role_chain_and_pr
         AwsCredentialChainOptions::default(),
     );
 
-    let r1 = chain.resolve(Some("rotating"), Some("us-east-1")).await.unwrap();
+    let r1 = chain
+        .resolve(Some("rotating"), Some("us-east-1"))
+        .await
+        .unwrap();
     assert_eq!(r1.credentials.access_key_id, "ASIAROTATE0000000001");
     assert_eq!(
         r1.expires_at_unix_ms,
@@ -486,7 +511,10 @@ async fn test_credential_chain_file_session_5m_ttl_sso_refresh_role_chain_and_pr
     )
     .unwrap();
     clock.advance_ms(FILE_SESSION_CREDS_TTL_MS + 1_000);
-    let r2 = chain.resolve(Some("rotating"), Some("us-east-1")).await.unwrap();
+    let r2 = chain
+        .resolve(Some("rotating"), Some("us-east-1"))
+        .await
+        .unwrap();
     assert_eq!(r2.credentials.access_key_id, "ASIAROTATE0000000002");
 
     // 3b. AWS SSO with expired accessToken -> OIDC refresh_token exchange + atomic cache rewrite -> federation credentials
@@ -568,9 +596,14 @@ credential_process = /usr/bin/printf '{"Version":1,"AccessKeyId":"AKIAEXTERNALPR
                 .unwrap(),
             ));
         }
-        if req.url.starts_with("https://portal.sso.us-east-1.amazonaws.com/federation/credentials?") {
+        if req
+            .url
+            .starts_with("https://portal.sso.us-east-1.amazonaws.com/federation/credentials?")
+        {
             assert_eq!(
-                req.headers.get("x-amz-sso_bearer_token").map(String::as_str),
+                req.headers
+                    .get("x-amz-sso_bearer_token")
+                    .map(String::as_str),
                 Some("fresh-sso-bearer")
             );
             return Ok(ok_response(
@@ -634,24 +667,44 @@ credential_process = /usr/bin/printf '{"Version":1,"AccessKeyId":"AKIAEXTERNALPR
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        let mode = std::fs::metadata(&sso_cache_file).unwrap().permissions().mode() & 0o777;
+        let mode = std::fs::metadata(&sso_cache_file)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
         assert_eq!(mode, 0o600);
     }
 
     // 3c. Recursive role_arn chaining (assume-b -> assume-a -> base-static), cycle error, MFA error
-    let chained = sso_chain.resolve(Some("assume-b"), Some("us-east-1")).await.unwrap();
+    let chained = sso_chain
+        .resolve(Some("assume-b"), Some("us-east-1"))
+        .await
+        .unwrap();
     assert_eq!(chained.credentials.access_key_id, "ASIAROLEB00000000002");
 
-    let cycle_err = sso_chain.resolve(Some("cycle-1"), Some("us-east-1")).await.unwrap_err();
+    let cycle_err = sso_chain
+        .resolve(Some("cycle-1"), Some("us-east-1"))
+        .await
+        .unwrap_err();
     assert!(cycle_err.to_string().contains("cycle"));
 
-    let mfa_err = sso_chain.resolve(Some("mfa-blocked"), Some("us-east-1")).await.unwrap_err();
+    let mfa_err = sso_chain
+        .resolve(Some("mfa-blocked"), Some("us-east-1"))
+        .await
+        .unwrap_err();
     assert!(mfa_err.to_string().contains("MFA"));
 
     // 3d. POSIX tokenizer + gated credential_process
     assert_eq!(
         parse_posix_command(r#"aws-vault exec 'my profile' -- "arg \"two\"" foo\ bar"#).unwrap(),
-        vec!["aws-vault", "exec", "my profile", "--", "arg \"two\"", "foo bar"]
+        vec![
+            "aws-vault",
+            "exec",
+            "my profile",
+            "--",
+            "arg \"two\"",
+            "foo bar"
+        ]
     );
     assert!(parse_posix_command(r#"aws-vault "unclosed"#).is_err());
 
@@ -675,7 +728,10 @@ credential_process = /usr/bin/printf '{"Version":1,"AccessKeyId":"AKIAEXTERNALPR
         .await
         .unwrap();
     assert_eq!(proc_creds.credentials.access_key_id, "AKIAEXTERNALPROC0001");
-    assert_eq!(proc_creds.credentials.session_token.as_deref(), Some("proc-tok"));
+    assert_eq!(
+        proc_creds.credentials.session_token.as_deref(),
+        Some("proc-tok")
+    );
 }
 
 #[tokio::test]
@@ -683,7 +739,10 @@ async fn test_credential_chain_ecs_security_and_ec2_imdsv2() {
     // Tier 4a: Reject cleartext remote HTTP AWS_CONTAINER_CREDENTIALS_FULL_URI fail-closed!
     let bad_ecs_env = Arc::new(
         MapAwsEnv::new()
-            .with_var("AWS_CONTAINER_CREDENTIALS_FULL_URI", "http://evil.example.com/creds")
+            .with_var(
+                "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+                "http://evil.example.com/creds",
+            )
             .with_var("AWS_EC2_METADATA_DISABLED", "true"),
     );
     let (t_bad, _) = MockAwsTransport::new(|_| panic!("must not call insecure remote HTTP"));
@@ -693,7 +752,10 @@ async fn test_credential_chain_ecs_security_and_ec2_imdsv2() {
         Arc::new(FixedClock::new(1_781_000_000_000)),
         AwsCredentialChainOptions::default(),
     );
-    let err = bad_chain.resolve(None, Some("us-east-1")).await.unwrap_err();
+    let err = bad_chain
+        .resolve(None, Some("us-east-1"))
+        .await
+        .unwrap_err();
     assert!(err.to_string().contains("refusing insecure cleartext"));
 
     // Tier 4b: ECS relative URI + token file
@@ -702,8 +764,14 @@ async fn test_credential_chain_ecs_security_and_ec2_imdsv2() {
     std::fs::write(&tok_file, "Basic ecs-secret-auth\n").unwrap();
     let ecs_env = Arc::new(
         MapAwsEnv::new()
-            .with_var("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "/v2/credentials/abc")
-            .with_var("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE", tok_file.to_string_lossy().as_ref())
+            .with_var(
+                "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+                "/v2/credentials/abc",
+            )
+            .with_var(
+                "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
+                tok_file.to_string_lossy().as_ref(),
+            )
             .with_var("AWS_EC2_METADATA_DISABLED", "true"),
     );
     let (t_ecs, ecs_reqs) = MockAwsTransport::new(|req| {
@@ -733,20 +801,24 @@ async fn test_credential_chain_ecs_security_and_ec2_imdsv2() {
     assert_eq!(ecs_reqs.lock().unwrap().len(), 1);
 
     // Tier 5: EC2 IMDSv2 IPv6 mode
-    let imds_env = Arc::new(
-        MapAwsEnv::new().with_var("AWS_EC2_METADATA_SERVICE_ENDPOINT_MODE", "IPv6"),
-    );
-    let (t_imds, imds_reqs) = MockAwsTransport::new(|req| match (req.method.as_str(), req.url.as_str()) {
-        ("PUT", "http://[fd00:ec2::254]/latest/api/token") => Ok(ok_response("imds-v2-token")),
-        ("GET", "http://[fd00:ec2::254]/latest/meta-data/iam/security-credentials/") => {
-            assert_eq!(
-                req.headers.get("x-aws-ec2-metadata-token").map(String::as_str),
-                Some("imds-v2-token")
-            );
-            Ok(ok_response("BedrockInstanceRole\n"))
-        }
-        ("GET", "http://[fd00:ec2::254]/latest/meta-data/iam/security-credentials/BedrockInstanceRole") => {
-            Ok(ok_response(
+    let imds_env =
+        Arc::new(MapAwsEnv::new().with_var("AWS_EC2_METADATA_SERVICE_ENDPOINT_MODE", "IPv6"));
+    let (t_imds, imds_reqs) = MockAwsTransport::new(|req| {
+        match (req.method.as_str(), req.url.as_str()) {
+            ("PUT", "http://[fd00:ec2::254]/latest/api/token") => Ok(ok_response("imds-v2-token")),
+            ("GET", "http://[fd00:ec2::254]/latest/meta-data/iam/security-credentials/") => {
+                assert_eq!(
+                    req.headers
+                        .get("x-aws-ec2-metadata-token")
+                        .map(String::as_str),
+                    Some("imds-v2-token")
+                );
+                Ok(ok_response("BedrockInstanceRole\n"))
+            }
+            (
+                "GET",
+                "http://[fd00:ec2::254]/latest/meta-data/iam/security-credentials/BedrockInstanceRole",
+            ) => Ok(ok_response(
                 serde_json::to_vec(&json!({
                     "AccessKeyId": "ASIAEC2IMDSV20000001",
                     "SecretAccessKey": "imds-secret",
@@ -754,9 +826,9 @@ async fn test_credential_chain_ecs_security_and_ec2_imdsv2() {
                     "Expiration": "2026-07-01T00:00:00Z"
                 }))
                 .unwrap(),
-            ))
+            )),
+            other => panic!("unexpected IMDSv2 request: {other:?}"),
         }
-        other => panic!("unexpected IMDSv2 request: {other:?}"),
     });
     let imds_chain = AwsCredentialChain::new(
         imds_env,
@@ -927,9 +999,15 @@ fn test_geo_region_routing_and_model_capabilities() {
 
     // Per-model capability profiles
     let c47 = BedrockModelCapabilities::for_model("us.anthropic.claude-opus-4-7-v1:0");
-    assert_eq!(c47.reasoning_api, BedrockReasoningApiKind::AnthropicAdaptive);
+    assert_eq!(
+        c47.reasoning_api,
+        BedrockReasoningApiKind::AnthropicAdaptive
+    );
     assert!(c47.supports_thinking_display);
-    assert_eq!(c47.default_thinking_display, Some(BedrockThinkingDisplay::Summarized));
+    assert_eq!(
+        c47.default_thinking_display,
+        Some(BedrockThinkingDisplay::Summarized)
+    );
     assert!(c47.supports_prefix_binding);
     assert!(!c47.supports_forced_tool_choice);
     assert_eq!(
@@ -941,12 +1019,18 @@ fn test_geo_region_routing_and_model_capabilities() {
     );
 
     let c46 = BedrockModelCapabilities::for_model("global.anthropic.claude-sonnet-4-6-v1:0");
-    assert_eq!(c46.reasoning_api, BedrockReasoningApiKind::AnthropicAdaptive);
+    assert_eq!(
+        c46.reasoning_api,
+        BedrockReasoningApiKind::AnthropicAdaptive
+    );
     assert!(!c46.supports_thinking_display);
     assert!(c46.supports_prefix_binding);
 
     let gpt5 = BedrockModelCapabilities::for_model("openai.gpt-5-2025-08-07-v1:0");
-    assert_eq!(gpt5.reasoning_api, BedrockReasoningApiKind::OpenAiReasoningEffort);
+    assert_eq!(
+        gpt5.reasoning_api,
+        BedrockReasoningApiKind::OpenAiReasoningEffort
+    );
     assert!(gpt5.requires_tool_result_image_hoisting);
     assert_eq!(
         gpt5.thinking_config_for_effort("high"),
@@ -957,7 +1041,10 @@ fn test_geo_region_routing_and_model_capabilities() {
     );
 
     let ergo = BedrockModelCapabilities::for_model("amazon.ergo-v1:0");
-    assert_eq!(ergo.reasoning_api, BedrockReasoningApiKind::AmazonErgoReasoningEffort);
+    assert_eq!(
+        ergo.reasoning_api,
+        BedrockReasoningApiKind::AmazonErgoReasoningEffort
+    );
     assert_eq!(
         ergo.thinking_config_for_effort("medium"),
         Some(BedrockThinkingConfig::ReasoningEffort {
@@ -967,7 +1054,10 @@ fn test_geo_region_routing_and_model_capabilities() {
     );
 
     let nova = BedrockModelCapabilities::for_model("amazon.nova-pro-v1:0");
-    assert_eq!(nova.reasoning_api, BedrockReasoningApiKind::AmazonNovaTextOnly);
+    assert_eq!(
+        nova.reasoning_api,
+        BedrockReasoningApiKind::AmazonNovaTextOnly
+    );
     assert!(nova.requires_tool_result_image_hoisting);
     assert_eq!(nova.thinking_config_for_effort("high"), None);
 }
@@ -1010,7 +1100,8 @@ async fn test_bedrock_control_plane_discovery_sigv4_and_pagination() {
                 .unwrap(),
             ));
         }
-        if req.url == "https://bedrock.us-west-2.amazonaws.com/inference-profiles?nextToken=page-2" {
+        if req.url == "https://bedrock.us-west-2.amazonaws.com/inference-profiles?nextToken=page-2"
+        {
             return Ok(ok_response(
                 serde_json::to_vec(&json!({
                     "inferenceProfileSummaries": [{
@@ -1069,7 +1160,9 @@ async fn test_bedrock_control_plane_discovery_sigv4_and_pagination() {
 #[tokio::test]
 async fn test_encode_and_parse_full_converse_parity() {
     // Metadata sanitization
-    assert!(is_bedrock_request_metadata_value("user_id:abc-123@org.com/v1+2"));
+    assert!(is_bedrock_request_metadata_value(
+        "user_id:abc-123@org.com/v1+2"
+    ));
     assert!(!is_bedrock_request_metadata_value("bad!value?"));
     let mut raw_meta = BTreeMap::new();
     raw_meta.insert("".to_owned(), "drop-empty-key".to_owned());
@@ -1123,12 +1216,18 @@ async fn test_encode_and_parse_full_converse_parity() {
         vec![sample_tool("search")],
     );
     let encoded = encode_converse_request(&cfg, &plan).unwrap();
-    assert_eq!(encoded.body["guardrailConfig"]["guardrailIdentifier"], "gr-12345");
+    assert_eq!(
+        encoded.body["guardrailConfig"]["guardrailIdentifier"],
+        "gr-12345"
+    );
     assert_eq!(encoded.body["guardrailConfig"]["guardrailVersion"], "2");
     assert_eq!(encoded.body["guardrailConfig"]["trace"], "enabled_full");
     assert_eq!(encoded.body["requestMetadata"], json!({ "env": "prod" }));
     // Forced tool choice drops thinking on standard models
-    assert_eq!(encoded.body["toolConfig"]["toolChoice"], json!({ "any": {} }));
+    assert_eq!(
+        encoded.body["toolConfig"]["toolChoice"],
+        json!({ "any": {} })
+    );
     assert!(encoded.body.get("additionalModelRequestFields").is_none());
 
     // Prefix-bound model downgrades forced toolChoice -> auto and keeps thinking + block_binding
@@ -1157,8 +1256,7 @@ async fn test_encode_and_parse_full_converse_parity() {
         json!({ "auto": {} })
     );
     assert_eq!(
-        encoded_pb.body["additionalModelRequestFields"]["thinking"]["block_binding"]
-            ["prefix_mismatch_behavior"],
+        encoded_pb.body["additionalModelRequestFields"]["thinking"]["block_binding"]["prefix_mismatch_behavior"],
         "drop_block"
     );
     assert_eq!(
@@ -1168,8 +1266,14 @@ async fn test_encode_and_parse_full_converse_parity() {
 
     // Multimodal images + error toolResult hoisting + consecutive user merging + __no_tools__ sentinel + cache budget=1
     let mut img_resolver = InMemoryImageBlobResolver::new();
-    let img_ref_ok = BlobRef::new("blob:sha256:1111111111111111111111111111111111111111111111111111111111111111").unwrap();
-    let img_ref_err = BlobRef::new("blob:sha256:2222222222222222222222222222222222222222222222222222222222222222").unwrap();
+    let img_ref_ok = BlobRef::new(
+        "blob:sha256:1111111111111111111111111111111111111111111111111111111111111111",
+    )
+    .unwrap();
+    let img_ref_err = BlobRef::new(
+        "blob:sha256:2222222222222222222222222222222222222222222222222222222222222222",
+    )
+    .unwrap();
     img_resolver.insert(img_ref_ok.clone(), vec![0x89, b'P', b'N', b'G']);
     img_resolver.insert(img_ref_err.clone(), vec![0xFF, 0xD8, 0xFF]);
 
@@ -1370,7 +1474,10 @@ async fn test_encode_and_parse_full_converse_parity() {
         }
     }
     assert!(saw_reasoning_delta);
-    assert!(parsed.turn_result.tool_calls.is_empty(), "__no_tools__ must be suppressed");
+    assert!(
+        parsed.turn_result.tool_calls.is_empty(),
+        "__no_tools__ must be suppressed"
+    );
     assert_eq!(parsed.turn_result.finish_reason, ProviderFinishReason::Stop);
     assert_eq!(parsed.cache_write_input_tokens, 30);
     assert_eq!(
@@ -1418,7 +1525,8 @@ async fn test_encode_and_parse_full_converse_parity() {
     assert_eq!(asst_blocks[1]["text"], "Direct answer.");
 
     // Incomplete stream before messageStop -> retryable IncompleteStream
-    let truncated = encode_eventstream_json_event("messageStart", &json!({ "role": "assistant" })).unwrap();
+    let truncated =
+        encode_eventstream_json_event("messageStart", &json!({ "role": "assistant" })).unwrap();
     let (tx2, _rx2) = mpsc::channel(8);
     let inc_err = parse_converse_stream_bytes_with_options(
         &truncated,
@@ -1465,7 +1573,8 @@ async fn test_dynamic_broker_403_refresh_and_prefix_binding_and_transient_retrie
     let addr = listener.local_addr().unwrap();
     let base_url = format!("http://{addr}");
     let model_id = "us.anthropic.claude-sonnet-4-6-v1:0";
-    let endpoint = resolve_bedrock_converse_endpoint("us-east-1", model_id, Some(&base_url)).unwrap();
+    let endpoint =
+        resolve_bedrock_converse_endpoint("us-east-1", model_id, Some(&base_url)).unwrap();
 
     let creds_file_clone = creds_file.clone();
     let captured_auths = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -1577,7 +1686,10 @@ async fn test_dynamic_broker_403_refresh_and_prefix_binding_and_transient_retrie
                 429,
                 br#"{"message":"Rate exceeded for AKIAIOSFODNN7EXAMPLE"}"#.to_vec(),
             ),
-            (200, minimal_ok_converse_stream("Recovered after strip+retry!")),
+            (
+                200,
+                minimal_ok_converse_stream("Recovered after strip+retry!"),
+            ),
         ]);
         while let Some((status, body)) = replies.pop_front() {
             let (mut sock, _) = listener2.accept().await.unwrap();
@@ -1626,7 +1738,8 @@ async fn test_dynamic_broker_403_refresh_and_prefix_binding_and_transient_retrie
     .with_max_retries(2)
     .with_retry_base_delay_ms(5);
 
-    let prov2 = BedrockConverseProvider::new_with_bearer(cfg2, Arc::clone(&http_broker) as _).unwrap();
+    let prov2 =
+        BedrockConverseProvider::new_with_bearer(cfg2, Arc::clone(&http_broker) as _).unwrap();
     let plan_with_reasoning = mk_plan(
         2,
         model_id,
@@ -1668,18 +1781,36 @@ async fn test_dynamic_broker_403_refresh_and_prefix_binding_and_transient_retrie
         Vec::new(),
     );
     let (tx2, _rx2) = mpsc::channel(16);
-    let res2 = prov2.stream_turn_typed(plan_with_reasoning, tx2).await.unwrap();
+    let res2 = prov2
+        .stream_turn_typed(plan_with_reasoning, tx2)
+        .await
+        .unwrap();
     srv2.await.unwrap();
     assert_eq!(res2.finish_reason, ProviderFinishReason::Stop);
 
     let bodies = seen_bodies.lock().unwrap();
     assert_eq!(bodies.len(), 3);
     // Attempt 0 still had reasoningContent
-    assert!(bodies[0]["messages"][1]["content"][0].get("reasoningContent").is_some());
+    assert!(
+        bodies[0]["messages"][1]["content"][0]
+            .get("reasoningContent")
+            .is_some()
+    );
     // Attempt 1 (after 400 strip) and Attempt 2 (after 429 retry) had reasoningContent stripped
-    assert!(bodies[1]["messages"][1]["content"][0].get("reasoningContent").is_none());
-    assert_eq!(bodies[1]["messages"][1]["content"][0]["text"], "first reply");
-    assert!(bodies[2]["messages"][1]["content"][0].get("reasoningContent").is_none());
+    assert!(
+        bodies[1]["messages"][1]["content"][0]
+            .get("reasoningContent")
+            .is_none()
+    );
+    assert_eq!(
+        bodies[1]["messages"][1]["content"][0]["text"],
+        "first reply"
+    );
+    assert!(
+        bodies[2]["messages"][1]["content"][0]
+            .get("reasoningContent")
+            .is_none()
+    );
 
     // --- 6c. Post-delta in-stream throttlingException MUST NOT retry ---
     let listener3 = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1717,7 +1848,8 @@ async fn test_dynamic_broker_403_refresh_and_prefix_binding_and_transient_retrie
     });
 
     let h3 = SecretHandleId::new("bearer-nodup").unwrap();
-    let http_broker3 = Arc::new(ScopedHttpCredentialBroker::new(LiveEpochFence::initial()).unwrap());
+    let http_broker3 =
+        Arc::new(ScopedHttpCredentialBroker::new(LiveEpochFence::initial()).unwrap());
     http_broker3
         .register_secret(
             BrokerSecretEntry::new(
@@ -1761,8 +1893,15 @@ async fn test_dynamic_broker_403_refresh_and_prefix_binding_and_transient_retrie
         .await
         .unwrap_err();
     srv3.await.unwrap();
-    assert!(matches!(err3, BedrockError::StreamException { status: 429, .. }));
-    assert_eq!(req_count3.load(Ordering::SeqCst), 1, "post-delta exception must NEVER retry");
+    assert!(matches!(
+        err3,
+        BedrockError::StreamException { status: 429, .. }
+    ));
+    assert_eq!(
+        req_count3.load(Ordering::SeqCst),
+        1,
+        "post-delta exception must NEVER retry"
+    );
 }
 
 // ============================================================================
@@ -1814,13 +1953,18 @@ mfa_serial = arn:aws:iam::1:mfa/user
 
     // Finding #15: probe matches resolver on credential_process gating & mfa_serial precedence
     let env_probe = MapAwsEnv::new().with_home(tmp.path());
-    assert!(!has_configured_aws_profile_with_env(Some("proc-only"), &env_probe));
-    assert!(oms_provider_bedrock::has_configured_aws_profile_with_options(
+    assert!(!has_configured_aws_profile_with_env(
         Some("proc-only"),
-        oms_provider_bedrock::AwsProfileProbeOptions::default()
-            .with_allow_credential_process(true),
-        &env_probe,
+        &env_probe
     ));
+    assert!(
+        oms_provider_bedrock::has_configured_aws_profile_with_options(
+            Some("proc-only"),
+            oms_provider_bedrock::AwsProfileProbeOptions::default()
+                .with_allow_credential_process(true),
+            &env_probe,
+        )
+    );
     assert!(!has_configured_aws_profile_with_env(
         Some("mfa-and-web"),
         &env_probe
@@ -1915,8 +2059,14 @@ mfa_serial = arn:aws:iam::1:mfa/user
         sso_chain.resolve(Some("sso-a"), Some("us-east-1")),
         sso_chain.resolve(Some("sso-b"), Some("us-west-2")),
     );
-    assert_eq!(ra.unwrap().credentials.access_key_id, "ASIASSOA000000000001");
-    assert_eq!(rb.unwrap().credentials.access_key_id, "ASIASSOB000000000002");
+    assert_eq!(
+        ra.unwrap().credentials.access_key_id,
+        "ASIASSOA000000000001"
+    );
+    assert_eq!(
+        rb.unwrap().credentials.access_key_id,
+        "ASIASSOB000000000002"
+    );
     assert_eq!(
         oidc_hits.load(Ordering::SeqCst),
         1,
@@ -1997,7 +2147,10 @@ mfa_serial = arn:aws:iam::1:mfa/user
         Arc::new(disc_t),
         Arc::new(FixedClock::new(1_781_000_000_000)),
     );
-    let detailed = disc_client.discover_all_detailed("us-east-1").await.unwrap();
+    let detailed = disc_client
+        .discover_all_detailed("us-east-1")
+        .await
+        .unwrap();
     assert!(detailed.incomplete);
     assert!(!detailed.warnings.is_empty());
     assert_eq!(detailed.models.len(), 1);
@@ -2014,7 +2167,8 @@ mfa_serial = arn:aws:iam::1:mfa/user
 }
 
 #[tokio::test]
-async fn test_astra_findings_interleaved_reasoning_order_truncated_tool_live_stream_and_no_dup_ack() {
+async fn test_astra_findings_interleaved_reasoning_order_truncated_tool_live_stream_and_no_dup_ack()
+{
     // Finding #3: Interleaved [SignedReasoning_0, Text_1, SignedReasoning_2, ToolCall_3] preserves exact order!
     let store = oms_provider_bedrock::InMemoryReplayPayloadStore::new();
     let model_id = "us.anthropic.claude-sonnet-4-20250514-v1:0";
@@ -2092,8 +2246,22 @@ async fn test_astra_findings_interleaved_reasoning_order_truncated_tool_live_str
         2,
         model_id,
         vec![
-            mk_msg(1, None, 1, MessageRole::User, vec![ContentBlock::Text { text: "go".to_owned() }]),
-            mk_msg(2, Some(1), 1, MessageRole::Assistant, parsed.turn_result.assistant_content.clone()),
+            mk_msg(
+                1,
+                None,
+                1,
+                MessageRole::User,
+                vec![ContentBlock::Text {
+                    text: "go".to_owned(),
+                }],
+            ),
+            mk_msg(
+                2,
+                Some(1),
+                1,
+                MessageRole::Assistant,
+                parsed.turn_result.assistant_content.clone(),
+            ),
             mk_msg(
                 3,
                 Some(2),
@@ -2106,7 +2274,9 @@ async fn test_astra_findings_interleaved_reasoning_order_truncated_tool_live_str
                     tool_name: "search".to_owned(),
                     outcome: ToolOutcome::Completed {
                         output: ToolOutput {
-                            content_blocks: vec![ContentBlock::Text { text: "done".to_owned() }],
+                            content_blocks: vec![ContentBlock::Text {
+                                text: "done".to_owned(),
+                            }],
                             is_error: false,
                             details_json: Value::Null,
                             artifacts: Vec::new(),
@@ -2127,9 +2297,15 @@ async fn test_astra_findings_interleaved_reasoning_order_truncated_tool_live_str
     .unwrap();
     let blocks = encoded.body["messages"][1]["content"].as_array().unwrap();
     assert_eq!(blocks.len(), 4);
-    assert_eq!(blocks[0]["reasoningContent"]["reasoningText"]["signature"], "sig-A");
+    assert_eq!(
+        blocks[0]["reasoningContent"]["reasoningText"]["signature"],
+        "sig-A"
+    );
     assert_eq!(blocks[1]["text"], "Between text");
-    assert_eq!(blocks[2]["reasoningContent"]["reasoningText"]["signature"], "sig-B");
+    assert_eq!(
+        blocks[2]["reasoningContent"]["reasoningText"]["signature"],
+        "sig-B"
+    );
     assert_eq!(blocks[3]["toolUse"]["toolUseId"], "tu_after_b");
 
     // Finding #4: Truncated tool call under stopReason="max_tokens" returns Length with 0 tool calls
@@ -2161,7 +2337,10 @@ async fn test_astra_findings_interleaved_reasoning_order_truncated_tool_live_str
     )
     .await
     .unwrap();
-    assert_eq!(trunc_res.turn_result.finish_reason, ProviderFinishReason::Length);
+    assert_eq!(
+        trunc_res.turn_result.finish_reason,
+        ProviderFinishReason::Length
+    );
     assert!(trunc_res.turn_result.tool_calls.is_empty());
 
     // Findings #6 & #7: True live incremental streaming (delta 1 arrives BEFORE server sends delta 2!)
@@ -2169,7 +2348,8 @@ async fn test_astra_findings_interleaved_reasoning_order_truncated_tool_live_str
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let base_url = format!("http://{addr}");
-    let endpoint = resolve_bedrock_converse_endpoint("us-east-1", model_id, Some(&base_url)).unwrap();
+    let endpoint =
+        resolve_bedrock_converse_endpoint("us-east-1", model_id, Some(&base_url)).unwrap();
     let (release_chunk2_tx, release_chunk2_rx) = tokio::sync::oneshot::channel::<()>();
 
     let srv = tokio::spawn(async move {
@@ -2182,9 +2362,7 @@ async fn test_astra_findings_interleaved_reasoning_order_truncated_tool_live_str
                 encode_eventstream_json_event("messageStart", &json!({ "role": "assistant" }))
                     .unwrap(),
             );
-            body.extend(
-                encode_eventstream_exception("throttlingException", "try again").unwrap(),
-            );
+            body.extend(encode_eventstream_exception("throttlingException", "try again").unwrap());
             let head = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.amazon.eventstream\r\nx-amzn-requestid: req-attempt-0\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 body.len()
@@ -2220,7 +2398,9 @@ async fn test_astra_findings_interleaved_reasoning_order_truncated_tool_live_str
             sock.flush().await.unwrap();
 
             // Wait until the consumer task actually received "live-1 " mid-stream!
-            release_chunk2_rx.await.expect("consumer should receive live-1 before chunk 2");
+            release_chunk2_rx
+                .await
+                .expect("consumer should receive live-1 before chunk 2");
 
             let mut part2 = Vec::new();
             part2.extend(

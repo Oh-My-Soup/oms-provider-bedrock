@@ -12,26 +12,31 @@
 //! `cacheWriteInputTokens`, and persists verbatim signed `reasoningContent` into durable
 //! `ReplayAttachment`s.
 
-use crate::config::{LogicalCallIdAllocator, BEDROCK_NO_TOOLS_SENTINEL, PROVIDER_MODULE_ID};
-use crate::error::{
-    bedrock_stream_exception_status, is_retryable_status, BedrockError, MalformedCorrelationKind,
-};
-use crate::eventstream::{EventStreamDecoder, EventStreamMessage};
-use crate::replay::{
-    store_verified_payload, BedrockCallCorrelation, BedrockCorrelationPayload,
-    BedrockReasoningBlockKind, BedrockReasoningBlockRecord, BedrockSignedReasoningPayload,
-    ReplayPayloadStore,
-};
+use std::collections::{BTreeMap, HashMap};
+
 use base64::Engine as _;
 use oms_contracts::{
-    ContentBlock, ContentDigest, ExecutionOwner, LogicalCallId, ModuleId, ProviderCallId,
-    ProviderEvent, ProviderFinishReason, ReplayAttachment, ReplayCompatibilityKey, ReplayMode,
-    TokenUsage, ToolCallSpec, TurnId, PROVIDER_ATTACHMENT_VERSION,
+    ContentBlock, ContentDigest, ExecutionOwner, LogicalCallId, ModuleId,
+    PROVIDER_ATTACHMENT_VERSION, ProviderCallId, ProviderEvent, ProviderFinishReason,
+    ReplayAttachment, ReplayCompatibilityKey, ReplayMode, TokenUsage, ToolCallSpec, TurnId,
 };
 use oms_sdk::SdkError;
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap};
 use tokio::sync::mpsc;
+
+use crate::{
+    config::{BEDROCK_NO_TOOLS_SENTINEL, LogicalCallIdAllocator, PROVIDER_MODULE_ID},
+    error::{
+        BedrockError, MalformedCorrelationKind, bedrock_stream_exception_status,
+        is_retryable_status,
+    },
+    eventstream::{EventStreamDecoder, EventStreamMessage},
+    replay::{
+        BedrockCallCorrelation, BedrockCorrelationPayload, BedrockReasoningBlockKind,
+        BedrockReasoningBlockRecord, BedrockSignedReasoningPayload, ReplayPayloadStore,
+        store_verified_payload,
+    },
+};
 
 /// Contextual metadata needed while parsing a Bedrock Converse Stream response.
 #[derive(Debug, Clone)]
@@ -397,12 +402,12 @@ impl ConverseStreamState {
                 };
 
                 if let Some(text) = delta.get("text").and_then(Value::as_str) {
-                    let entry = self
-                        .blocks
-                        .entry(block_idx)
-                        .or_insert_with(|| InProgressBlock::Text {
-                            text: String::new(),
-                        });
+                    let entry =
+                        self.blocks
+                            .entry(block_idx)
+                            .or_insert_with(|| InProgressBlock::Text {
+                                text: String::new(),
+                            });
                     if let InProgressBlock::Text { text: buf } = entry {
                         buf.push_str(text);
                     }
@@ -699,12 +704,11 @@ impl ConverseStreamState {
                         }
                         (Value::Object(serde_json::Map::new()), "{}".to_owned())
                     } else {
-                        let parsed: Value =
-                            serde_json::from_str(&input_json_buf).map_err(|e| {
-                                BedrockError::MalformedResponse(format!(
-                                    "invalid JSON toolUse.input for `{name}`: {e}"
-                                ))
-                            })?;
+                        let parsed: Value = serde_json::from_str(&input_json_buf).map_err(|e| {
+                            BedrockError::MalformedResponse(format!(
+                                "invalid JSON toolUse.input for `{name}`: {e}"
+                            ))
+                        })?;
                         if !parsed.is_object() {
                             return Err(BedrockError::MalformedResponse(format!(
                                 "toolUse.input for `{name}` must decode to a JSON object"

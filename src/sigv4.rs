@@ -14,7 +14,12 @@
 //!   [`oms_security_runtime::ScopedHttpCredentialBroker`] enforcing live epoch fencing,
 //!   origin/path allow-lists, and [`oms_contracts::RedirectPolicy::DenyAll`].
 
-use crate::error::BedrockError;
+use std::{
+    collections::{BTreeMap, HashMap},
+    fmt,
+    sync::{Arc, RwLock},
+};
+
 use async_trait::async_trait;
 use hmac::{Hmac, Mac};
 use oms_contracts::{
@@ -23,14 +28,13 @@ use oms_contracts::{
 };
 use oms_sdk::{HttpBrokerStreamResponse, HttpCredentialBroker, SdkError};
 use oms_security_runtime::{
-    canonical_origin, parse_canonical_origin, LiveEpochFence, ProtectedSecret,
-    ScopedHttpCredentialBroker,
+    LiveEpochFence, ProtectedSecret, ScopedHttpCredentialBroker, canonical_origin,
+    parse_canonical_origin,
 };
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap};
-use std::fmt;
-use std::sync::{Arc, RwLock};
 use url::Url;
+
+use crate::error::BedrockError;
 
 /// AWS Signature V4 algorithm identifier.
 pub const AWS4_ALGORITHM: &str = "AWS4-HMAC-SHA256";
@@ -49,12 +53,8 @@ pub const SIGNER_OWNED_HEADERS: &[&str] = &[
 ];
 
 /// Headers owned exclusively by the Bedrock HTTP transport layer.
-pub const BEDROCK_RESERVED_HEADERS: &[&str] = &[
-    "content-type",
-    "accept",
-    "authorization",
-    "content-length",
-];
+pub const BEDROCK_RESERVED_HEADERS: &[&str] =
+    &["content-type", "accept", "authorization", "content-length"];
 
 /// Headers excluded from SigV4 canonical headers (matches `@smithy/signature-v4`
 /// and upstream `aws-sigv4.ts`).
@@ -207,14 +207,10 @@ fn percent_decode_component(raw: &str) -> Result<String, BedrockError> {
                 )));
             }
             let hi = hex_nibble(bytes[i + 1]).ok_or_else(|| {
-                BedrockError::SigV4(format!(
-                    "invalid hex digit in percent-encoding of `{raw}`"
-                ))
+                BedrockError::SigV4(format!("invalid hex digit in percent-encoding of `{raw}`"))
             })?;
             let lo = hex_nibble(bytes[i + 2]).ok_or_else(|| {
-                BedrockError::SigV4(format!(
-                    "invalid hex digit in percent-encoding of `{raw}`"
-                ))
+                BedrockError::SigV4(format!("invalid hex digit in percent-encoding of `{raw}`"))
             })?;
             decoded.push((hi << 4) | lo);
             i += 3;
@@ -437,7 +433,9 @@ pub fn sign_request(
     credentials: &AwsCredentials,
 ) -> Result<SigV4SignedHeaders, BedrockError> {
     if params.method.trim().is_empty() {
-        return Err(BedrockError::SigV4("HTTP method must not be empty".to_owned()));
+        return Err(BedrockError::SigV4(
+            "HTTP method must not be empty".to_owned(),
+        ));
     }
     if params.host.trim().is_empty() {
         return Err(BedrockError::SigV4("host must not be empty".to_owned()));
@@ -589,11 +587,7 @@ pub trait AwsSigningBroker: Send + Sync {
     /// Optionally invalidate cached dynamic AWS credentials (e.g., on HTTP 401/403).
     /// Returns `true` when cached dynamic credentials were evicted and retrying once
     /// with refreshed credentials is warranted; static brokers return `false`.
-    async fn invalidate_credentials(
-        &self,
-        _secret_handle: &SecretHandleId,
-        _region: &str,
-    ) -> bool {
+    async fn invalidate_credentials(&self, _secret_handle: &SecretHandleId, _region: &str) -> bool {
         false
     }
 }
@@ -888,6 +882,7 @@ impl ScopedAwsCredentialBroker {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.get(handle).cloned()
     }
+
     fn prepare_signed_broker_request(
         &self,
         req: AwsSignedHttpRequest,
@@ -996,13 +991,9 @@ impl ScopedAwsCredentialBroker {
 
     fn scrub_sdk_error(&self, err: SdkError) -> SdkError {
         match err {
-            SdkError::CapabilityDenied(m) => {
-                SdkError::CapabilityDenied(self.scrub_diagnostic(&m))
-            }
+            SdkError::CapabilityDenied(m) => SdkError::CapabilityDenied(self.scrub_diagnostic(&m)),
             SdkError::StaleEpoch(m) => SdkError::StaleEpoch(self.scrub_diagnostic(&m)),
-            SdkError::InvalidArgument(m) => {
-                SdkError::InvalidArgument(self.scrub_diagnostic(&m))
-            }
+            SdkError::InvalidArgument(m) => SdkError::InvalidArgument(self.scrub_diagnostic(&m)),
             SdkError::Internal(m) => SdkError::Internal(self.scrub_diagnostic(&m)),
             other => other,
         }

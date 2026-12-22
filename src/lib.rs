@@ -43,79 +43,80 @@ pub mod replay;
 pub mod sigv4;
 
 pub use config::{
-    is_bedrock_request_metadata_value, resolve_bedrock_converse_endpoint, sanitize_request_metadata,
-    AtomicEpochProvider, BedrockAdaptiveEffort, BedrockAuthMode, BedrockConfig,
+    AtomicEpochProvider, BEDROCK_CONVERSE_API_FAMILY, BEDROCK_INTERLEAVED_THINKING_BETA,
+    BEDROCK_NO_TOOLS_SENTINEL, BEDROCK_REQUEST_METADATA_MAX_ENTRIES,
+    BEDROCK_REQUEST_METADATA_MAX_LEN, BedrockAdaptiveEffort, BedrockAuthMode, BedrockConfig,
     BedrockGuardrailConfig, BedrockGuardrailTrace, BedrockPrefixMismatchBehavior,
     BedrockPromptCacheTtl, BedrockReasoningSummary, BedrockThinkingConfig, BedrockThinkingDisplay,
-    BedrockToolChoice, Clock, EpochProvider, EpochSnapshot, FixedClock, LogicalCallIdAllocator,
-    StaticEpochProvider, SystemClock, BEDROCK_CONVERSE_API_FAMILY,
-    BEDROCK_INTERLEAVED_THINKING_BETA, BEDROCK_NO_TOOLS_SENTINEL,
-    BEDROCK_REQUEST_METADATA_MAX_ENTRIES, BEDROCK_REQUEST_METADATA_MAX_LEN, DEFAULT_BEDROCK_REGION,
-    DEFAULT_COMPAT_CLASS, DEFAULT_ENCODING_REV, DEFAULT_MAX_CACHE_CHECKPOINTS,
-    DEFAULT_RETRY_BASE_DELAY_MS, DEFAULT_TIMEOUT_MS, PROVIDER_MODULE_ID, PROVIDER_VERSION,
+    BedrockToolChoice, Clock, DEFAULT_BEDROCK_REGION, DEFAULT_COMPAT_CLASS, DEFAULT_ENCODING_REV,
+    DEFAULT_MAX_CACHE_CHECKPOINTS, DEFAULT_RETRY_BASE_DELAY_MS, DEFAULT_TIMEOUT_MS, EpochProvider,
+    EpochSnapshot, FixedClock, LogicalCallIdAllocator, PROVIDER_MODULE_ID, PROVIDER_VERSION,
+    StaticEpochProvider, SystemClock, is_bedrock_request_metadata_value,
+    resolve_bedrock_converse_endpoint, sanitize_request_metadata,
 };
 pub use credentials::{
-    extract_xml_tag, parse_iso8601_utc_ms, parse_posix_command, sts_endpoint_url,
     AwsCredentialChain, AwsCredentialChainOptions, AwsHttpRequest, AwsHttpResponse,
-    AwsHttpTransport, DynamicAwsCredentialBroker, ReqwestAwsTransport, ResolvedAwsCredentials,
-    DEFAULT_CREDENTIAL_PROCESS_TIMEOUT_MS, DEFAULT_EXPIRY_SKEW_MS, DEFAULT_IMDS_TIMEOUT_MS,
-    DEFAULT_STS_TIMEOUT_MS, FILE_SESSION_CREDS_TTL_MS,
+    AwsHttpTransport, DEFAULT_CREDENTIAL_PROCESS_TIMEOUT_MS, DEFAULT_EXPIRY_SKEW_MS,
+    DEFAULT_IMDS_TIMEOUT_MS, DEFAULT_STS_TIMEOUT_MS, DynamicAwsCredentialBroker,
+    FILE_SESSION_CREDS_TTL_MS, ReqwestAwsTransport, ResolvedAwsCredentials, extract_xml_tag,
+    parse_iso8601_utc_ms, parse_posix_command, sts_endpoint_url,
 };
 pub use discovery::{
-    parse_foundation_models_json, parse_inference_profiles_json, BedrockDiscoveredModel,
-    BedrockDiscoveryAuth, BedrockDiscoveryClient, BedrockDiscoveryResult,
+    BedrockDiscoveredModel, BedrockDiscoveryAuth, BedrockDiscoveryClient, BedrockDiscoveryResult,
     BedrockInferenceProfilesPage, DEFAULT_DISCOVERY_TIMEOUT_MS, MAX_DISCOVERY_PAGES,
+    parse_foundation_models_json, parse_inference_profiles_json,
 };
 pub use encode::{
-    bedrock_image_format, compute_projection_digest, effective_model, encode_converse_request,
+    ContributionResolver, EncodeOptions, EncodedConverseRequest, ImageBlobResolver,
+    InMemoryContributionResolver, InMemoryImageBlobResolver, bedrock_image_format,
+    compute_projection_digest, effective_model, encode_converse_request,
     encode_converse_request_with_options, encode_tool_outcome, encode_tool_spec,
-    strip_reasoning_content_from_body, ContributionResolver, EncodeOptions, EncodedConverseRequest,
-    ImageBlobResolver, InMemoryContributionResolver, InMemoryImageBlobResolver,
+    strip_reasoning_content_from_body,
 };
 pub use error::{
-    bedrock_stream_exception_status, is_retryable_status, BedrockError, MalformedCorrelationKind,
+    BedrockError, MalformedCorrelationKind, bedrock_stream_exception_status, is_retryable_status,
 };
 pub use eventstream::{
-    crc32_ieee, decode_eventstream_bytes, decode_eventstream_frame, encode_eventstream_exception,
-    encode_eventstream_frame, encode_eventstream_json_event, EventStreamDecoder,
-    EventStreamHeaderValue, EventStreamMessage, HEADER_BLOCK_OFFSET,
+    EventStreamDecoder, EventStreamHeaderValue, EventStreamMessage, HEADER_BLOCK_OFFSET,
     MAX_EVENTSTREAM_FRAME_BYTES, MAX_EVENTSTREAM_HEADERS_BYTES, MESSAGE_CRC_LEN,
-    MIN_EVENTSTREAM_FRAME_BYTES, PRELUDE_CRC_LEN, PRELUDE_LEN,
+    MIN_EVENTSTREAM_FRAME_BYTES, PRELUDE_CRC_LEN, PRELUDE_LEN, crc32_ieee,
+    decode_eventstream_bytes, decode_eventstream_frame, encode_eventstream_exception,
+    encode_eventstream_frame, encode_eventstream_json_event,
 };
 pub use parse::{
-    parse_converse_stream_bytes, parse_converse_stream_bytes_with_options,
-    parse_converse_stream_chunks, parse_converse_stream_chunks_with_options,
-    parse_converse_stream_receiver, ParseContext, ParseOptions, ParseStreamOutcome,
+    ParseContext, ParseOptions, ParseStreamOutcome, parse_converse_stream_bytes,
+    parse_converse_stream_bytes_with_options, parse_converse_stream_chunks,
+    parse_converse_stream_chunks_with_options, parse_converse_stream_receiver,
 };
 pub use profile::{
-    aws_shared_file_paths, aws_shared_file_paths_with_env, has_configured_aws_profile,
-    has_configured_aws_profile_with_env, has_configured_aws_profile_with_options,
-    load_aws_profile_with_env, parse_aws_ini, resolve_aws_ambient_region,
-    resolve_aws_ambient_region_with_env, resolve_aws_profile, resolve_aws_profile_region,
-    resolve_aws_profile_region_with_env, resolve_aws_profile_with_env, resolve_aws_region,
-    resolve_aws_region_with_env, should_load_aws_shared_config,
-    should_load_aws_shared_config_with_env, AwsEnv, AwsIniFile, AwsProfileProbeOptions,
-    AwsSharedFilePaths, LoadedAwsProfile, MapAwsEnv, ProcessAwsEnv,
+    AwsEnv, AwsIniFile, AwsProfileProbeOptions, AwsSharedFilePaths, LoadedAwsProfile, MapAwsEnv,
+    ProcessAwsEnv, aws_shared_file_paths, aws_shared_file_paths_with_env,
+    has_configured_aws_profile, has_configured_aws_profile_with_env,
+    has_configured_aws_profile_with_options, load_aws_profile_with_env, parse_aws_ini,
+    resolve_aws_ambient_region, resolve_aws_ambient_region_with_env, resolve_aws_profile,
+    resolve_aws_profile_region, resolve_aws_profile_region_with_env, resolve_aws_profile_with_env,
+    resolve_aws_region, resolve_aws_region_with_env, should_load_aws_shared_config,
+    should_load_aws_shared_config_with_env,
 };
 pub use profiles::{
+    BedrockGeoScope, BedrockModelCapabilities, BedrockReasoningApiKind, BedrockRegionResolveInput,
     bedrock_foundation_key, bedrock_foundation_name, bedrock_profile_name, bedrock_profile_rank,
     default_region_for_geo, extract_aws_regional_bedrock_host_region, parse_bedrock_arn_region,
     parse_bedrock_geo_prefix, region_serves_geo, resolve_bedrock_region,
-    resolve_bedrock_region_with_env, BedrockGeoScope, BedrockModelCapabilities,
-    BedrockReasoningApiKind, BedrockRegionResolveInput,
+    resolve_bedrock_region_with_env,
 };
 pub use provider::BedrockConverseProvider;
 pub use replay::{
-    load_verified_payload, store_verified_payload, BedrockCallCorrelation,
-    BedrockCorrelationPayload, BedrockReasoningBlockKind, BedrockReasoningBlockRecord,
-    BedrockSignedReasoningPayload, InMemoryReplayPayloadStore, ReplayPayloadStore,
+    BedrockCallCorrelation, BedrockCorrelationPayload, BedrockReasoningBlockKind,
+    BedrockReasoningBlockRecord, BedrockSignedReasoningPayload, InMemoryReplayPayloadStore,
+    ReplayPayloadStore, load_verified_payload, store_verified_payload,
 };
 pub use sigv4::{
-    canonical_query, canonical_uri, derive_signing_key, encode_rfc3986, format_amz_date,
-    hmac_sha256, is_bedrock_reserved_header, is_signer_owned_header, is_unsignable_header,
-    sanitize_bedrock_caller_headers, scrub_aws_secrets_in_text, sha256_hex, sign_request,
-    AwsBrokerSecretEntry, AwsCredentials, AwsSignedHttpRequest, AwsSigningBroker,
-    ScopedAwsCredentialBroker, SigV4SignRequest, SigV4SignedHeaders, AWS4_ALGORITHM,
-    AWS4_REQUEST_TERMINATOR, BEDROCK_RESERVED_HEADERS, BEDROCK_SERVICE_NAME, SIGNER_OWNED_HEADERS,
-    UNSIGNABLE_HEADERS,
+    AWS4_ALGORITHM, AWS4_REQUEST_TERMINATOR, AwsBrokerSecretEntry, AwsCredentials,
+    AwsSignedHttpRequest, AwsSigningBroker, BEDROCK_RESERVED_HEADERS, BEDROCK_SERVICE_NAME,
+    SIGNER_OWNED_HEADERS, ScopedAwsCredentialBroker, SigV4SignRequest, SigV4SignedHeaders,
+    UNSIGNABLE_HEADERS, canonical_query, canonical_uri, derive_signing_key, encode_rfc3986,
+    format_amz_date, hmac_sha256, is_bedrock_reserved_header, is_signer_owned_header,
+    is_unsignable_header, sanitize_bedrock_caller_headers, scrub_aws_secrets_in_text, sha256_hex,
+    sign_request,
 };

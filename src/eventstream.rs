@@ -16,10 +16,12 @@
 //! allocating any per-frame buffer so hostile or corrupted length prefixes can never
 //! trigger unbounded allocations.
 
-use crate::error::BedrockError;
+use std::collections::BTreeMap;
+
 use base64::Engine as _;
 use serde_json::Value;
-use std::collections::BTreeMap;
+
+use crate::error::BedrockError;
 
 /// Prelude byte length (`total_len` + `headers_len`).
 pub const PRELUDE_LEN: usize = 8;
@@ -191,7 +193,9 @@ pub struct EventStreamMessage {
 impl EventStreamMessage {
     /// Look up a string-valued header by exact name.
     pub fn header_str(&self, name: &str) -> Option<&str> {
-        self.headers.get(name).and_then(EventStreamHeaderValue::as_str)
+        self.headers
+            .get(name)
+            .and_then(EventStreamHeaderValue::as_str)
     }
 
     pub fn message_type(&self) -> Option<&str> {
@@ -325,18 +329,17 @@ pub fn encode_eventstream_exception(
 
 /// Validate a 12-byte prelude (CRC-32 first, then frame & header bounds) and return
 /// `(total_len, headers_len)` before any frame allocation occurs.
-fn validate_prelude(prelude: &[u8], max_frame_bytes: usize) -> Result<(usize, usize), BedrockError> {
+fn validate_prelude(
+    prelude: &[u8],
+    max_frame_bytes: usize,
+) -> Result<(usize, usize), BedrockError> {
     if prelude.len() < HEADER_BLOCK_OFFSET {
         return Err(BedrockError::EventStreamFrame(
             "prelude shorter than 12 bytes".to_owned(),
         ));
     }
-    let declared_prelude_crc = u32::from_be_bytes([
-        prelude[8],
-        prelude[9],
-        prelude[10],
-        prelude[11],
-    ]);
+    let declared_prelude_crc =
+        u32::from_be_bytes([prelude[8], prelude[9], prelude[10], prelude[11]]);
     let computed_prelude_crc = crc32_ieee(&prelude[..PRELUDE_LEN]);
     if computed_prelude_crc != declared_prelude_crc {
         return Err(BedrockError::EventStreamFrame(format!(
@@ -356,8 +359,7 @@ fn validate_prelude(prelude: &[u8], max_frame_bytes: usize) -> Result<(usize, us
         )));
     }
 
-    let headers_len =
-        u32::from_be_bytes([prelude[4], prelude[5], prelude[6], prelude[7]]) as usize;
+    let headers_len = u32::from_be_bytes([prelude[4], prelude[5], prelude[6], prelude[7]]) as usize;
     if headers_len > MAX_EVENTSTREAM_HEADERS_BYTES {
         return Err(BedrockError::EventStreamFrame(format!(
             "headers length {headers_len} exceeds maximum {MAX_EVENTSTREAM_HEADERS_BYTES}"
@@ -483,7 +485,10 @@ fn parse_headers(buf: &[u8]) -> Result<BTreeMap<String, EventStreamHeaderValue>,
     Ok(out)
 }
 
-fn decode_validated_frame(frame: &[u8], headers_len: usize) -> Result<EventStreamMessage, BedrockError> {
+fn decode_validated_frame(
+    frame: &[u8],
+    headers_len: usize,
+) -> Result<EventStreamMessage, BedrockError> {
     let total_len = frame.len();
     let msg_crc_offset = total_len - MESSAGE_CRC_LEN;
     let declared_msg_crc = u32::from_be_bytes([
@@ -605,8 +610,10 @@ impl EventStreamDecoder {
                 continue;
             }
 
-            let (total_len, headers_len) =
-                validate_prelude(&chunk[offset..offset + HEADER_BLOCK_OFFSET], self.max_frame_bytes)?;
+            let (total_len, headers_len) = validate_prelude(
+                &chunk[offset..offset + HEADER_BLOCK_OFFSET],
+                self.max_frame_bytes,
+            )?;
             if available >= total_len {
                 decoded.push(decode_validated_frame(
                     &chunk[offset..offset + total_len],
