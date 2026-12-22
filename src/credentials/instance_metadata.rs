@@ -132,7 +132,7 @@ impl AwsCredentialChain {
         // 2. Discover IAM role name attached to instance.
         let mut role_headers = BTreeMap::new();
         role_headers.insert("x-aws-ec2-metadata-token".to_owned(), imds_token.clone());
-        let roles_resp = match self
+        let roles_resp = self
             .transport
             .send(AwsHttpRequest {
                 method: "GET".to_owned(),
@@ -141,11 +141,17 @@ impl AwsCredentialChain {
                 body: Vec::new(),
                 timeout_ms: self.options.imds_timeout_ms,
             })
-            .await
-        {
-            Ok(response) if (200..300).contains(&response.status) => response,
-            _ => return Ok(None),
-        };
+            .await?;
+        match roles_resp.status {
+            200..300 => {}
+            // The instance has no role.
+            404 => return Ok(None),
+            status => {
+                return Err(BedrockError::CredentialResolution(format!(
+                    "EC2 IMDSv2 role list returned HTTP {status}"
+                )));
+            }
+        }
         let role_list = String::from_utf8_lossy(&roles_resp.body);
         let Some(role_name) = role_list
             .lines()

@@ -365,3 +365,30 @@ async fn a_profile_can_assume_its_role_with_its_own_keys() {
         .unwrap_err();
     assert!(error.to_string().contains("cycle"), "{error}");
 }
+
+#[tokio::test]
+async fn a_failing_instance_metadata_service_is_not_reported_as_missing_credentials() {
+    for (status, expected) in [
+        (503, "role list returned HTTP 503"),
+        (404, "Unable to resolve"),
+    ] {
+        let server = Server {
+            urls: Arc::default(),
+            respond: move |req: &AwsHttpRequest| {
+                if req.method == "PUT" {
+                    Ok(response(200, "metadata-token"))
+                } else {
+                    Ok(response(status, "unavailable"))
+                }
+            },
+        };
+        let chain = AwsCredentialChain::new(
+            Arc::new(MapAwsEnv::new()),
+            Arc::new(server),
+            Arc::new(FixedClock::new(NOW_MS)),
+            AwsCredentialChainOptions::default(),
+        );
+        let error = chain.resolve(None, Some("us-east-1")).await.unwrap_err();
+        assert!(error.to_string().contains(expected), "{error}");
+    }
+}
