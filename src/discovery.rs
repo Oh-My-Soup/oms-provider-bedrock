@@ -172,9 +172,7 @@ impl BedrockDiscoveryClient {
         let origin = self.control_plane_origin(region)?;
         let full_url = format!("{origin}{path_and_query}");
         let parsed = Url::parse(&full_url).map_err(|error| {
-            BedrockError::InvalidConfig(format!(
-                "invalid Bedrock discovery URL `{full_url}`: {error}"
-            ))
+            BedrockError::InvalidConfig(format!("invalid Bedrock discovery URL: {error}"))
         })?;
         let host = parsed.host_str().ok_or_else(|| {
             BedrockError::InvalidConfig("Bedrock discovery URL missing host".to_owned())

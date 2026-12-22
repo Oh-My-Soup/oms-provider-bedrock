@@ -29,15 +29,15 @@ impl AwsCredentialChain {
         } else if let Some(full) = self.env.get("AWS_CONTAINER_CREDENTIALS_FULL_URI") {
             let parsed = Url::parse(&full).map_err(|error| {
                 BedrockError::CredentialResolution(format!(
-                    "invalid AWS_CONTAINER_CREDENTIALS_FULL_URI `{full}`: {error}"
+                    "invalid AWS_CONTAINER_CREDENTIALS_FULL_URI: {error}"
                 ))
             })?;
             let allowed = parsed.scheme() == "https"
                 || (parsed.scheme() == "http" && is_allowed_ecs_http_host(&parsed));
             if !allowed {
-                return Err(BedrockError::CredentialResolution(format!(
-                    "refusing insecure cleartext AWS_CONTAINER_CREDENTIALS_FULL_URI `{full}` (must use HTTPS, loopback, or AWS link-local metadata host)"
-                )));
+                return Err(BedrockError::CredentialResolution(
+                    "refusing insecure cleartext AWS_CONTAINER_CREDENTIALS_FULL_URI (must use HTTPS, loopback, or AWS link-local metadata host)".to_owned(),
+                ));
             }
             full
         } else {

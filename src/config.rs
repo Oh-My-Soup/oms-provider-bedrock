@@ -103,8 +103,9 @@ pub fn resolve_bedrock_converse_endpoint(
     let raw_base = base_url.map(str::trim).filter(|url| !url.is_empty());
 
     let mut base = match raw_base {
+        // The URL is not shown, because it can contain a password or a key.
         Some(url_str) => Url::parse(url_str).map_err(|error| {
-            BedrockError::InvalidConfig(format!("invalid Bedrock base_url `{url_str}`: {error}"))
+            BedrockError::InvalidConfig(format!("invalid Bedrock base_url: {error}"))
         })?,
         None => Url::parse(&format!(
             "https://{}",

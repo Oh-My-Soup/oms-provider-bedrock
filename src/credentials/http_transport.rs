@@ -112,10 +112,7 @@ fn is_local_or_metadata_host(url: &Url) -> bool {
 impl AwsHttpTransport for ReqwestAwsTransport {
     async fn send(&self, req: AwsHttpRequest) -> Result<AwsHttpResponse, BedrockError> {
         let parsed = Url::parse(&req.url).map_err(|error| {
-            BedrockError::CredentialResolution(format!(
-                "invalid AWS HTTP URL `{}`: {error}",
-                req.url
-            ))
+            BedrockError::CredentialResolution(format!("invalid AWS HTTP URL: {error}"))
         })?;
         let client = if is_local_or_metadata_host(&parsed) {
             &self.local_client

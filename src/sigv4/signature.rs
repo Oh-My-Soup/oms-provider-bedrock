@@ -185,15 +185,15 @@ fn percent_decode_component(raw: &str) -> Result<String, BedrockError> {
     while let Some((&byte, tail)) = rest.split_first() {
         if byte == b'%' {
             let [high_digit, low_digit, remainder @ ..] = tail else {
-                return Err(BedrockError::SigV4(format!(
-                    "truncated percent-encoding in query component `{raw}`"
-                )));
+                return Err(BedrockError::SigV4(
+                    "truncated percent-encoding in the query".to_owned(),
+                ));
             };
             let hi = hex_nibble(*high_digit).ok_or_else(|| {
-                BedrockError::SigV4(format!("invalid hex digit in percent-encoding of `{raw}`"))
+                BedrockError::SigV4("invalid hex digit in percent-encoding of the query".to_owned())
             })?;
             let lo = hex_nibble(*low_digit).ok_or_else(|| {
-                BedrockError::SigV4(format!("invalid hex digit in percent-encoding of `{raw}`"))
+                BedrockError::SigV4("invalid hex digit in percent-encoding of the query".to_owned())
             })?;
             decoded.push((hi << 4) | lo);
             rest = remainder;

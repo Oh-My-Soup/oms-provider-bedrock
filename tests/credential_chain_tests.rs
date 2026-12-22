@@ -11,8 +11,8 @@ use std::{
 use async_trait::async_trait;
 use oms_provider_bedrock::{
     AwsCredentialChain, AwsCredentialChainOptions, AwsHttpRequest, AwsHttpResponse,
-    AwsHttpTransport, BedrockError, FixedClock, MapAwsEnv, ReqwestAwsTransport,
-    has_configured_aws_profile_with_env,
+    AwsHttpTransport, BedrockError, FixedClock, MapAwsEnv, ReqwestAwsTransport, canonical_query,
+    has_configured_aws_profile_with_env, resolve_bedrock_converse_endpoint,
 };
 use serde_json::json;
 use sha1::{Digest as _, Sha1};
@@ -390,5 +390,34 @@ async fn a_failing_instance_metadata_service_is_not_reported_as_missing_credenti
         );
         let error = chain.resolve(None, Some("us-east-1")).await.unwrap_err();
         assert!(error.to_string().contains(expected), "{error}");
+    }
+}
+
+#[tokio::test]
+async fn errors_about_a_url_do_not_show_the_url() {
+    // The slash ends the host, so the rest of the password is read as a port.
+    const INVALID: &str = "https://user:hunter2/x@llm.example.com";
+    let endpoint = resolve_bedrock_converse_endpoint("us-east-1", "m", Some(INVALID));
+    let query = canonical_query(Some("token=hunter2%"));
+    let mut errors = vec![endpoint.unwrap_err(), query.unwrap_err()];
+
+    for url in [INVALID, "http://user:hunter2@llm.example.com/creds"] {
+        let env = MapAwsEnv::new().with_var("AWS_CONTAINER_CREDENTIALS_FULL_URI", url);
+        let (chain, urls) = chain(env, |req| Ok(sso_answer(req)));
+        errors.push(chain.resolve(None, Some("us-east-1")).await.unwrap_err());
+        assert!(urls.lock().unwrap().is_empty());
+    }
+    let request = AwsHttpRequest {
+        method: "GET".to_owned(),
+        url: INVALID.to_owned(),
+        headers: BTreeMap::new(),
+        body: Vec::new(),
+        timeout_ms: 1_000,
+    };
+    let transport = ReqwestAwsTransport::new().unwrap();
+    errors.push(transport.send(request).await.unwrap_err());
+
+    for error in errors {
+        assert!(!error.to_string().contains("hunter2"), "{error}");
     }
 }
