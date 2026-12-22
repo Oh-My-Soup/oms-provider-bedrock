@@ -40,10 +40,10 @@ use crate::error::BedrockError;
 pub const AWS4_ALGORITHM: &str = "AWS4-HMAC-SHA256";
 /// AWS Signature V4 credential scope terminator.
 pub const AWS4_REQUEST_TERMINATOR: &str = "aws4_request";
-/// AWS service name for Amazon Bedrock Runtime SigV4 signing.
+/// AWS service name for Amazon Bedrock Runtime `SigV4` signing.
 pub const BEDROCK_SERVICE_NAME: &str = "bedrock";
 
-/// Headers generated and owned exclusively by SigV4. Caller copies MUST be stripped
+/// Headers generated and owned exclusively by `SigV4`. Caller copies MUST be stripped
 /// before signing so the signed values always match the wire headers.
 pub const SIGNER_OWNED_HEADERS: &[&str] = &[
     "host",
@@ -56,7 +56,7 @@ pub const SIGNER_OWNED_HEADERS: &[&str] = &[
 pub const BEDROCK_RESERVED_HEADERS: &[&str] =
     &["content-type", "accept", "authorization", "content-length"];
 
-/// Headers excluded from SigV4 canonical headers (matches `@smithy/signature-v4`
+/// Headers excluded from `SigV4` canonical headers (matches `@smithy/signature-v4`
 /// and upstream `aws-sigv4.ts`).
 pub const UNSIGNABLE_HEADERS: &[&str] = &[
     "authorization",
@@ -76,7 +76,7 @@ pub const UNSIGNABLE_HEADERS: &[&str] = &[
     "x-amzn-trace-id",
 ];
 
-/// Returns `true` if `name` (case-insensitive) is owned by the SigV4 signer.
+/// Returns `true` if `name` (case-insensitive) is owned by the `SigV4` signer.
 pub fn is_signer_owned_header(name: &str) -> bool {
     let lower = name.trim().to_ascii_lowercase();
     SIGNER_OWNED_HEADERS.contains(&lower.as_str())
@@ -88,7 +88,7 @@ pub fn is_bedrock_reserved_header(name: &str) -> bool {
     BEDROCK_RESERVED_HEADERS.contains(&lower.as_str())
 }
 
-/// Returns `true` if `name` (already lowercased) is excluded from SigV4 signature calculation.
+/// Returns `true` if `name` (already lowercased) is excluded from `SigV4` signature calculation.
 pub fn is_unsignable_header(lower_name: &str) -> bool {
     UNSIGNABLE_HEADERS.contains(&lower_name)
         || lower_name.starts_with("proxy-")
@@ -121,6 +121,10 @@ pub fn sha256_hex(data: &[u8]) -> String {
 }
 
 /// Compute raw 32-byte HMAC-SHA256(key, data).
+#[expect(
+    clippy::expect_used,
+    reason = "HMAC-SHA256 accepts keys of any length, so `new_from_slice` cannot fail"
+)]
 pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
     type HmacSha256 = Hmac<Sha256>;
     // HMAC-SHA256 accepts keys of any length; `new_from_slice` is infallible.
@@ -132,7 +136,7 @@ pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
     out
 }
 
-/// Derive the AWS SigV4 signing key via the HMAC-SHA256 chain:
+/// Derive the AWS `SigV4` signing key via the HMAC-SHA256 chain:
 /// `AWS4<secret> -> short_date -> region -> service -> aws4_request`.
 pub fn derive_signing_key(
     secret_access_key: &str,
@@ -151,6 +155,11 @@ pub fn derive_signing_key(
 
 /// Format Unix epoch seconds into AWS `(long_date, short_date)`:
 /// `("YYYYMMDDTHHMMSSZ", "YYYYMMDD")` in pure Rust UTC calendar math.
+#[expect(
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    reason = "days <= u64::MAX / 86_400 fits i64; doe is in 0..=146_096 and yoe in 0..=399"
+)]
 pub fn format_amz_date(unix_secs: u64) -> (String, String) {
     let days = (unix_secs / 86_400) as i64;
     let secs_of_day = unix_secs % 86_400;
@@ -177,6 +186,10 @@ pub fn format_amz_date(unix_secs: u64) -> (String, String) {
 
 /// RFC 3986 percent-encoding: leaves unreserved ASCII `[A-Za-z0-9._~-]` literal and
 /// percent-encodes every other byte as uppercase `%XX`.
+#[expect(
+    clippy::indexing_slicing,
+    reason = "both nibbles are below 16, the length of `HEX`"
+)]
 pub fn encode_rfc3986(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for byte in input.bytes() {
@@ -196,43 +209,43 @@ pub fn encode_rfc3986(input: &str) -> String {
 }
 
 fn percent_decode_component(raw: &str) -> Result<String, BedrockError> {
-    let bytes = raw.as_bytes();
-    let mut decoded = Vec::with_capacity(bytes.len());
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 2 >= bytes.len() {
+    let mut rest = raw.as_bytes();
+    let mut decoded = Vec::with_capacity(rest.len());
+    while let Some((&byte, tail)) = rest.split_first() {
+        if byte == b'%' {
+            let [high_digit, low_digit, remainder @ ..] = tail else {
                 return Err(BedrockError::SigV4(format!(
                     "truncated percent-encoding in query component `{raw}`"
                 )));
-            }
-            let hi = hex_nibble(bytes[i + 1]).ok_or_else(|| {
+            };
+            let hi = hex_nibble(*high_digit).ok_or_else(|| {
                 BedrockError::SigV4(format!("invalid hex digit in percent-encoding of `{raw}`"))
             })?;
-            let lo = hex_nibble(bytes[i + 2]).ok_or_else(|| {
+            let lo = hex_nibble(*low_digit).ok_or_else(|| {
                 BedrockError::SigV4(format!("invalid hex digit in percent-encoding of `{raw}`"))
             })?;
             decoded.push((hi << 4) | lo);
-            i += 3;
+            rest = remainder;
         } else {
-            decoded.push(bytes[i]);
-            i += 1;
+            decoded.push(byte);
+            rest = tail;
         }
     }
-    String::from_utf8(decoded)
-        .map_err(|e| BedrockError::SigV4(format!("invalid UTF-8 after percent-decoding: {e}")))
+    String::from_utf8(decoded).map_err(|error| {
+        BedrockError::SigV4(format!("invalid UTF-8 after percent-decoding: {error}"))
+    })
 }
 
-const fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
+const fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
         _ => None,
     }
 }
 
-/// Canonicalize a request URI path per AWS SigV4: each `/`-delimited segment is
+/// Canonicalize a request URI path per AWS `SigV4`: each `/`-delimited segment is
 /// RFC 3986 percent-encoded while `/` separators stay literal.
 pub fn canonical_uri(path: &str) -> String {
     if path.is_empty() {
@@ -256,24 +269,21 @@ pub fn canonical_uri(path: &str) -> String {
         .join("/")
 }
 
-/// Canonicalize a query string (without leading `?`) per AWS SigV4:
+/// Canonicalize a query string (without leading `?`) per AWS `SigV4`:
 /// decode each raw parameter, RFC 3986 re-encode, then sort by `(encoded_name, encoded_value)`.
 pub fn canonical_query(query: Option<&str>) -> Result<String, BedrockError> {
-    let Some(q) = query else {
+    let Some(query_text) = query else {
         return Ok(String::new());
     };
-    if q.is_empty() {
+    if query_text.is_empty() {
         return Ok(String::new());
     }
     let mut pairs: Vec<(String, String)> = Vec::new();
-    for part in q.split('&') {
+    for part in query_text.split('&') {
         if part.is_empty() {
             continue;
         }
-        let (raw_k, raw_v) = match part.split_once('=') {
-            Some((k, v)) => (k, v),
-            None => (part, ""),
-        };
+        let (raw_k, raw_v) = part.split_once('=').unwrap_or((part, ""));
         let dec_k = percent_decode_component(raw_k)?;
         let dec_v = percent_decode_component(raw_v)?;
         pairs.push((encode_rfc3986(&dec_k), encode_rfc3986(&dec_v)));
@@ -281,7 +291,7 @@ pub fn canonical_query(query: Option<&str>) -> Result<String, BedrockError> {
     pairs.sort();
     Ok(pairs
         .into_iter()
-        .map(|(k, v)| format!("{k}={v}"))
+        .map(|(name, value)| format!("{name}={value}"))
         .collect::<Vec<_>>()
         .join("&"))
 }
@@ -303,7 +313,7 @@ fn normalize_header_value(raw: &str) -> String {
     out
 }
 
-/// AWS SigV4 credentials held strictly inside [`ScopedAwsCredentialBroker`] (NEVER in
+/// AWS `SigV4` credentials held strictly inside [`ScopedAwsCredentialBroker`] (NEVER in
 /// [`crate::BedrockConfig`]). Implements redacted [`fmt::Debug`].
 #[derive(Clone, PartialEq, Eq)]
 pub struct AwsCredentials {
@@ -336,7 +346,7 @@ impl fmt::Debug for AwsCredentials {
     }
 }
 
-/// Parameters for a single AWS SigV4 signing computation.
+/// Parameters for a single AWS `SigV4` signing computation.
 #[derive(Debug, Clone)]
 pub struct SigV4SignRequest {
     pub method: String,
@@ -392,7 +402,7 @@ impl SigV4SignRequest {
     }
 }
 
-/// Output of AWS SigV4 signing.
+/// Output of AWS `SigV4` signing.
 #[derive(Clone, PartialEq, Eq)]
 pub struct SigV4SignedHeaders {
     pub host: String,
@@ -418,7 +428,7 @@ impl fmt::Debug for SigV4SignedHeaders {
             )
             .field("signed_headers", &self.signed_headers)
             .field("signature", &self.signature)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -456,13 +466,13 @@ pub fn sign_request(
     let payload_hash = sha256_hex(&params.body);
 
     let mut signed_map: BTreeMap<String, String> = BTreeMap::new();
-    for (k, v) in &params.headers {
-        let lk = k.trim().to_ascii_lowercase();
+    for (name, value) in &params.headers {
+        let lk = name.trim().to_ascii_lowercase();
         if lk.is_empty() || is_unsignable_header(&lk) || SIGNER_OWNED_HEADERS.contains(&lk.as_str())
         {
             continue;
         }
-        signed_map.insert(lk, normalize_header_value(v));
+        signed_map.insert(lk, normalize_header_value(value));
     }
 
     // Signer-owned headers always win unconditionally.
@@ -554,7 +564,7 @@ pub struct AwsSignedHttpRequest {
     pub capability_epoch: CapabilityEpoch,
 }
 
-/// Host security broker that signs outbound AWS requests with SigV4 at the
+/// Host security broker that signs outbound AWS requests with `SigV4` at the
 /// transport boundary so raw AWS secret keys never cross into provider modules.
 #[async_trait]
 pub trait AwsSigningBroker: Send + Sync {
@@ -573,6 +583,10 @@ pub trait AwsSigningBroker: Send + Sync {
         let resp = self.sign_and_execute(req).await?;
         let (tx, rx) = tokio::sync::mpsc::channel(1);
         if !resp.body.is_empty() {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "`rx` is still held here, so the send cannot fail"
+            )]
             let _ = tx.send(Ok(resp.body)).await;
         }
         Ok(HttpBrokerStreamResponse {
@@ -593,100 +607,87 @@ pub trait AwsSigningBroker: Send + Sync {
 }
 
 /// Scrub AWS access keys (`AKIA*`/`ASIA*`/`ABIA*`/`ACCA*`), `Bearer` tokens,
-/// SigV4 `Credential=`/`Signature=` clauses, and `x-amz-security-token` header
+/// `SigV4` `Credential=`/`Signature=` clauses, and `x-amz-security-token` header
 /// values from error excerpts or diagnostic strings.
 pub fn scrub_aws_secrets_in_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    let bytes = text.as_bytes();
-    let mut i = 0usize;
+    let mut rest = text;
 
-    while i < bytes.len() {
-        let rest = &text[i..];
-
+    while let Some(ch) = rest.chars().next() {
         // 1. AWS Access Key IDs (20-char prefix AKIA/ASIA/ABIA/ACCA followed by 16 upper alnum).
-        if rest.len() >= 20
-            && (rest.starts_with("AKIA")
-                || rest.starts_with("ASIA")
-                || rest.starts_with("ABIA")
-                || rest.starts_with("ACCA"))
-            && rest.as_bytes()[4..20]
-                .iter()
-                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
-        {
-            out.push_str("[REDACTED_AWS_KEY]");
-            i += 20;
-            continue;
+        if let Some((key, tail)) = rest.split_at_checked(20) {
+            if (key.starts_with("AKIA")
+                || key.starts_with("ASIA")
+                || key.starts_with("ABIA")
+                || key.starts_with("ACCA"))
+                && key
+                    .bytes()
+                    .skip(4)
+                    .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
+            {
+                out.push_str("[REDACTED_AWS_KEY]");
+                rest = tail;
+                continue;
+            }
         }
 
         // 2. Bearer <token> (case-insensitive prefix)
-        if rest.len() >= 7 && rest[..7].eq_ignore_ascii_case("bearer ") {
-            out.push_str(&rest[..7]);
+        if let Some((prefix, tail)) = split_prefix_ignore_ascii_case(rest, "bearer ") {
+            out.push_str(prefix);
             out.push_str("[REDACTED]");
-            i += 7;
-            while i < bytes.len()
-                && !bytes[i].is_ascii_whitespace()
-                && !matches!(bytes[i], b'"' | b'\'' | b',' | b'}' | b')')
-            {
-                i += 1;
-            }
+            rest = tail.trim_start_matches(|next: char| {
+                !(next.is_ascii_whitespace() || matches!(next, '"' | '\'' | ',' | '}' | ')'))
+            });
             continue;
         }
 
         // 3. SigV4 Signature=<hex>
-        if rest.len() >= 10 && rest[..10].eq_ignore_ascii_case("signature=") {
-            out.push_str(&rest[..10]);
+        if let Some((prefix, tail)) = split_prefix_ignore_ascii_case(rest, "signature=") {
+            out.push_str(prefix);
             out.push_str("[REDACTED]");
-            i += 10;
-            while i < bytes.len() && bytes[i].is_ascii_hexdigit() {
-                i += 1;
-            }
+            rest = tail.trim_start_matches(|next: char| next.is_ascii_hexdigit());
             continue;
         }
 
         // 4. SigV4 Credential=<akid>/...
-        if rest.len() >= 11 && rest[..11].eq_ignore_ascii_case("credential=") {
-            out.push_str(&rest[..11]);
+        if let Some((prefix, tail)) = split_prefix_ignore_ascii_case(rest, "credential=") {
+            out.push_str(prefix);
             out.push_str("[REDACTED]");
-            i += 11;
-            while i < bytes.len()
-                && bytes[i] != b'/'
-                && !bytes[i].is_ascii_whitespace()
-                && !matches!(bytes[i], b',' | b'"' | b'\'')
-            {
-                i += 1;
-            }
+            rest = tail.trim_start_matches(|next: char| {
+                !(next == '/' || next.is_ascii_whitespace() || matches!(next, ',' | '"' | '\''))
+            });
             continue;
         }
 
         // 5. x-amz-security-token: <val> or x-amz-security-token=<val>
-        if rest.len() >= 20 && rest[..20].eq_ignore_ascii_case("x-amz-security-token") {
-            let after = &rest[20..];
-            if let Some(sep) = after.chars().next() {
-                if sep == ':' || sep == '=' {
-                    out.push_str(&rest[..21]);
-                    i += 21;
-                    while i < bytes.len() && bytes[i] == b' ' {
-                        out.push(' ');
-                        i += 1;
-                    }
+        if let Some((name, after)) = split_prefix_ignore_ascii_case(rest, "x-amz-security-token") {
+            if let Some((sep, value)) = after.split_at_checked(1) {
+                if sep == ":" || sep == "=" {
+                    out.push_str(name);
+                    out.push_str(sep);
+                    let unpadded = value.trim_start_matches(' ');
+                    out.extend(value.chars().take_while(|next| *next == ' '));
                     out.push_str("[REDACTED]");
-                    while i < bytes.len()
-                        && !bytes[i].is_ascii_whitespace()
-                        && !matches!(bytes[i], b'"' | b'\'' | b',' | b'&' | b'}')
-                    {
-                        i += 1;
-                    }
+                    rest = unpadded.trim_start_matches(|next: char| {
+                        !(next.is_ascii_whitespace()
+                            || matches!(next, '"' | '\'' | ',' | '&' | '}'))
+                    });
                     continue;
                 }
             }
         }
 
-        let ch = rest.chars().next().unwrap();
         out.push(ch);
-        i += ch.len_utf8();
+        rest = rest.split_at(ch.len_utf8()).1;
     }
 
     out
+}
+
+/// Split `text` after `prefix.len()` bytes when those bytes equal `prefix` ignoring ASCII case.
+fn split_prefix_ignore_ascii_case<'a>(text: &'a str, prefix: &str) -> Option<(&'a str, &'a str)> {
+    text.split_at_checked(prefix.len())
+        .filter(|(head, _)| head.eq_ignore_ascii_case(prefix))
 }
 
 /// Scoped AWS credential entry registered inside [`ScopedAwsCredentialBroker`].
@@ -704,6 +705,10 @@ pub struct AwsBrokerSecretEntry {
 
 impl AwsBrokerSecretEntry {
     /// Construct and validate a scoped AWS credential entry.
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "public signature that callers build against"
+    )]
     pub fn new(
         handle: SecretHandleId,
         credentials: AwsCredentials,
@@ -781,7 +786,7 @@ fn wire_host_header(url: &Url) -> Result<String, SdkError> {
     }
 }
 
-/// Scoped AWS SigV4 Credential Broker holding AWS secrets strictly behind opaque
+/// Scoped AWS `SigV4` Credential Broker holding AWS secrets strictly behind opaque
 /// [`SecretHandleId`]s with redacted [`fmt::Debug`], enforcing live epoch fencing,
 /// origin/path allow-lists, and [`RedirectPolicy`] via an underlying [`HttpCredentialBroker`].
 pub struct ScopedAwsCredentialBroker {
@@ -792,11 +797,11 @@ pub struct ScopedAwsCredentialBroker {
 
 impl fmt::Debug for ScopedAwsCredentialBroker {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let count = self.secrets.read().map(|g| g.len()).unwrap_or_default();
+        let count = self.secrets.read().map_or_default(|guard| guard.len());
         f.debug_struct("ScopedAwsCredentialBroker")
             .field("epochs", &self.epochs)
             .field("registered_aws_handles", &count)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -822,7 +827,7 @@ impl ScopedAwsCredentialBroker {
         let mut guard = self
             .secrets
             .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.insert(entry.handle.clone(), entry);
         Ok(())
     }
@@ -832,7 +837,7 @@ impl ScopedAwsCredentialBroker {
         let mut guard = self
             .secrets
             .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.remove(handle).is_some()
     }
 
@@ -846,7 +851,7 @@ impl ScopedAwsCredentialBroker {
         let guard = self
             .secrets
             .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut protected = Vec::new();
         for entry in guard.values() {
             if !entry.credentials.secret_access_key.is_empty() {
@@ -879,7 +884,7 @@ impl ScopedAwsCredentialBroker {
         let guard = self
             .secrets
             .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.get(handle).cloned()
     }
 
@@ -906,9 +911,7 @@ impl ScopedAwsCredentialBroker {
         })?;
 
         let origin_allowed = entry.allowed_origins.iter().any(|allowed| {
-            parse_canonical_origin(allowed)
-                .map(|c| c == origin)
-                .unwrap_or(false)
+            parse_canonical_origin(allowed).is_ok_and(|canonical| canonical == origin)
         });
         if !origin_allowed {
             return Err(SdkError::CapabilityDenied(format!(
@@ -959,7 +962,7 @@ impl ScopedAwsCredentialBroker {
         .with_headers(sign_headers.clone());
 
         let signed = sign_request(&sign_params, &entry.credentials)
-            .map_err(|e| SdkError::Internal(self.scrub_diagnostic(&e.to_string())))?;
+            .map_err(|error| SdkError::Internal(self.scrub_diagnostic(&error.to_string())))?;
 
         // 6. Attach SigV4 headers (omitting `host`, which the HTTP transport derives from URL).
         let mut wire_headers = sign_headers;
@@ -991,10 +994,14 @@ impl ScopedAwsCredentialBroker {
 
     fn scrub_sdk_error(&self, err: SdkError) -> SdkError {
         match err {
-            SdkError::CapabilityDenied(m) => SdkError::CapabilityDenied(self.scrub_diagnostic(&m)),
-            SdkError::StaleEpoch(m) => SdkError::StaleEpoch(self.scrub_diagnostic(&m)),
-            SdkError::InvalidArgument(m) => SdkError::InvalidArgument(self.scrub_diagnostic(&m)),
-            SdkError::Internal(m) => SdkError::Internal(self.scrub_diagnostic(&m)),
+            SdkError::CapabilityDenied(message) => {
+                SdkError::CapabilityDenied(self.scrub_diagnostic(&message))
+            }
+            SdkError::StaleEpoch(message) => SdkError::StaleEpoch(self.scrub_diagnostic(&message)),
+            SdkError::InvalidArgument(message) => {
+                SdkError::InvalidArgument(self.scrub_diagnostic(&message))
+            }
+            SdkError::Internal(message) => SdkError::Internal(self.scrub_diagnostic(&message)),
             other => other,
         }
     }

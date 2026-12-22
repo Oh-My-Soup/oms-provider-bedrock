@@ -1,9 +1,9 @@
 //! [`BedrockConverseProvider`] implementing [`oms_sdk::Provider`] (OMS v2 Slot 1)
-//! over brokered AWS SigV4 ([`AwsSigningBroker`]) or brokered Bedrock Bearer Token
+//! over brokered AWS `SigV4` ([`AwsSigningBroker`]) or brokered Bedrock Bearer Token
 //! ([`HttpCredentialBroker`]) transport (RFC-0001 v5 §4.3, §4.4 Slot 1, R9–R11, R19, B4, B5).
 //!
 //! Runtime resilience features:
-//! - Automatic single credential cache invalidation + retry on HTTP 401/403 in dynamic SigV4 mode
+//! - Automatic single credential cache invalidation + retry on HTTP 401/403 in dynamic `SigV4` mode
 //! - Automatic single prefix-binding recovery retry on HTTP 400 thinking-block mismatch
 //!   (stripping `reasoningContent` unless `BedrockPrefixMismatchBehavior::Error`)
 //! - Optional pre-delta transient retries (`408/424/429/500/502/503/504`, retryable in-stream
@@ -66,7 +66,7 @@ pub struct BedrockConverseProvider {
 }
 
 impl BedrockConverseProvider {
-    /// Construct a [`BedrockConverseProvider`] authenticated via brokered AWS SigV4.
+    /// Construct a [`BedrockConverseProvider`] authenticated via brokered AWS `SigV4`.
     pub fn new_with_sigv4(
         config: BedrockConfig,
         aws_broker: Arc<dyn AwsSigningBroker>,
@@ -151,7 +151,7 @@ impl BedrockConverseProvider {
         &self.replay_store
     }
 
-    /// Build the brokered [`AwsSignedHttpRequest`] for SigV4 mode.
+    /// Build the brokered [`AwsSignedHttpRequest`] for `SigV4` mode.
     pub fn build_sigv4_request(
         &self,
         encoded: &EncodedConverseRequest,
@@ -249,7 +249,7 @@ impl BedrockConverseProvider {
                 let host_calls: Vec<_> = msg
                     .content
                     .iter()
-                    .filter_map(|b| match b {
+                    .filter_map(|block| match block {
                         ContentBlock::ToolCall(spec)
                             if spec.execution_owner == ExecutionOwner::Host =>
                         {
@@ -307,10 +307,13 @@ impl BedrockConverseProvider {
                 break;
             }
         }
-        if let Some(end_idx) = leading_sys_end {
+        if let (Some(first), Some(last)) = (
+            messages.first(),
+            leading_sys_end.and_then(|end_idx| messages.get(end_idx)),
+        ) {
             protected_spans.push(SpanRange {
-                start_entry: messages[0].entry_id,
-                end_entry: messages[end_idx].entry_id,
+                start_entry: first.entry_id,
+                end_entry: last.entry_id,
             });
         }
 
@@ -318,7 +321,7 @@ impl BedrockConverseProvider {
         let entry_to_index: HashMap<u64, usize> = messages
             .iter()
             .enumerate()
-            .map(|(i, m)| (m.entry_id, i))
+            .map(|(index, message)| (message.entry_id, index))
             .collect();
         for att in &plan.replay_attachments {
             if att.owner.as_str() == PROVIDER_MODULE_ID
@@ -463,7 +466,7 @@ impl BedrockConverseProvider {
                         if remaining == 0 {
                             break;
                         }
-                        err_body.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+                        err_body.extend(chunk.iter().take(remaining).copied());
                     }
                 }
                 let (provider_code, raw_excerpt) = parse_http_error_excerpt(&err_body);
@@ -501,7 +504,7 @@ impl BedrockConverseProvider {
                         strip_reasoning_content_from_body(&encoded.body);
                     if removed_any {
                         encoded.body_bytes = serde_json::to_vec(&stripped_body)
-                            .map_err(|e| BedrockError::Json(e.to_string()))?;
+                            .map_err(|error| BedrockError::Json(error.to_string()))?;
                         encoded.body = stripped_body;
                         prefix_binding_retried = true;
                         continue;
@@ -567,7 +570,6 @@ impl BedrockConverseProvider {
                     if delay > 0 {
                         tokio::time::sleep(Duration::from_millis(delay)).await;
                     }
-                    continue;
                 }
                 Err(err) => return Err(err),
             }
@@ -655,15 +657,19 @@ fn parse_http_error_excerpt(body: &[u8]) -> (Option<String>, String) {
     (None, truncate_utf8(text.trim(), 512))
 }
 
-fn truncate_utf8(s: &str, max_bytes: usize) -> String {
-    if s.len() <= max_bytes {
-        return s.to_owned();
+fn truncate_utf8(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
     }
     let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
+    while end > 0 && !text.is_char_boundary(end) {
         end -= 1;
     }
-    let mut out = s[..end].to_owned();
+    #[expect(
+        clippy::string_slice,
+        reason = "`end` is below `text.len()` and was walked back to a char boundary"
+    )]
+    let mut out = text[..end].to_owned();
     out.push_str("...");
     out
 }

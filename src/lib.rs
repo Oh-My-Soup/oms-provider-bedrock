@@ -3,18 +3,18 @@
 //!
 //! # Key Guarantees
 //! - `#![forbid(unsafe_code)]`, zero AWS SDK dependencies
-//! - **Full 5-Tier AWS Credential Chain & Brokered SigV4 Isolation (`profile.rs`, `credentials.rs`,
+//! - **Full 5-Tier AWS Credential Chain & Brokered `SigV4` Isolation (`profile.rs`, `credentials.rs`,
 //!   `sigv4.rs`, `R19`, `B5`)**:
 //!   Resolves static env, Web Identity / EKS IRSA (STS `AssumeRoleWithWebIdentity`), shared
 //!   `~/.aws/{credentials,config}` profiles (static + 5m file-session TTL, AWS SSO + OIDC
 //!   `refresh_token` atomic write-back, cycle-guarded `role_arn` STS `AssumeRole`, gated
-//!   `credential_process`), ECS container credentials, and EC2 IMDSv2 behind opaque
+//!   `credential_process`), ECS container credentials, and EC2 `IMDSv2` behind opaque
 //!   [`oms_contracts::SecretHandleId`]s with redacted `Debug`, single-flight coalescing,
 //!   401/403 refresh, and [`oms_contracts::RedirectPolicy::DenyAll`].
 //! - **Geo-Aware Inference Profile Routing, Capabilities & Live Discovery (`profiles.rs`, `discovery.rs`)**:
 //!   Resolves ARN-embedded & cross-region (`us.`, `us-gov.`, `eu.`, `apac.`, `au.`, `jp.`, `global.`)
-//!   regions, configures per-model capabilities (Claude 4.7/4.6/4.x/3.7, OpenAI GPT-5, Amazon Ergo,
-//!   Amazon Nova, DeepSeek), and discovers live foundation models & inference profiles via the
+//!   regions, configures per-model capabilities (Claude 4.7/4.6/4.x/3.7, `OpenAI` GPT-5, Amazon Ergo,
+//!   Amazon Nova, `DeepSeek`), and discovers live foundation models & inference profiles via the
 //!   Bedrock control plane.
 //! - **Pure-Rust Binary `application/vnd.amazon.eventstream` Codec (`eventstream.rs`)**:
 //!   Validates IEEE CRC-32 over BOTH prelude and full message fail-closed, enforces

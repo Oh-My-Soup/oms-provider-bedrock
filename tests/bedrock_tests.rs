@@ -2,6 +2,7 @@
 //! (RFC-0001 v5 §4.3, §4.4 Slot 1, R9–R11, R19, B4, B5).
 
 #![forbid(unsafe_code)]
+#![allow(clippy::let_underscore_must_use, reason = "test code")]
 
 use std::{
     collections::BTreeMap,
@@ -75,9 +76,9 @@ async fn read_http_request(stream: &mut TcpStream) -> CapturedHttpRequest {
     let mut content_length = 0usize;
 
     for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            let key = k.trim().to_ascii_lowercase();
-            let val = v.trim().to_owned();
+        if let Some((name, value)) = line.split_once(':') {
+            let key = name.trim().to_ascii_lowercase();
+            let val = value.trim().to_owned();
             if key == "content-length" {
                 content_length = val.parse::<usize>().unwrap_or(0);
             }
@@ -378,72 +379,76 @@ fn test_2_binary_eventstream_chunk_splits_typed_headers_and_crc_corruption() {
     // 1-byte and 7-byte incremental chunk splits MUST decode identically!
     for split_size in [1usize, 7usize] {
         let mut decoder = EventStreamDecoder::new();
-        let mut decoded = Vec::new();
+        let mut events = Vec::new();
         for chunk in combined.chunks(split_size) {
-            decoded.extend(decoder.push(chunk).unwrap());
+            events.extend(decoder.push(chunk).unwrap());
         }
         decoder.finish().unwrap();
-        assert_eq!(decoded.len(), 2);
+        assert_eq!(events.len(), 2);
         assert_eq!(
-            decoded[0].headers.get("h_bool_t"),
+            events[0].headers.get("h_bool_t"),
             Some(&EventStreamHeaderValue::Bool(true))
         );
         assert_eq!(
-            decoded[0].headers.get("h_bool_f"),
+            events[0].headers.get("h_bool_f"),
             Some(&EventStreamHeaderValue::Bool(false))
         );
         assert_eq!(
-            decoded[0].headers.get("h_byte"),
+            events[0].headers.get("h_byte"),
             Some(&EventStreamHeaderValue::Byte(-42))
         );
         assert_eq!(
-            decoded[0].headers.get("h_short"),
+            events[0].headers.get("h_short"),
             Some(&EventStreamHeaderValue::Short(-12_345))
         );
         assert_eq!(
-            decoded[0].headers.get("h_int"),
+            events[0].headers.get("h_int"),
             Some(&EventStreamHeaderValue::Int(123_456_789))
         );
         assert_eq!(
-            decoded[0].headers.get("h_long"),
+            events[0].headers.get("h_long"),
             Some(&EventStreamHeaderValue::Long(-9_000_000_000_123))
         );
         assert_eq!(
-            decoded[0].headers.get("h_bytes"),
+            events[0].headers.get("h_bytes"),
             Some(&EventStreamHeaderValue::Bytes(vec![0xDE, 0xAD, 0xBE, 0xEF]))
         );
-        assert_eq!(decoded[0].event_type(), Some("customEvent"));
+        assert_eq!(events[0].event_type(), Some("customEvent"));
         assert_eq!(
-            decoded[0].headers.get("h_ts"),
+            events[0].headers.get("h_ts"),
             Some(&EventStreamHeaderValue::Timestamp(1_750_000_000_123))
         );
         assert_eq!(
-            decoded[0]
+            events[0]
                 .headers
                 .get("h_uuid")
                 .map(EventStreamHeaderValue::to_display_string)
                 .as_deref(),
             Some("12345678-9abc-def0-1122-334455667788")
         );
-        assert_eq!(decoded[0].payload, br#"{"ok":true}"#);
-        assert_eq!(decoded[1].event_type(), Some("contentBlockDelta"));
+        assert_eq!(events[0].payload, br#"{"ok":true}"#);
+        assert_eq!(events[1].event_type(), Some("contentBlockDelta"));
     }
 
     // Prelude CRC-32 corruption rejected fail-closed
     let mut bad_prelude = frame1.clone();
     bad_prelude[9] ^= 0xFF;
     let err = decode_eventstream_frame(&bad_prelude).unwrap_err();
-    assert!(matches!(err, BedrockError::EventStreamFrame(ref m) if m.contains("prelude CRC")));
+    assert!(
+        matches!(err, BedrockError::EventStreamFrame(ref message) if message.contains("prelude CRC"))
+    );
 
     // Message CRC-32 corruption rejected fail-closed
     let mut bad_msg = frame1.clone();
     let last = bad_msg.len() - 1;
     bad_msg[last] ^= 0xFF;
     let err = decode_eventstream_frame(&bad_msg).unwrap_err();
-    assert!(matches!(err, BedrockError::EventStreamFrame(ref m) if m.contains("message CRC")));
+    assert!(
+        matches!(err, BedrockError::EventStreamFrame(ref message) if message.contains("message CRC"))
+    );
 
     // Oversized frame length (> 16 MiB) rejected on prelude BEFORE allocating!
-    let oversized_total = (MAX_EVENTSTREAM_FRAME_BYTES as u32) + 1;
+    let oversized_total = u32::try_from(MAX_EVENTSTREAM_FRAME_BYTES).unwrap() + 1;
     let mut oversized_prelude = [0u8; 12];
     oversized_prelude[0..4].copy_from_slice(&oversized_total.to_be_bytes());
     oversized_prelude[4..8].copy_from_slice(&0u32.to_be_bytes());
@@ -451,13 +456,17 @@ fn test_2_binary_eventstream_chunk_splits_typed_headers_and_crc_corruption() {
     oversized_prelude[8..12].copy_from_slice(&pcrc.to_be_bytes());
     let mut dec = EventStreamDecoder::new();
     let err = dec.push(&oversized_prelude).unwrap_err();
-    assert!(matches!(err, BedrockError::EventStreamFrame(ref m) if m.contains("exceeds maximum")));
+    assert!(
+        matches!(err, BedrockError::EventStreamFrame(ref message) if message.contains("exceeds maximum"))
+    );
 
     // Truncated trailing bytes rejected on finish()
     let mut trunc_dec = EventStreamDecoder::new();
     trunc_dec.push(&frame2[..15]).unwrap();
     let err = trunc_dec.finish().unwrap_err();
-    assert!(matches!(err, BedrockError::EventStreamFrame(ref m) if m.contains("truncated")));
+    assert!(
+        matches!(err, BedrockError::EventStreamFrame(ref message) if message.contains("truncated"))
+    );
 }
 
 // ============================================================================
@@ -653,7 +662,7 @@ async fn test_3_live_tokio_converse_stream_sigv4_reasoning_replay_and_tool_turn2
         res1.tool_calls[0]
             .provider_call_id
             .as_ref()
-            .map(|id| id.as_str()),
+            .map(oms_contracts::ProviderCallId::as_str),
         Some("tooluse_bdrk_01")
     );
     assert_eq!(
@@ -665,14 +674,14 @@ async fn test_3_live_tokio_converse_stream_sigv4_reasoning_replay_and_tool_turn2
     let signed_att = res1
         .replay_attachments
         .iter()
-        .find(|a| a.replay_mode == ReplayMode::SignedBlock)
+        .find(|attachment| attachment.replay_mode == ReplayMode::SignedBlock)
         .expect("Turn 1 must emit SignedBlock ReplayAttachment");
     assert_eq!(signed_att.owner.as_str(), PROVIDER_MODULE_ID);
     assert!(events1
         .iter()
-        .any(|e| matches!(e, ProviderEvent::ReasoningDelta { delta } if delta == "Inspecting file path. ")));
+        .any(|event| matches!(event, ProviderEvent::ReasoningDelta { delta } if delta == "Inspecting file path. ")));
     assert!(events1.iter().any(
-        |e| matches!(e, ProviderEvent::TextDelta { delta } if delta == "Reading Cargo.toml now.")
+        |event| matches!(event, ProviderEvent::TextDelta { delta } if delta == "Reading Cargo.toml now.")
     ));
 
     // Execute Turn 2 replaying Turn 1 assistant content + ReplayAttachment + ToolResult!
@@ -925,7 +934,10 @@ async fn test_4_bearer_token_redacted_reasoning_and_projection_constraints() {
     let constraints = Provider::projection_constraints(&provider, &plan2)
         .await
         .unwrap();
-    assert!(!constraints.protected_spans.is_empty());
+    assert_ne!(
+        constraints.protected_spans,
+        [] as [oms_contracts::SpanRange; 0]
+    );
 
     let (tx2, _rx2) = mpsc::channel(32);
     let _r2 = provider.stream_turn_typed(plan2, tx2).await.unwrap();
@@ -1228,8 +1240,8 @@ async fn test_6_b4_duplicate_and_empty_tool_use_id_rejected_fail_closed() {
         }
         other => panic!("expected MalformedNativeCorrelation(DuplicateToolUseId), got {other:?}"),
     }
-    assert!(!ev_dup.iter().any(|e| matches!(
-        e,
+    assert!(!ev_dup.iter().any(|event| matches!(
+        event,
         ProviderEvent::ToolCallProposed(_) | ProviderEvent::Completed(_)
     )));
 
@@ -1247,8 +1259,8 @@ async fn test_6_b4_duplicate_and_empty_tool_use_id_rejected_fail_closed() {
             ..
         }
     ));
-    assert!(!ev_empty.iter().any(|e| matches!(
-        e,
+    assert!(!ev_empty.iter().any(|event| matches!(
+        event,
         ProviderEvent::ToolCallProposed(_) | ProviderEvent::Completed(_)
     )));
 
@@ -1442,19 +1454,19 @@ fn test_8_oms_module_toml_contract_validation() {
         iface
             .negotiated_features
             .iter()
-            .any(|f| f == "streaming_eventstream")
+            .any(|feature| feature == "streaming_eventstream")
     );
     assert!(
         iface
             .negotiated_features
             .iter()
-            .any(|f| f == "aws_sigv4_brokered")
+            .any(|feature| feature == "aws_sigv4_brokered")
     );
     assert!(
         iface
             .negotiated_features
             .iter()
-            .any(|f| f == "aws_bearer_token")
+            .any(|feature| feature == "aws_bearer_token")
     );
 
     assert!(iface.capabilities.iter().any(|cap| matches!(

@@ -39,6 +39,11 @@ pub const MAX_EVENTSTREAM_FRAME_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_EVENTSTREAM_HEADERS_BYTES: usize = 128 * 1024;
 
 /// Pure-Rust IEEE 802.3 / zlib CRC-32 table (polynomial `0xEDB8_8320`).
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::indexing_slicing,
+    reason = "`i` stays below 256, the table length"
+)]
 const CRC32_TABLE: [u32; 256] = {
     let mut table = [0u32; 256];
     let mut i = 0usize;
@@ -60,10 +65,14 @@ const CRC32_TABLE: [u32; 256] = {
 };
 
 /// Compute IEEE / zlib CRC-32 (`0xEDB8_8320`) matching `@aws-crypto/crc32`.
+#[expect(
+    clippy::indexing_slicing,
+    reason = "the index is masked to 0..=255 and the table has 256 entries"
+)]
 pub fn crc32_ieee(bytes: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
-    for &b in bytes {
-        let idx = ((crc ^ u32::from(b)) & 0xFF) as usize;
+    for &byte in bytes {
+        let idx = ((crc ^ u32::from(byte)) & 0xFF) as usize;
         crc = (crc >> 8) ^ CRC32_TABLE[idx];
     }
     !crc
@@ -96,31 +105,35 @@ impl EventStreamHeaderValue {
     /// Borrow the underlying UTF-8 string if this header has wire type `String`.
     pub fn as_str(&self) -> Option<&str> {
         match self {
-            Self::String(s) => Some(s.as_str()),
+            Self::String(text) => Some(text.as_str()),
             _ => None,
         }
     }
 
     /// Surface any typed header value as a string matching upstream `aws-eventstream.ts`.
+    #[expect(
+        clippy::string_slice,
+        reason = "hex of 16 bytes is exactly 32 ASCII characters"
+    )]
     pub fn to_display_string(&self) -> String {
         match self {
-            Self::Bool(b) => b.to_string(),
-            Self::Byte(v) => v.to_string(),
-            Self::Short(v) => v.to_string(),
-            Self::Int(v) => v.to_string(),
-            Self::Long(v) => v.to_string(),
+            Self::Bool(flag) => flag.to_string(),
+            Self::Byte(value) => value.to_string(),
+            Self::Short(value) => value.to_string(),
+            Self::Int(value) => value.to_string(),
+            Self::Long(value) => value.to_string(),
             Self::Bytes(bytes) => base64::engine::general_purpose::STANDARD.encode(bytes),
-            Self::String(s) => s.clone(),
+            Self::String(text) => text.clone(),
             Self::Timestamp(ms) => ms.to_string(),
             Self::Uuid(raw) => {
-                let h = hex::encode(raw);
+                let digits = hex::encode(raw);
                 format!(
                     "{}-{}-{}-{}-{}",
-                    &h[0..8],
-                    &h[8..12],
-                    &h[12..16],
-                    &h[16..20],
-                    &h[20..32]
+                    &digits[0..8],
+                    &digits[8..12],
+                    &digits[12..16],
+                    &digits[16..20],
+                    &digits[20..32]
                 )
             }
         }
@@ -130,21 +143,21 @@ impl EventStreamHeaderValue {
         match self {
             Self::Bool(true) => out.push(0),
             Self::Bool(false) => out.push(1),
-            Self::Byte(v) => {
+            Self::Byte(value) => {
                 out.push(2);
-                out.push(*v as u8);
+                out.extend_from_slice(&value.to_be_bytes());
             }
-            Self::Short(v) => {
+            Self::Short(value) => {
                 out.push(3);
-                out.extend_from_slice(&v.to_be_bytes());
+                out.extend_from_slice(&value.to_be_bytes());
             }
-            Self::Int(v) => {
+            Self::Int(value) => {
                 out.push(4);
-                out.extend_from_slice(&v.to_be_bytes());
+                out.extend_from_slice(&value.to_be_bytes());
             }
-            Self::Long(v) => {
+            Self::Long(value) => {
                 out.push(5);
-                out.extend_from_slice(&v.to_be_bytes());
+                out.extend_from_slice(&value.to_be_bytes());
             }
             Self::Bytes(bytes) => {
                 let len = u16::try_from(bytes.len()).map_err(|_| {
@@ -157,16 +170,16 @@ impl EventStreamHeaderValue {
                 out.extend_from_slice(&len.to_be_bytes());
                 out.extend_from_slice(bytes);
             }
-            Self::String(s) => {
-                let len = u16::try_from(s.len()).map_err(|_| {
+            Self::String(text) => {
+                let len = u16::try_from(text.len()).map_err(|_| {
                     BedrockError::EventStreamFrame(format!(
                         "string header length {} exceeds u16::MAX",
-                        s.len()
+                        text.len()
                     ))
                 })?;
                 out.push(7);
                 out.extend_from_slice(&len.to_be_bytes());
-                out.extend_from_slice(s.as_bytes());
+                out.extend_from_slice(text.as_bytes());
             }
             Self::Timestamp(ms) => {
                 out.push(8);
@@ -228,13 +241,13 @@ pub fn encode_eventstream_frame<K: AsRef<str>>(
     let mut header_bytes = Vec::new();
     for (name, value) in headers {
         let name_bytes = name.as_ref().as_bytes();
-        if name_bytes.is_empty() || name_bytes.len() > usize::from(u8::MAX) {
+        let Some(name_len) = u8::try_from(name_bytes.len()).ok().filter(|len| *len > 0) else {
             return Err(BedrockError::EventStreamFrame(format!(
                 "invalid eventstream header name length: {}",
                 name_bytes.len()
             )));
-        }
-        header_bytes.push(name_bytes.len() as u8);
+        };
+        header_bytes.push(name_len);
         header_bytes.extend_from_slice(name_bytes);
         value.encode_into(&mut header_bytes)?;
     }
@@ -265,7 +278,7 @@ pub fn encode_eventstream_frame<K: AsRef<str>>(
     let mut frame = Vec::with_capacity(total_len);
     frame.extend_from_slice(&total_u32.to_be_bytes());
     frame.extend_from_slice(&headers_u32.to_be_bytes());
-    let prelude_crc = crc32_ieee(&frame[..PRELUDE_LEN]);
+    let prelude_crc = crc32_ieee(&frame);
     frame.extend_from_slice(&prelude_crc.to_be_bytes());
     frame.extend_from_slice(&header_bytes);
     frame.extend_from_slice(payload);
@@ -281,7 +294,7 @@ pub fn encode_eventstream_json_event(
     payload: &Value,
 ) -> Result<Vec<u8>, BedrockError> {
     let payload_bytes =
-        serde_json::to_vec(payload).map_err(|e| BedrockError::Json(e.to_string()))?;
+        serde_json::to_vec(payload).map_err(|error| BedrockError::Json(error.to_string()))?;
     encode_eventstream_frame(
         &[
             (
@@ -307,7 +320,7 @@ pub fn encode_eventstream_exception(
     message: &str,
 ) -> Result<Vec<u8>, BedrockError> {
     let payload_bytes = serde_json::to_vec(&serde_json::json!({ "message": message }))
-        .map_err(|e| BedrockError::Json(e.to_string()))?;
+        .map_err(|error| BedrockError::Json(error.to_string()))?;
     encode_eventstream_frame(
         &[
             (
@@ -333,21 +346,22 @@ fn validate_prelude(
     prelude: &[u8],
     max_frame_bytes: usize,
 ) -> Result<(usize, usize), BedrockError> {
-    if prelude.len() < HEADER_BLOCK_OFFSET {
+    let Some(&[t0, t1, t2, t3, h0, h1, h2, h3, c0, c1, c2, c3]) =
+        prelude.first_chunk::<HEADER_BLOCK_OFFSET>()
+    else {
         return Err(BedrockError::EventStreamFrame(
             "prelude shorter than 12 bytes".to_owned(),
         ));
-    }
-    let declared_prelude_crc =
-        u32::from_be_bytes([prelude[8], prelude[9], prelude[10], prelude[11]]);
-    let computed_prelude_crc = crc32_ieee(&prelude[..PRELUDE_LEN]);
+    };
+    let declared_prelude_crc = u32::from_be_bytes([c0, c1, c2, c3]);
+    let computed_prelude_crc = crc32_ieee(&[t0, t1, t2, t3, h0, h1, h2, h3]);
     if computed_prelude_crc != declared_prelude_crc {
         return Err(BedrockError::EventStreamFrame(format!(
             "prelude CRC mismatch: expected 0x{declared_prelude_crc:08x}, computed 0x{computed_prelude_crc:08x}"
         )));
     }
 
-    let total_len = u32::from_be_bytes([prelude[0], prelude[1], prelude[2], prelude[3]]) as usize;
+    let total_len = u32::from_be_bytes([t0, t1, t2, t3]) as usize;
     if total_len < MIN_EVENTSTREAM_FRAME_BYTES {
         return Err(BedrockError::EventStreamFrame(format!(
             "total length {total_len} below minimum {MIN_EVENTSTREAM_FRAME_BYTES}"
@@ -359,7 +373,7 @@ fn validate_prelude(
         )));
     }
 
-    let headers_len = u32::from_be_bytes([prelude[4], prelude[5], prelude[6], prelude[7]]) as usize;
+    let headers_len = u32::from_be_bytes([h0, h1, h2, h3]) as usize;
     if headers_len > MAX_EVENTSTREAM_HEADERS_BYTES {
         return Err(BedrockError::EventStreamFrame(format!(
             "headers length {headers_len} exceeds maximum {MAX_EVENTSTREAM_HEADERS_BYTES}"
@@ -383,19 +397,33 @@ fn require_header_bytes<'a>(
     let end = offset.checked_add(len).ok_or_else(|| {
         BedrockError::EventStreamFrame(format!("header {field} length overflow at offset {offset}"))
     })?;
-    if end > buf.len() {
-        return Err(BedrockError::EventStreamFrame(format!(
+    buf.get(offset..end).ok_or_else(|| {
+        BedrockError::EventStreamFrame(format!(
             "header {field} overruns header block at offset {offset}"
-        )));
-    }
-    Ok(&buf[offset..end])
+        ))
+    })
+}
+
+fn require_header_array<const N: usize>(
+    buf: &[u8],
+    offset: usize,
+    field: &str,
+) -> Result<[u8; N], BedrockError> {
+    require_header_bytes(buf, offset, N, field)?
+        .first_chunk::<N>()
+        .copied()
+        .ok_or_else(|| {
+            BedrockError::EventStreamFrame(format!(
+                "header {field} overruns header block at offset {offset}"
+            ))
+        })
 }
 
 fn parse_headers(buf: &[u8]) -> Result<BTreeMap<String, EventStreamHeaderValue>, BedrockError> {
     let mut out = BTreeMap::new();
     let mut pos = 0usize;
-    while pos < buf.len() {
-        let name_len = usize::from(buf[pos]);
+    while let Some(&name_len_byte) = buf.get(pos) {
+        let name_len = usize::from(name_len_byte);
         pos += 1;
         if name_len == 0 {
             return Err(BedrockError::EventStreamFrame(format!(
@@ -405,72 +433,67 @@ fn parse_headers(buf: &[u8]) -> Result<BTreeMap<String, EventStreamHeaderValue>,
         }
         let name_slice = require_header_bytes(buf, pos, name_len, "name")?;
         let name = std::str::from_utf8(name_slice)
-            .map_err(|e| BedrockError::EventStreamFrame(format!("invalid UTF-8 header name: {e}")))?
+            .map_err(|error| {
+                BedrockError::EventStreamFrame(format!("invalid UTF-8 header name: {error}"))
+            })?
             .to_owned();
         pos += name_len;
 
-        let type_slice = require_header_bytes(buf, pos, 1, "value type")?;
-        let value_type = type_slice[0];
+        let [value_type]: [u8; 1] = require_header_array(buf, pos, "value type")?;
         pos += 1;
 
         let value = match value_type {
             0 => EventStreamHeaderValue::Bool(true),
             1 => EventStreamHeaderValue::Bool(false),
             2 => {
-                let s = require_header_bytes(buf, pos, 1, "byte value")?;
+                let raw = require_header_array(buf, pos, "byte value")?;
                 pos += 1;
-                EventStreamHeaderValue::Byte(s[0] as i8)
+                EventStreamHeaderValue::Byte(i8::from_be_bytes(raw))
             }
             3 => {
-                let s = require_header_bytes(buf, pos, 2, "short value")?;
+                let raw = require_header_array(buf, pos, "short value")?;
                 pos += 2;
-                EventStreamHeaderValue::Short(i16::from_be_bytes([s[0], s[1]]))
+                EventStreamHeaderValue::Short(i16::from_be_bytes(raw))
             }
             4 => {
-                let s = require_header_bytes(buf, pos, 4, "integer value")?;
+                let raw = require_header_array(buf, pos, "integer value")?;
                 pos += 4;
-                EventStreamHeaderValue::Int(i32::from_be_bytes([s[0], s[1], s[2], s[3]]))
+                EventStreamHeaderValue::Int(i32::from_be_bytes(raw))
             }
             5 => {
-                let s = require_header_bytes(buf, pos, 8, "long value")?;
+                let raw = require_header_array(buf, pos, "long value")?;
                 pos += 8;
-                EventStreamHeaderValue::Long(i64::from_be_bytes([
-                    s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
-                ]))
+                EventStreamHeaderValue::Long(i64::from_be_bytes(raw))
             }
             6 => {
-                let len_s = require_header_bytes(buf, pos, 2, "byte-array length")?;
+                let len_bytes = require_header_array(buf, pos, "byte-array length")?;
                 pos += 2;
-                let len = usize::from(u16::from_be_bytes([len_s[0], len_s[1]]));
+                let len = usize::from(u16::from_be_bytes(len_bytes));
                 let data = require_header_bytes(buf, pos, len, "byte-array value")?;
                 pos += len;
                 EventStreamHeaderValue::Bytes(data.to_vec())
             }
             7 => {
-                let len_s = require_header_bytes(buf, pos, 2, "string length")?;
+                let len_bytes = require_header_array(buf, pos, "string length")?;
                 pos += 2;
-                let len = usize::from(u16::from_be_bytes([len_s[0], len_s[1]]));
+                let len = usize::from(u16::from_be_bytes(len_bytes));
                 let data = require_header_bytes(buf, pos, len, "string value")?;
                 pos += len;
-                let text = std::str::from_utf8(data).map_err(|e| {
+                let text = std::str::from_utf8(data).map_err(|error| {
                     BedrockError::EventStreamFrame(format!(
-                        "invalid UTF-8 string value for header `{name}`: {e}"
+                        "invalid UTF-8 string value for header `{name}`: {error}"
                     ))
                 })?;
                 EventStreamHeaderValue::String(text.to_owned())
             }
             8 => {
-                let s = require_header_bytes(buf, pos, 8, "timestamp value")?;
+                let raw = require_header_array(buf, pos, "timestamp value")?;
                 pos += 8;
-                EventStreamHeaderValue::Timestamp(i64::from_be_bytes([
-                    s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
-                ]))
+                EventStreamHeaderValue::Timestamp(i64::from_be_bytes(raw))
             }
             9 => {
-                let s = require_header_bytes(buf, pos, 16, "uuid value")?;
+                let uuid = require_header_array(buf, pos, "uuid value")?;
                 pos += 16;
-                let mut uuid = [0u8; 16];
-                uuid.copy_from_slice(s);
                 EventStreamHeaderValue::Uuid(uuid)
             }
             other => {
@@ -490,23 +513,29 @@ fn decode_validated_frame(
     headers_len: usize,
 ) -> Result<EventStreamMessage, BedrockError> {
     let total_len = frame.len();
-    let msg_crc_offset = total_len - MESSAGE_CRC_LEN;
-    let declared_msg_crc = u32::from_be_bytes([
-        frame[msg_crc_offset],
-        frame[msg_crc_offset + 1],
-        frame[msg_crc_offset + 2],
-        frame[msg_crc_offset + 3],
-    ]);
-    let computed_msg_crc = crc32_ieee(&frame[..msg_crc_offset]);
+    let Some((body, crc_bytes)) = frame.split_last_chunk::<MESSAGE_CRC_LEN>() else {
+        return Err(BedrockError::EventStreamFrame(format!(
+            "frame too short: {total_len} bytes (min {MIN_EVENTSTREAM_FRAME_BYTES})"
+        )));
+    };
+    let declared_msg_crc = u32::from_be_bytes(*crc_bytes);
+    let computed_msg_crc = crc32_ieee(body);
     if computed_msg_crc != declared_msg_crc {
         return Err(BedrockError::EventStreamFrame(format!(
             "message CRC mismatch: expected 0x{declared_msg_crc:08x}, computed 0x{computed_msg_crc:08x}"
         )));
     }
 
-    let headers_end = HEADER_BLOCK_OFFSET + headers_len;
-    let headers = parse_headers(&frame[HEADER_BLOCK_OFFSET..headers_end])?;
-    let payload = frame[headers_end..msg_crc_offset].to_vec();
+    let Some((header_block, payload_bytes)) = body
+        .get(HEADER_BLOCK_OFFSET..)
+        .and_then(|rest| rest.split_at_checked(headers_len))
+    else {
+        return Err(BedrockError::EventStreamFrame(format!(
+            "headers length {headers_len} exceeds message length {total_len}"
+        )));
+    };
+    let headers = parse_headers(header_block)?;
+    let payload = payload_bytes.to_vec();
     Ok(EventStreamMessage { headers, payload })
 }
 
@@ -570,14 +599,14 @@ impl EventStreamDecoder {
     /// Feed an arbitrary byte slice and return every complete, CRC-verified frame decoded.
     pub fn push(&mut self, chunk: &[u8]) -> Result<Vec<EventStreamMessage>, BedrockError> {
         let mut decoded = Vec::new();
-        let mut offset = 0usize;
+        let mut rest = chunk;
 
-        while offset < chunk.len() {
+        while !rest.is_empty() {
             if let Some(ref mut pending) = self.pending_frame {
                 let needed = self.pending_target_len - pending.len();
-                let take = needed.min(chunk.len() - offset);
-                pending.extend_from_slice(&chunk[offset..offset + take]);
-                offset += take;
+                let (head, tail) = rest.split_at(needed.min(rest.len()));
+                pending.extend_from_slice(head);
+                rest = tail;
                 if pending.len() < self.pending_target_len {
                     break;
                 }
@@ -589,13 +618,15 @@ impl EventStreamDecoder {
                 continue;
             }
 
-            let available = chunk.len() - offset;
+            let available = rest.len();
             if self.prelude_filled > 0 || available < HEADER_BLOCK_OFFSET {
                 let take = (HEADER_BLOCK_OFFSET - self.prelude_filled).min(available);
-                self.prelude[self.prelude_filled..self.prelude_filled + take]
-                    .copy_from_slice(&chunk[offset..offset + take]);
+                let (head, tail) = rest.split_at(take);
+                for (slot, byte) in self.prelude.iter_mut().skip(self.prelude_filled).zip(head) {
+                    *slot = *byte;
+                }
                 self.prelude_filled += take;
-                offset += take;
+                rest = tail;
                 if self.prelude_filled < HEADER_BLOCK_OFFSET {
                     break;
                 }
@@ -610,23 +641,17 @@ impl EventStreamDecoder {
                 continue;
             }
 
-            let (total_len, headers_len) = validate_prelude(
-                &chunk[offset..offset + HEADER_BLOCK_OFFSET],
-                self.max_frame_bytes,
-            )?;
-            if available >= total_len {
-                decoded.push(decode_validated_frame(
-                    &chunk[offset..offset + total_len],
-                    headers_len,
-                )?);
-                offset += total_len;
+            let (total_len, headers_len) = validate_prelude(rest, self.max_frame_bytes)?;
+            if let Some((frame_bytes, tail)) = rest.split_at_checked(total_len) {
+                decoded.push(decode_validated_frame(frame_bytes, headers_len)?);
+                rest = tail;
             } else {
                 let mut frame = Vec::with_capacity(total_len);
-                frame.extend_from_slice(&chunk[offset..]);
+                frame.extend_from_slice(rest);
                 self.pending_frame = Some(frame);
                 self.pending_target_len = total_len;
                 self.pending_headers_len = headers_len;
-                offset = chunk.len();
+                rest = &[];
             }
         }
 

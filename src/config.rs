@@ -78,7 +78,7 @@ fn is_aws_regional_bedrock_host(host: &str) -> bool {
     !region.is_empty()
         && region
             .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
 }
 
 /// Build the Amazon Bedrock Converse Stream endpoint URL:
@@ -106,7 +106,7 @@ pub fn resolve_bedrock_converse_endpoint(
     }
 
     let encoded_model = encode_rfc3986(model_id);
-    let raw_base = base_url.map(str::trim).filter(|s| !s.is_empty());
+    let raw_base = base_url.map(str::trim).filter(|url| !url.is_empty());
     let default_domain = if region.starts_with("cn-") {
         "amazonaws.com.cn"
     } else {
@@ -114,14 +114,14 @@ pub fn resolve_bedrock_converse_endpoint(
     };
 
     let mut base = match raw_base {
-        Some(url_str) => Url::parse(url_str).map_err(|e| {
-            BedrockError::InvalidConfig(format!("invalid Bedrock base_url `{url_str}`: {e}"))
+        Some(url_str) => Url::parse(url_str).map_err(|error| {
+            BedrockError::InvalidConfig(format!("invalid Bedrock base_url `{url_str}`: {error}"))
         })?,
         None => Url::parse(&format!(
             "https://bedrock-runtime.{region}.{default_domain}"
         ))
-        .map_err(|e| {
-            BedrockError::InvalidConfig(format!("invalid Bedrock region `{region}`: {e}"))
+        .map_err(|error| {
+            BedrockError::InvalidConfig(format!("invalid Bedrock region `{region}`: {error}"))
         })?,
     };
 
@@ -140,9 +140,9 @@ pub fn resolve_bedrock_converse_endpoint(
     if let Some(host) = base.host_str() {
         if is_aws_regional_bedrock_host(host) {
             base.set_host(Some(&format!("bedrock-runtime.{region}.{default_domain}")))
-                .map_err(|e| {
+                .map_err(|error| {
                     BedrockError::InvalidConfig(format!(
-                        "failed setting regional Bedrock host for `{region}`: {e}"
+                        "failed setting regional Bedrock host for `{region}`: {error}"
                     ))
                 })?;
         }
@@ -150,7 +150,7 @@ pub fn resolve_bedrock_converse_endpoint(
 
     let prefix = base.path().trim_end_matches('/');
     let full_path = format!("{prefix}/model/{encoded_model}/converse-stream");
-    let query_suffix = base.query().map(|q| format!("?{q}")).unwrap_or_default();
+    let query_suffix = base.query().map_or_default(|query| format!("?{query}"));
 
     let host = base
         .host_str()
@@ -170,11 +170,11 @@ pub fn resolve_bedrock_converse_endpoint(
 /// (`<= 256` chars matching `[a-zA-Z0-9\s:_@$#=/+,-.]`). Keys must also be non-empty.
 pub fn is_bedrock_request_metadata_value(value: &str) -> bool {
     value.len() <= BEDROCK_REQUEST_METADATA_MAX_LEN
-        && value.bytes().all(|b| {
-            b.is_ascii_alphanumeric()
-                || b.is_ascii_whitespace()
+        && value.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric()
+                || byte.is_ascii_whitespace()
                 || matches!(
-                    b,
+                    byte,
                     b':' | b'_' | b'@' | b'$' | b'#' | b'=' | b'/' | b'+' | b',' | b'-' | b'.'
                 )
         })
@@ -185,17 +185,17 @@ pub fn is_bedrock_request_metadata_value(value: &str) -> bool {
 /// at most [`BEDROCK_REQUEST_METADATA_MAX_ENTRIES`] (16) entries without failing turns.
 pub fn sanitize_request_metadata(raw: &BTreeMap<String, String>) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
-    for (k, v) in raw {
+    for (key, value) in raw {
         if out.len() >= BEDROCK_REQUEST_METADATA_MAX_ENTRIES {
             break;
         }
-        if k.is_empty()
-            || !is_bedrock_request_metadata_value(k)
-            || !is_bedrock_request_metadata_value(v)
+        if key.is_empty()
+            || !is_bedrock_request_metadata_value(key)
+            || !is_bedrock_request_metadata_value(value)
         {
             continue;
         }
-        out.insert(k.clone(), v.clone());
+        out.insert(key.clone(), value.clone());
     }
     out
 }
@@ -207,7 +207,7 @@ pub fn sanitize_request_metadata(raw: &BTreeMap<String, String>) -> BTreeMap<Str
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum BedrockAuthMode {
-    /// AWS SigV4 signing executed inside [`crate::AwsSigningBroker`] /
+    /// AWS `SigV4` signing executed inside [`crate::AwsSigningBroker`] /
     /// [`crate::ScopedAwsCredentialBroker`] / [`crate::DynamicAwsCredentialBroker`].
     SigV4 { secret_handle: SecretHandleId },
     /// Amazon Bedrock API key (`AWS_BEARER_TOKEN_BEDROCK`) injected by
@@ -275,10 +275,10 @@ impl BedrockGuardrailConfig {
     }
 
     pub fn with_version(mut self, version: impl Into<String>) -> Self {
-        let v = version.into();
-        let trimmed = v.trim();
+        let requested = version.into();
+        let trimmed = requested.trim();
         if !trimmed.is_empty() {
-            self.guardrail_version = trimmed.to_owned();
+            trimmed.clone_into(&mut self.guardrail_version);
         }
         self
     }
@@ -305,7 +305,7 @@ impl BedrockToolChoice {
     }
 }
 
-/// Reasoning summary verbosity for OpenAI / Amazon Ergo `reasoning` request fields.
+/// Reasoning summary verbosity for `OpenAI` / Amazon Ergo `reasoning` request fields.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BedrockReasoningSummary {
@@ -403,7 +403,7 @@ pub enum BedrockThinkingConfig {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         display: Option<BedrockThinkingDisplay>,
     },
-    /// OpenAI GPT-5/o-series and Amazon Ergo reasoning effort (`{"reasoning":{"effort":"...", "summary":"..."}}`).
+    /// `OpenAI` GPT-5/o-series and Amazon Ergo reasoning effort (`{"reasoning":{"effort":"...", "summary":"..."}}`).
     ReasoningEffort {
         effort: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -433,8 +433,12 @@ impl BedrockPromptCacheTtl {
 /// Strictly holds an opaque [`SecretHandleId`] via [`BedrockAuthMode`] — raw AWS
 /// credentials and bearer tokens NEVER live inside `BedrockConfig`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "public serialized config whose boolean fields are independent capability and caching switches"
+)]
 pub struct BedrockConfig {
-    /// AWS region used for regional endpoint routing and SigV4 credential scope.
+    /// AWS region used for regional endpoint routing and `SigV4` credential scope.
     pub region: String,
     /// Default Bedrock model identifier or inference profile ID/ARN.
     pub model: String,
@@ -446,7 +450,7 @@ pub struct BedrockConfig {
     pub base_url: Option<String>,
     /// Account affinity tag scoped into [`ReplayCompatibilityKey`].
     pub account_affinity: ProviderAccountAffinity,
-    /// Opaque brokered authentication handle (SigV4 or Bedrock Bearer Token).
+    /// Opaque brokered authentication handle (`SigV4` or Bedrock Bearer Token).
     pub auth: BedrockAuthMode,
     /// Model compatibility class scoped into [`ReplayCompatibilityKey`].
     pub compat_class: String,
@@ -767,13 +771,13 @@ impl BedrockConfig {
                 ));
             }
         }
-        if let Some(ref g) = self.guardrail {
-            if g.guardrail_identifier.trim().is_empty() {
+        if let Some(guardrail) = &self.guardrail {
+            if guardrail.guardrail_identifier.trim().is_empty() {
                 return Err(BedrockError::InvalidConfig(
                     "guardrail_identifier must not be empty".to_owned(),
                 ));
             }
-            if g.guardrail_version.trim().is_empty() {
+            if guardrail.guardrail_version.trim().is_empty() {
                 return Err(BedrockError::InvalidConfig(
                     "guardrail_version must not be empty".to_owned(),
                 ));
@@ -890,7 +894,7 @@ impl AtomicEpochProvider {
         let mut guard = self
             .snapshot
             .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         *guard = snapshot;
     }
 }
@@ -906,11 +910,11 @@ impl EpochProvider for AtomicEpochProvider {
         *self
             .snapshot
             .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
-/// Time source abstraction used for SigV4 timestamps and acknowledgment events.
+/// Time source abstraction used for `SigV4` timestamps and acknowledgment events.
 pub trait Clock: Send + Sync {
     fn now_unix_ms(&self) -> u64;
 
@@ -927,12 +931,13 @@ impl Clock for SystemClock {
     fn now_unix_ms(&self) -> u64 {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-            .unwrap_or(0)
+            .map_or(0, |elapsed| {
+                u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+            })
     }
 }
 
-/// Deterministic controllable [`Clock`] for tests and reproducible SigV4 signing.
+/// Deterministic controllable [`Clock`] for tests and reproducible `SigV4` signing.
 #[derive(Debug)]
 pub struct FixedClock {
     now_ms: AtomicU64,

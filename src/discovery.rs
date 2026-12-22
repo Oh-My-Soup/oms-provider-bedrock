@@ -2,7 +2,7 @@
 //! cross-region / application inference profiles (`GET /foundation-models` &
 //! `GET /inference-profiles`).
 //!
-//! Supports both SigV4 (via [`AwsCredentialChain`]) and Bedrock Bearer Token authentication,
+//! Supports both `SigV4` (via [`AwsCredentialChain`]) and Bedrock Bearer Token authentication,
 //! uses the injectable [`AwsHttpTransport`] so discovery is 100% testable offline, resolves
 //! application inference-profile capabilities and modalities from `models[].modelArn` and
 //! foundation-model metadata, and surfaces pagination truncation and partial-operation
@@ -124,7 +124,7 @@ impl fmt::Debug for BedrockDiscoveryClient {
             .field("auth", &self.auth)
             .field("base_url_override", &self.base_url_override)
             .field("timeout_ms", &self.timeout_ms)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -167,24 +167,26 @@ impl BedrockDiscoveryClient {
                 return Ok(trimmed.to_owned());
             }
         }
-        let r = region.trim();
-        if r.is_empty() {
+        let trimmed_region = region.trim();
+        if trimmed_region.is_empty() {
             return Err(BedrockError::InvalidConfig(
                 "Bedrock discovery region must not be empty".to_owned(),
             ));
         }
-        if r.starts_with("cn-") {
-            Ok(format!("https://bedrock.{r}.amazonaws.com.cn"))
+        if trimmed_region.starts_with("cn-") {
+            Ok(format!("https://bedrock.{trimmed_region}.amazonaws.com.cn"))
         } else {
-            Ok(format!("https://bedrock.{r}.amazonaws.com"))
+            Ok(format!("https://bedrock.{trimmed_region}.amazonaws.com"))
         }
     }
 
     async fn get_json(&self, region: &str, path_and_query: &str) -> Result<Value, BedrockError> {
         let origin = self.control_plane_origin(region)?;
         let full_url = format!("{origin}{path_and_query}");
-        let parsed = Url::parse(&full_url).map_err(|e| {
-            BedrockError::InvalidConfig(format!("invalid Bedrock discovery URL `{full_url}`: {e}"))
+        let parsed = Url::parse(&full_url).map_err(|error| {
+            BedrockError::InvalidConfig(format!(
+                "invalid Bedrock discovery URL `{full_url}`: {error}"
+            ))
         })?;
         let host = parsed.host_str().ok_or_else(|| {
             BedrockError::InvalidConfig("Bedrock discovery URL missing host".to_owned())
@@ -208,9 +210,9 @@ impl BedrockDiscoveryClient {
             });
         }
 
-        serde_json::from_slice(&resp.body).map_err(|e| {
+        serde_json::from_slice(&resp.body).map_err(|error| {
             BedrockError::MalformedResponse(format!(
-                "invalid JSON from Bedrock discovery `{path_and_query}`: {e}"
+                "invalid JSON from Bedrock discovery `{path_and_query}`: {error}"
             ))
         })
     }
@@ -304,7 +306,7 @@ impl BedrockDiscoveryClient {
                 .get("nextToken")
                 .and_then(Value::as_str)
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
+                .filter(|token| !token.is_empty())
                 .map(ToOwned::to_owned);
             if next_token.is_none() {
                 break;
@@ -341,13 +343,13 @@ impl BedrockDiscoveryClient {
 
         let mut warnings = Vec::new();
         let mut truncated = false;
-        let mut next_token = None;
+        let mut next_token: Option<String> = None;
 
         let (mut profiles, foundation_models) = match (profiles_res, models_res) {
             (Ok(page), Ok(models)) => {
                 if page.truncated {
                     truncated = true;
-                    next_token = page.next_token.clone();
+                    next_token = page.next_token;
                     warnings.push(format!(
                         "inference-profiles pagination truncated after {MAX_DISCOVERY_PAGES} pages; additional profiles remain"
                     ));
@@ -357,7 +359,7 @@ impl BedrockDiscoveryClient {
             (Ok(page), Err(err)) => {
                 if page.truncated {
                     truncated = true;
-                    next_token = page.next_token.clone();
+                    next_token = page.next_token;
                     warnings.push(format!(
                         "inference-profiles pagination truncated after {MAX_DISCOVERY_PAGES} pages; additional profiles remain"
                     ));
@@ -381,20 +383,19 @@ impl BedrockDiscoveryClient {
         if !foundation_models.is_empty() {
             let by_key: HashMap<String, &BedrockDiscoveredModel> = foundation_models
                 .iter()
-                .map(|m| (bedrock_foundation_key(&m.id), m))
+                .map(|model| (bedrock_foundation_key(&model.id), model))
                 .collect();
             for prof in &mut profiles {
                 let lookup_key = prof
                     .underlying_model_id
                     .as_deref()
-                    .map(bedrock_foundation_key)
-                    .unwrap_or_else(|| bedrock_foundation_key(&prof.id));
+                    .map_or_else(|| bedrock_foundation_key(&prof.id), bedrock_foundation_key);
                 if let Some(fm) = by_key.get(&lookup_key) {
-                    prof.input_modalities = fm.input_modalities.clone();
-                    prof.output_modalities = fm.output_modalities.clone();
+                    prof.input_modalities.clone_from(&fm.input_modalities);
+                    prof.output_modalities.clone_from(&fm.output_modalities);
                     prof.response_streaming_supported = fm.response_streaming_supported;
                     if prof.provider_name.is_none() {
-                        prof.provider_name = fm.provider_name.clone();
+                        prof.provider_name.clone_from(&fm.provider_name);
                     }
                     prof.capabilities = fm.capabilities.clone();
                 }
@@ -404,12 +405,12 @@ impl BedrockDiscoveryClient {
         let mut combined = Vec::with_capacity(profiles.len() + foundation_models.len());
         combined.extend(profiles);
         combined.extend(foundation_models);
-        combined.sort_by(|a, b| {
-            bedrock_profile_rank(&a.id)
-                .cmp(&bedrock_profile_rank(&b.id))
-                .then_with(|| a.id.cmp(&b.id))
+        combined.sort_by(|left, right| {
+            bedrock_profile_rank(&left.id)
+                .cmp(&bedrock_profile_rank(&right.id))
+                .then_with(|| left.id.cmp(&right.id))
         });
-        combined.dedup_by(|a, b| a.id == b.id);
+        combined.dedup_by(|left, right| left.id == right.id);
 
         let incomplete = truncated || !warnings.is_empty();
         Ok(BedrockDiscoveryResult {
@@ -442,7 +443,7 @@ pub fn parse_foundation_models_json(doc: &Value) -> Vec<BedrockDiscoveredModel> 
             .get("modelId")
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|text| !text.is_empty())
         else {
             continue;
         };
@@ -454,16 +455,15 @@ pub fn parse_foundation_models_json(doc: &Value) -> Vec<BedrockDiscoveredModel> 
             .get("modelName")
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
-            .unwrap_or_else(|| bedrock_foundation_name(id));
+            .filter(|text| !text.is_empty())
+            .map_or_else(|| bedrock_foundation_name(id), ToOwned::to_owned);
         let provider_name = item
             .get("providerName")
             .and_then(Value::as_str)
             .map(ToOwned::to_owned);
         let status = item
             .get("modelLifecycle")
-            .and_then(|l| l.get("status"))
+            .and_then(|lifecycle| lifecycle.get("status"))
             .and_then(Value::as_str)
             .map(ToOwned::to_owned);
         let input_modalities = extract_string_array(item.get("inputModalities"));
@@ -525,7 +525,7 @@ pub fn parse_inference_profiles_json(doc: &Value) -> Vec<BedrockDiscoveredModel>
             .get("inferenceProfileId")
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|text| !text.is_empty())
         else {
             continue;
         };
@@ -542,9 +542,8 @@ pub fn parse_inference_profiles_json(doc: &Value) -> Vec<BedrockDiscoveredModel>
             .get("inferenceProfileName")
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
-            .unwrap_or_else(|| bedrock_profile_name(id));
+            .filter(|text| !text.is_empty())
+            .map_or_else(|| bedrock_profile_name(id), ToOwned::to_owned);
         let status = item
             .get("status")
             .and_then(Value::as_str)
@@ -577,19 +576,17 @@ pub fn parse_inference_profiles_json(doc: &Value) -> Vec<BedrockDiscoveredModel>
 }
 
 fn extract_string_array(val: Option<&Value>) -> Vec<String> {
-    val.and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(ToOwned::to_owned)
-                .collect()
-        })
-        .unwrap_or_default()
+    val.and_then(Value::as_array).map_or_default(|arr| {
+        arr.iter()
+            .filter_map(Value::as_str)
+            .map(ToOwned::to_owned)
+            .collect()
+    })
 }
 
 fn infer_provider_from_profile_id(id: &str) -> Option<String> {
     let key = bedrock_foundation_key(id);
-    let prefix = key.split_once('.').map(|(p, _)| p)?;
+    let prefix = key.split_once('.').map(|(vendor, _)| vendor)?;
     let display = match prefix {
         "anthropic" => "Anthropic",
         "amazon" => "Amazon",

@@ -37,17 +37,17 @@ impl AwsEnv for ProcessAwsEnv {
     fn get(&self, key: &str) -> Option<String> {
         std::env::var(key)
             .ok()
-            .map(|v| v.trim().to_owned())
-            .filter(|v| !v.is_empty())
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
     }
 
     fn home_dir(&self) -> Option<PathBuf> {
         std::env::var_os("HOME")
-            .filter(|v| !v.is_empty())
+            .filter(|value| !value.is_empty())
             .map(PathBuf::from)
             .or_else(|| {
                 std::env::var_os("USERPROFILE")
-                    .filter(|v| !v.is_empty())
+                    .filter(|value| !value.is_empty())
                     .map(PathBuf::from)
             })
     }
@@ -88,8 +88,8 @@ impl AwsEnv for MapAwsEnv {
     fn get(&self, key: &str) -> Option<String> {
         self.vars
             .get(key)
-            .map(|v| v.trim().to_owned())
-            .filter(|v| !v.is_empty())
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
     }
 
     fn home_dir(&self) -> Option<PathBuf> {
@@ -130,13 +130,18 @@ pub fn parse_aws_ini(text: &str) -> AwsIniFile {
         if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
             continue;
         }
-        if line.starts_with('[') && line.ends_with(']') && line.len() >= 2 {
-            let mut name = line[1..line.len() - 1].trim().to_owned();
-            if let Some(rest) = name.strip_prefix("profile ") {
-                name = rest.trim().to_owned();
-            } else if let Some(rest) = name.strip_prefix("sso-session ") {
-                name = format!("sso-session:{}", rest.trim());
-            }
+        if let Some(header) = line
+            .strip_prefix('[')
+            .and_then(|rest| rest.strip_suffix(']'))
+        {
+            let header = header.trim();
+            let name = if let Some(rest) = header.strip_prefix("profile ") {
+                rest.trim().to_owned()
+            } else if let Some(rest) = header.strip_prefix("sso-session ") {
+                format!("sso-session:{}", rest.trim())
+            } else {
+                header.to_owned()
+            };
             if name.is_empty() {
                 current_section = None;
                 continue;
@@ -171,12 +176,12 @@ fn read_aws_ini_sync(path: &Path) -> Option<AwsIniFile> {
 
 fn expand_tilde(raw: &str, home: Option<&Path>) -> PathBuf {
     if let Some(rest) = raw.strip_prefix("~/") {
-        if let Some(h) = home {
-            return h.join(rest);
+        if let Some(home_dir) = home {
+            return home_dir.join(rest);
         }
     } else if raw == "~" {
-        if let Some(h) = home {
-            return h.to_path_buf();
+        if let Some(home_dir) = home {
+            return home_dir.to_path_buf();
         }
     }
     PathBuf::from(raw)
@@ -186,8 +191,8 @@ fn expand_tilde(raw: &str, home: Option<&Path>) -> PathBuf {
 ///
 /// Precedence: explicit argument -> `AWS_PROFILE` -> `AWS_DEFAULT_PROFILE` -> `"default"`.
 pub fn resolve_aws_profile_with_env(explicit: Option<&str>, env: &dyn AwsEnv) -> String {
-    if let Some(p) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
-        return p.to_owned();
+    if let Some(name) = explicit.map(str::trim).filter(|value| !value.is_empty()) {
+        return name.to_owned();
     }
     env.get("AWS_PROFILE")
         .or_else(|| env.get("AWS_DEFAULT_PROFILE"))
@@ -205,7 +210,10 @@ pub fn resolve_aws_profile(explicit: Option<&str>) -> String {
 /// always enables shared config; the implicit `default` profile honors
 /// `AWS_SDK_LOAD_CONFIG` (`1` / `true`), matching AWS SDK v2/v3 and upstream `aws-profile.ts`.
 pub fn should_load_aws_shared_config_with_env(explicit: Option<&str>, env: &dyn AwsEnv) -> bool {
-    if explicit.map(str::trim).is_some_and(|s| !s.is_empty()) {
+    if explicit
+        .map(str::trim)
+        .is_some_and(|value| !value.is_empty())
+    {
         return true;
     }
     if env.get("AWS_PROFILE").is_some() || env.get("AWS_DEFAULT_PROFILE").is_some() {
@@ -233,20 +241,20 @@ pub fn aws_shared_file_paths_with_env(env: &dyn AwsEnv) -> AwsSharedFilePaths {
         .unwrap_or_else(|| PathBuf::from("."))
         .join(".aws");
 
-    let credentials_path = env
-        .get("AWS_SHARED_CREDENTIALS_FILE")
-        .map(|p| expand_tilde(&p, home.as_deref()))
-        .unwrap_or_else(|| aws_dir.join("credentials"));
+    let credentials_path = env.get("AWS_SHARED_CREDENTIALS_FILE").map_or_else(
+        || aws_dir.join("credentials"),
+        |path| expand_tilde(&path, home.as_deref()),
+    );
 
-    let config_path = env
-        .get("AWS_CONFIG_FILE")
-        .map(|p| expand_tilde(&p, home.as_deref()))
-        .unwrap_or_else(|| aws_dir.join("config"));
+    let config_path = env.get("AWS_CONFIG_FILE").map_or_else(
+        || aws_dir.join("config"),
+        |path| expand_tilde(&path, home.as_deref()),
+    );
 
-    let sso_cache_dir = env
-        .get("AWS_SSO_CACHE_DIR")
-        .map(|p| expand_tilde(&p, home.as_deref()))
-        .unwrap_or_else(|| aws_dir.join("sso").join("cache"));
+    let sso_cache_dir = env.get("AWS_SSO_CACHE_DIR").map_or_else(
+        || aws_dir.join("sso").join("cache"),
+        |path| expand_tilde(&path, home.as_deref()),
+    );
 
     AwsSharedFilePaths {
         credentials_path,
@@ -306,8 +314,8 @@ pub fn resolve_aws_profile_region_with_env(
     let ini = read_aws_ini_sync(&paths.config_path)?;
     ini.get(&profile_name)
         .and_then(|sec| sec.get("region"))
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
+        .map(|region| region.trim().to_owned())
+        .filter(|region| !region.is_empty())
 }
 
 /// Process-environment wrapper around [`resolve_aws_profile_region_with_env`].
@@ -336,8 +344,11 @@ pub fn resolve_aws_region_with_env(
     explicit_profile: Option<&str>,
     env: &dyn AwsEnv,
 ) -> String {
-    if let Some(r) = explicit_region.map(str::trim).filter(|s| !s.is_empty()) {
-        return r.to_owned();
+    if let Some(region) = explicit_region
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        return region.to_owned();
     }
     resolve_aws_ambient_region_with_env(explicit_profile, env)
         .unwrap_or_else(|| crate::config::DEFAULT_BEDROCK_REGION.to_owned())
@@ -413,7 +424,7 @@ fn non_empty_field<'a>(map: &'a BTreeMap<String, String>, key: &str) -> Option<&
     map.get(key)
         .map(String::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|value| !value.is_empty())
 }
 
 fn profile_has_credential_source(
@@ -502,10 +513,5 @@ fn profile_has_credential_source(
         }
     }
 
-    if options.allow_credential_process && non_empty_field(&merged, "credential_process").is_some()
-    {
-        return true;
-    }
-
-    false
+    options.allow_credential_process && non_empty_field(&merged, "credential_process").is_some()
 }

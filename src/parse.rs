@@ -102,7 +102,7 @@ pub async fn parse_converse_stream_bytes(
         event_tx,
     )
     .await
-    .map(|o| o.turn_result)
+    .map(|outcome| outcome.turn_result)
 }
 
 /// Parse a complete binary `application/vnd.amazon.eventstream` response body with explicit
@@ -147,7 +147,7 @@ where
         event_tx,
     )
     .await
-    .map(|o| o.turn_result)
+    .map(|outcome| outcome.turn_result)
 }
 
 /// Incrementally parse arbitrary chunk splits with explicit [`ParseOptions`].
@@ -177,7 +177,7 @@ where
 
 /// Incrementally parse live HTTP response chunks arriving from an async
 /// [`tokio::sync::mpsc::Receiver`] directly into persistent [`EventStreamDecoder`] state,
-/// forwarding deltas as soon as each binary EventStream frame completes.
+/// forwarding deltas as soon as each binary `EventStream` frame completes.
 pub async fn parse_converse_stream_receiver(
     mut chunks: mpsc::Receiver<Result<Vec<u8>, SdkError>>,
     ctx: &ParseContext,
@@ -204,8 +204,8 @@ pub async fn parse_converse_stream_receiver(
     let outcome = state
         .finalize(ctx, options, call_ids, replay_store, event_tx)
         .await;
-    if let Ok(ref o) = outcome {
-        *emitted_any_observable = o.emitted_any_delta;
+    if let Ok(parsed) = &outcome {
+        *emitted_any_observable = parsed.emitted_any_delta;
     }
     outcome
 }
@@ -240,8 +240,8 @@ where
     let outcome = state
         .finalize(ctx, options, call_ids, replay_store, event_tx)
         .await;
-    if let Ok(ref o) = outcome {
-        *emitted_any_observable = o.emitted_any_delta;
+    if let Ok(parsed) = &outcome {
+        *emitted_any_observable = parsed.emitted_any_delta;
     }
     outcome
 }
@@ -309,10 +309,10 @@ impl ConverseStreamState {
         if message_type == "error" {
             let code = frame.error_code().unwrap_or("UnknownError").to_owned();
             let status = bedrock_stream_exception_status(&code);
-            let message = frame
-                .error_message()
-                .map(ToOwned::to_owned)
-                .unwrap_or_else(|| extract_exception_message(&frame.payload));
+            let message = frame.error_message().map_or_else(
+                || extract_exception_message(&frame.payload),
+                ToOwned::to_owned,
+            );
             return Err(BedrockError::StreamException {
                 code,
                 status,
@@ -329,9 +329,9 @@ impl ConverseStreamState {
         let payload: Value = if frame.payload.is_empty() {
             Value::Object(serde_json::Map::new())
         } else {
-            serde_json::from_slice(&frame.payload).map_err(|e| {
+            serde_json::from_slice(&frame.payload).map_err(|error| {
                 BedrockError::MalformedResponse(format!(
-                    "invalid JSON payload for Bedrock event `{event_type}`: {e}"
+                    "invalid JSON payload for Bedrock event `{event_type}`: {error}"
                 ))
             })?
         };
@@ -354,17 +354,18 @@ impl ConverseStreamState {
                 }
             }
             "contentBlockStart" => {
-                let block_idx = payload
+                let raw_idx = payload
                     .get("contentBlockIndex")
                     .and_then(Value::as_u64)
                     .ok_or_else(|| {
                         BedrockError::MalformedResponse(
                             "contentBlockStart missing contentBlockIndex".to_owned(),
                         )
-                    })? as usize;
+                    })?;
+                let block_idx = to_block_index(raw_idx)?;
                 if let Some(tool_use) = payload
                     .get("start")
-                    .and_then(|s| s.get("toolUse"))
+                    .and_then(|start| start.get("toolUse"))
                     .and_then(Value::as_object)
                 {
                     let tool_use_id = tool_use
@@ -389,14 +390,15 @@ impl ConverseStreamState {
                 }
             }
             "contentBlockDelta" => {
-                let block_idx = payload
+                let raw_idx = payload
                     .get("contentBlockIndex")
                     .and_then(Value::as_u64)
                     .ok_or_else(|| {
                         BedrockError::MalformedResponse(
                             "contentBlockDelta missing contentBlockIndex".to_owned(),
                         )
-                    })? as usize;
+                    })?;
+                let block_idx = to_block_index(raw_idx)?;
                 let Some(delta) = payload.get("delta").and_then(Value::as_object) else {
                     return Ok(());
                 };
@@ -447,10 +449,10 @@ impl ConverseStreamState {
                         redacted_chunks,
                     } = entry
                     {
-                        if let Some(t) = rc.get("text").and_then(Value::as_str) {
-                            text.push_str(t);
-                            if !t.is_empty() {
-                                reasoning_delta_to_emit = Some(t.to_owned());
+                        if let Some(chunk) = rc.get("text").and_then(Value::as_str) {
+                            text.push_str(chunk);
+                            if !chunk.is_empty() {
+                                reasoning_delta_to_emit = Some(chunk.to_owned());
                             }
                         }
                         if let Some(sig) = rc.get("signature").and_then(Value::as_str) {
@@ -470,11 +472,8 @@ impl ConverseStreamState {
                 }
             }
             "contentBlockStop" => {
-                if let Some(block_idx) = payload
-                    .get("contentBlockIndex")
-                    .and_then(Value::as_u64)
-                    .map(|n| n as usize)
-                {
+                if let Some(raw_idx) = payload.get("contentBlockIndex").and_then(Value::as_u64) {
+                    let block_idx = to_block_index(raw_idx)?;
                     if let Some(InProgressBlock::ToolUse { stopped, .. }) =
                         self.blocks.get_mut(&block_idx)
                     {
@@ -490,7 +489,7 @@ impl ConverseStreamState {
                     .map(ToOwned::to_owned);
                 if let Some(transforms) = payload
                     .get("additionalModelResponseFields")
-                    .and_then(|v| v.get("input_transformations"))
+                    .and_then(|fields| fields.get("input_transformations"))
                 {
                     self.input_transformations = Some(transforms.clone());
                 }
@@ -517,11 +516,14 @@ impl ConverseStreamState {
                     self.emit_observable(event_tx, ProviderEvent::UsageUpdate(self.usage))
                         .await?;
                 }
-                if let Some(g_trace) = payload.get("trace").and_then(|t| t.get("guardrail")) {
+                if let Some(g_trace) = payload
+                    .get("trace")
+                    .and_then(|trace| trace.get("guardrail"))
+                {
                     if let Some(action) = g_trace
                         .get("actionReason")
                         .and_then(Value::as_str)
-                        .filter(|s| !s.trim().is_empty())
+                        .filter(|reason| !reason.trim().is_empty())
                     {
                         self.guardrail_trace_note = Some(action.to_owned());
                     }
@@ -704,11 +706,12 @@ impl ConverseStreamState {
                         }
                         (Value::Object(serde_json::Map::new()), "{}".to_owned())
                     } else {
-                        let parsed: Value = serde_json::from_str(&input_json_buf).map_err(|e| {
-                            BedrockError::MalformedResponse(format!(
-                                "invalid JSON toolUse.input for `{name}`: {e}"
-                            ))
-                        })?;
+                        let parsed: Value =
+                            serde_json::from_str(&input_json_buf).map_err(|error| {
+                                BedrockError::MalformedResponse(format!(
+                                    "invalid JSON toolUse.input for `{name}`: {error}"
+                                ))
+                            })?;
                         if !parsed.is_object() {
                             return Err(BedrockError::MalformedResponse(format!(
                                 "toolUse.input for `{name}` must decode to a JSON object"
@@ -762,7 +765,7 @@ impl ConverseStreamState {
         let mut replay_attachments = Vec::new();
         let owner = ModuleId::new(PROVIDER_MODULE_ID)?;
         let format_version = semver::Version::parse(PROVIDER_ATTACHMENT_VERSION)
-            .map_err(|e| BedrockError::MalformedResponse(e.to_string()))?;
+            .map_err(|error| BedrockError::MalformedResponse(error.to_string()))?;
 
         if !signed_reasoning_records.is_empty() {
             let payload = BedrockSignedReasoningPayload {
@@ -771,8 +774,8 @@ impl ConverseStreamState {
                 covered_entries: ctx.covered_entries.clone(),
                 blocks: signed_reasoning_records,
             };
-            let bytes =
-                serde_json::to_vec(&payload).map_err(|e| BedrockError::Json(e.to_string()))?;
+            let bytes = serde_json::to_vec(&payload)
+                .map_err(|error| BedrockError::Json(error.to_string()))?;
             let payload_ref = store_verified_payload(replay_store, bytes)?;
             let attachment = ReplayAttachment {
                 owner: owner.clone(),
@@ -800,8 +803,8 @@ impl ConverseStreamState {
                 covered_entries: ctx.covered_entries.clone(),
                 correlations,
             };
-            let bytes =
-                serde_json::to_vec(&payload).map_err(|e| BedrockError::Json(e.to_string()))?;
+            let bytes = serde_json::to_vec(&payload)
+                .map_err(|error| BedrockError::Json(error.to_string()))?;
             let payload_ref = store_verified_payload(replay_store, bytes)?;
             let attachment = ReplayAttachment {
                 owner,
@@ -853,14 +856,18 @@ impl ConverseStreamState {
     }
 }
 
+fn to_block_index(raw: u64) -> Result<usize, BedrockError> {
+    usize::try_from(raw).map_err(|_| {
+        BedrockError::MalformedResponse(format!("contentBlockIndex {raw} is out of range"))
+    })
+}
+
 fn map_stop_reason(reason: Option<&str>) -> ProviderFinishReason {
     match reason {
-        Some("end_turn") | Some("stop_sequence") => ProviderFinishReason::Stop,
+        Some("end_turn" | "stop_sequence") => ProviderFinishReason::Stop,
         Some("tool_use") => ProviderFinishReason::ToolCalls,
-        Some("max_tokens") | Some("model_context_window_exceeded") => ProviderFinishReason::Length,
-        Some("guardrail_intervened") | Some("content_filtered") => {
-            ProviderFinishReason::ContentFilter
-        }
+        Some("max_tokens" | "model_context_window_exceeded") => ProviderFinishReason::Length,
+        Some("guardrail_intervened" | "content_filtered") => ProviderFinishReason::ContentFilter,
         _ => ProviderFinishReason::Error,
     }
 }
@@ -883,9 +890,9 @@ fn join_redacted_base64_chunks(chunks: &[String]) -> Result<String, BedrockError
     for chunk in chunks {
         let decoded = base64::engine::general_purpose::STANDARD
             .decode(chunk.trim())
-            .map_err(|e| {
+            .map_err(|error| {
                 BedrockError::MalformedResponse(format!(
-                    "invalid base64 in Bedrock redactedContent delta: {e}"
+                    "invalid base64 in Bedrock redactedContent delta: {error}"
                 ))
             })?;
         raw.extend_from_slice(&decoded);

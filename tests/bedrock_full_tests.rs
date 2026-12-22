@@ -1,18 +1,19 @@
 //! Comprehensive offline test suite covering full Amazon Bedrock parity:
 //! - AWS shared INI profile parsing & recursive credential probing
 //! - 5-tier AWS credential chain (env, Web Identity STS, static+5m TTL, SSO+OIDC refresh,
-//!   recursive role_arn STS AssumeRole + cycle/MFA errors, gated credential_process,
-//!   ECS relative/full URI + security checks, EC2 IMDSv2 IPv4/IPv6, single-flight coalescing)
+//!   recursive `role_arn` STS `AssumeRole` + cycle/MFA errors, gated `credential_process`,
+//!   ECS relative/full URI + security checks, EC2 `IMDSv2` IPv4/IPv6, single-flight coalescing)
 //! - Geo-aware inference profile routing & per-model capability profiles
-//! - Control-plane model & inference profile discovery (SigV4 + Bearer + pagination)
+//! - Control-plane model & inference profile discovery (`SigV4` + Bearer + pagination)
 //! - Full Converse encoding & parsing (guardrails, requestMetadata sanitization, toolChoice +
-//!   thinking conflicts, __no_tools__ sentinel, ReasoningEffort, prefix-binding controls &
+//!   thinking conflicts, __`no_tools`__ sentinel, `ReasoningEffort`, prefix-binding controls &
 //!   auto-retry, multimodal images + error/model image hoisting, dual-form reasoning replay,
-//!   consecutive user merging, cache checkpoint budget, cacheWriteInputTokens, IncompleteStream)
-//! - Runtime resilience (DynamicAwsCredentialBroker 401/403 refresh retry, transient pre-delta
+//!   consecutive user merging, cache checkpoint budget, cacheWriteInputTokens, `IncompleteStream`)
+//! - Runtime resilience (`DynamicAwsCredentialBroker` 401/403 refresh retry, transient pre-delta
 //!   retry, post-delta no-retry, AWS secret scrubbing).
 
 #![forbid(unsafe_code)]
+#![allow(clippy::let_underscore_must_use, reason = "test code")]
 
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -74,7 +75,7 @@ struct MockAwsTransport {
 }
 
 impl MockAwsTransport {
-    fn new<F>(f: F) -> (Self, Arc<Mutex<Vec<AwsHttpRequest>>>)
+    fn new<F>(respond: F) -> (Self, Arc<Mutex<Vec<AwsHttpRequest>>>)
     where
         F: Fn(&AwsHttpRequest) -> Result<AwsHttpResponse, BedrockError> + Send + Sync + 'static,
     {
@@ -82,7 +83,7 @@ impl MockAwsTransport {
         (
             Self {
                 requests: Arc::clone(&requests),
-                responder: Box::new(f),
+                responder: Box::new(respond),
             },
             requests,
         )
@@ -185,9 +186,9 @@ async fn read_http_request(stream: &mut TcpStream) -> (String, BTreeMap<String, 
     let mut headers = BTreeMap::new();
     let mut content_len = 0usize;
     for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            let lk = k.trim().to_ascii_lowercase();
-            let val = v.trim().to_owned();
+        if let Some((raw_name, raw_value)) = line.split_once(':') {
+            let lk = raw_name.trim().to_ascii_lowercase();
+            let val = raw_value.trim().to_owned();
             if lk == "content-length" {
                 content_len = val.parse().unwrap_or(0);
             }
@@ -236,7 +237,7 @@ fn minimal_ok_converse_stream(reply_text: &str) -> Vec<u8> {
 #[test]
 fn test_aws_ini_parsing_and_profile_probing() {
     let ini = parse_aws_ini(
-        r#"
+        r"
 # leading comment
 ; another comment
 [default]
@@ -272,7 +273,7 @@ source_profile = cycle-a
 role_arn = arn:aws:iam::1:role/Mfa
 source_profile = base
 mfa_serial = arn:aws:iam::1:mfa/user
-"#,
+",
     );
 
     assert_eq!(ini["default"]["region"], "us-west-2");
@@ -291,7 +292,7 @@ mfa_serial = arn:aws:iam::1:mfa/user
     std::fs::create_dir_all(&aws_dir).unwrap();
     std::fs::write(
         aws_dir.join("config"),
-        r#"
+        r"
 [default]
 region = us-west-2
 
@@ -321,16 +322,16 @@ source_profile = cycle-a
 role_arn = arn:aws:iam::1:role/Mfa
 source_profile = base
 mfa_serial = arn:aws:iam::1:mfa/user
-"#,
+",
     )
     .unwrap();
     std::fs::write(
         aws_dir.join("credentials"),
-        r#"
+        r"
 [base]
 aws_access_key_id = AKIAEXAMPLEBASEKEY01
 aws_secret_access_key = supersecret
-"#,
+",
     )
     .unwrap();
 
@@ -416,7 +417,7 @@ async fn test_credential_chain_env_web_identity_and_single_flight() {
         assert!(body.contains("Action=AssumeRoleWithWebIdentity"));
         assert!(body.contains("WebIdentityToken=eyJhbGciOiJSUzI1NiJ9"));
         Ok(ok_response(
-            r#"<AssumeRoleWithWebIdentityResponse>
+            r"<AssumeRoleWithWebIdentityResponse>
   <AssumeRoleWithWebIdentityResult>
     <Credentials>
       <AccessKeyId>ASIAWEBIDENTITY00001</AccessKeyId>
@@ -425,7 +426,7 @@ async fn test_credential_chain_env_web_identity_and_single_flight() {
       <Expiration>2026-06-15T14:00:00Z</Expiration>
     </Credentials>
   </AssumeRoleWithWebIdentityResult>
-</AssumeRoleWithWebIdentityResponse>"#,
+</AssumeRoleWithWebIdentityResponse>",
         ))
     });
 
@@ -448,15 +449,15 @@ async fn test_credential_chain_env_web_identity_and_single_flight() {
 
     let mut handles = Vec::new();
     for _ in 0..8 {
-        let c = Arc::clone(&chain2);
-        handles.push(tokio::spawn(
-            async move { c.resolve(None, None).await.unwrap() },
-        ));
+        let shared_chain = Arc::clone(&chain2);
+        handles.push(tokio::spawn(async move {
+            shared_chain.resolve(None, None).await.unwrap()
+        }));
     }
-    for h in handles {
-        let r = h.await.unwrap();
-        assert_eq!(r.credentials.access_key_id, "ASIAWEBIDENTITY00001");
-        assert_eq!(r.credentials.secret_access_key, "web-id-secret&key");
+    for handle in handles {
+        let resolved = handle.await.unwrap();
+        assert_eq!(resolved.credentials.access_key_id, "ASIAWEBIDENTITY00001");
+        assert_eq!(resolved.credentials.secret_access_key, "web-id-secret&key");
     }
     assert_eq!(
         sts_hits.load(Ordering::SeqCst),
@@ -623,24 +624,24 @@ credential_process = /usr/bin/printf '{"Version":1,"AccessKeyId":"AKIAEXTERNALPR
             let body = String::from_utf8_lossy(&req.body);
             if body.contains("role%2FRoleA") {
                 return Ok(ok_response(
-                    r#"<AssumeRoleResponse><AssumeRoleResult><Credentials>
+                    r"<AssumeRoleResponse><AssumeRoleResult><Credentials>
                         <AccessKeyId>ASIAROLEA00000000001</AccessKeyId>
                         <SecretAccessKey>role-a-secret</SecretAccessKey>
                         <SessionToken>role-a-tok</SessionToken>
                         <Expiration>2026-07-01T00:00:00Z</Expiration>
-                    </Credentials></AssumeRoleResult></AssumeRoleResponse>"#,
+                    </Credentials></AssumeRoleResult></AssumeRoleResponse>",
                 ));
             }
             if body.contains("role%2FRoleB") {
                 assert!(body.contains("ExternalId=ext-42"));
                 assert!(body.contains("DurationSeconds=900"));
                 return Ok(ok_response(
-                    r#"<AssumeRoleResponse><AssumeRoleResult><Credentials>
+                    r"<AssumeRoleResponse><AssumeRoleResult><Credentials>
                         <AccessKeyId>ASIAROLEB00000000002</AccessKeyId>
                         <SecretAccessKey>role-b-secret</SecretAccessKey>
                         <SessionToken>role-b-tok</SessionToken>
                         <Expiration>2026-07-01T00:00:00Z</Expiration>
-                    </Credentials></AssumeRoleResult></AssumeRoleResponse>"#,
+                    </Credentials></AssumeRoleResult></AssumeRoleResponse>",
                 ));
             }
         }
@@ -850,7 +851,7 @@ async fn test_credential_chain_ecs_security_and_ec2_imdsv2() {
 fn test_geo_region_routing_and_model_capabilities() {
     let env_eu = MapAwsEnv::new().with_var("AWS_REGION", "eu-central-1");
     let env_us_west = MapAwsEnv::new().with_var("AWS_REGION", "us-west-2");
-    let env_au = MapAwsEnv::new().with_var("AWS_REGION", "ap-southeast-2");
+    let env_australia = MapAwsEnv::new().with_var("AWS_REGION", "ap-southeast-2");
     let env_jp = MapAwsEnv::new().with_var("AWS_REGION", "ap-northeast-1");
     let env_gov = MapAwsEnv::new().with_var("AWS_REGION", "us-gov-east-1");
     let env_empty = MapAwsEnv::new();
@@ -929,7 +930,7 @@ fn test_geo_region_routing_and_model_capabilities() {
                 model_id: "au.anthropic.claude-sonnet-4-5-v1:0",
                 ..Default::default()
             },
-            &env_au,
+            &env_australia,
         ),
         "ap-southeast-2"
     );
@@ -1165,7 +1166,7 @@ async fn test_encode_and_parse_full_converse_parity() {
     ));
     assert!(!is_bedrock_request_metadata_value("bad!value?"));
     let mut raw_meta = BTreeMap::new();
-    raw_meta.insert("".to_owned(), "drop-empty-key".to_owned());
+    raw_meta.insert(String::new(), "drop-empty-key".to_owned());
     raw_meta.insert("bad!key".to_owned(), "ok".to_owned());
     raw_meta.insert("valid_bad_val".to_owned(), "bad?val".to_owned());
     for i in 0..20 {
@@ -1663,10 +1664,12 @@ async fn test_dynamic_broker_403_refresh_and_prefix_binding_and_transient_retrie
         .unwrap();
     srv.await.unwrap();
     assert_eq!(result.finish_reason, ProviderFinishReason::Stop);
-    let auths = captured_auths.lock().unwrap();
-    assert_eq!(auths.len(), 2);
-    assert!(auths[0].contains("AKIASTALEKEY00000001"));
-    assert!(auths[1].contains("AKIAFRESHKEY00000002"));
+    {
+        let auths = captured_auths.lock().unwrap();
+        assert_eq!(auths.len(), 2);
+        assert!(auths[0].contains("AKIASTALEKEY00000001"));
+        assert!(auths[1].contains("AKIAFRESHKEY00000002"));
+    }
 
     // --- 6b. HTTP 400 thinking prefix-binding mismatch -> single strip-and-retry ---
     let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1788,29 +1791,31 @@ async fn test_dynamic_broker_403_refresh_and_prefix_binding_and_transient_retrie
     srv2.await.unwrap();
     assert_eq!(res2.finish_reason, ProviderFinishReason::Stop);
 
-    let bodies = seen_bodies.lock().unwrap();
-    assert_eq!(bodies.len(), 3);
-    // Attempt 0 still had reasoningContent
-    assert!(
-        bodies[0]["messages"][1]["content"][0]
-            .get("reasoningContent")
-            .is_some()
-    );
-    // Attempt 1 (after 400 strip) and Attempt 2 (after 429 retry) had reasoningContent stripped
-    assert!(
-        bodies[1]["messages"][1]["content"][0]
-            .get("reasoningContent")
-            .is_none()
-    );
-    assert_eq!(
-        bodies[1]["messages"][1]["content"][0]["text"],
-        "first reply"
-    );
-    assert!(
-        bodies[2]["messages"][1]["content"][0]
-            .get("reasoningContent")
-            .is_none()
-    );
+    {
+        let bodies = seen_bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 3);
+        // Attempt 0 still had reasoningContent
+        assert!(
+            bodies[0]["messages"][1]["content"][0]
+                .get("reasoningContent")
+                .is_some()
+        );
+        // Attempt 1 (after 400 strip) and Attempt 2 (after 429 retry) had reasoningContent stripped
+        assert!(
+            bodies[1]["messages"][1]["content"][0]
+                .get("reasoningContent")
+                .is_none()
+        );
+        assert_eq!(
+            bodies[1]["messages"][1]["content"][0]["text"],
+            "first reply"
+        );
+        assert!(
+            bodies[2]["messages"][1]["content"][0]
+                .get("reasoningContent")
+                .is_none()
+        );
+    }
 
     // --- 6c. Post-delta in-stream throttlingException MUST NOT retry ---
     let listener3 = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1917,7 +1922,7 @@ async fn test_astra_findings_cache_key_sso_lock_probe_capabilities_and_discovery
 
     std::fs::write(
         aws_dir.join("config"),
-        r#"
+        r"
 [profile dev]
 region = us-west-2
 
@@ -1942,7 +1947,7 @@ credential_process = /bin/true
 role_arn = arn:aws:iam::1:role/Both
 web_identity_token_file = /tmp/tok
 mfa_serial = arn:aws:iam::1:mfa/user
-"#,
+",
     )
     .unwrap();
     std::fs::write(
@@ -2152,7 +2157,7 @@ mfa_serial = arn:aws:iam::1:mfa/user
         .await
         .unwrap();
     assert!(detailed.incomplete);
-    assert!(!detailed.warnings.is_empty());
+    assert_ne!(detailed.warnings, [] as [String; 0]);
     assert_eq!(detailed.models.len(), 1);
     assert_eq!(
         detailed.models[0].underlying_model_id.as_deref(),
@@ -2341,7 +2346,7 @@ async fn test_astra_findings_interleaved_reasoning_order_truncated_tool_live_str
         trunc_res.turn_result.finish_reason,
         ProviderFinishReason::Length
     );
-    assert!(trunc_res.turn_result.tool_calls.is_empty());
+    assert_eq!(trunc_res.turn_result.tool_calls, [] as [ToolCallSpec; 0]);
 
     // Findings #6 & #7: True live incremental streaming (delta 1 arrives BEFORE server sends delta 2!)
     // + messageStart -> throttlingException retry emits RequestAcknowledged EXACTLY ONCE!

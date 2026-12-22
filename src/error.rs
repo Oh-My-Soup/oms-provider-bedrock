@@ -34,22 +34,17 @@ impl fmt::Display for MalformedCorrelationKind {
 ///
 /// Mirrors upstream `bedrockStreamExceptionStatus` in `amazon-bedrock.ts`:
 /// frame headers carry bare shape names in camelCase (`internalServerException`)
-/// or PascalCase (`InternalServerException`); unknown shapes default to `400`
+/// or `PascalCase` (`InternalServerException`); unknown shapes default to `400`
 /// so unrecognized rejections are never retried by accident.
 pub fn bedrock_stream_exception_status(code: &str) -> u16 {
     match code.trim().to_ascii_lowercase().as_str() {
         "accessdeniedexception" => 403,
-        "conflictexception" => 400,
         "internalserverexception" => 500,
-        "modelerrorexception" => 424,
-        "modelnotreadyexception" => 429,
-        "modelstreamerrorexception" => 424,
+        "modelerrorexception" | "modelstreamerrorexception" => 424,
+        "modelnotreadyexception" | "throttlingexception" => 429,
         "modeltimeoutexception" => 408,
         "resourcenotfoundexception" => 404,
-        "servicequotaexceededexception" => 400,
         "serviceunavailableexception" => 503,
-        "throttlingexception" => 429,
-        "validationexception" => 400,
         _ => 400,
     }
 }
@@ -61,7 +56,7 @@ pub const fn is_retryable_status(status: u16) -> bool {
 }
 
 /// Typed errors produced by `oms-provider-bedrock` across AWS credential resolution,
-/// SigV4 signing, binary `application/vnd.amazon.eventstream` framing, Converse
+/// `SigV4` signing, binary `application/vnd.amazon.eventstream` framing, Converse
 /// request encoding, response parsing, and brokered HTTP transport.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum BedrockError {
@@ -105,11 +100,11 @@ pub enum BedrockError {
         retryable: bool,
     },
 
-    /// AWS credential chain resolution failure (env, web identity, profile, SSO, STS, ECS, IMDSv2).
+    /// AWS credential chain resolution failure (env, web identity, profile, SSO, STS, ECS, `IMDSv2`).
     #[error("AWS credential resolution error: {0}")]
     CredentialResolution(String),
 
-    /// AWS SigV4 canonicalization or signing failure.
+    /// AWS `SigV4` canonicalization or signing failure.
     #[error("AWS SigV4 error: {0}")]
     SigV4(String),
 

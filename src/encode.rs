@@ -212,9 +212,10 @@ pub fn compute_projection_digest(
         "region": config.region,
         "model": effective_model(config, plan),
         "messages": plan.messages,
-        "tools": plan.tools.iter().map(|t| &t.tool_id).collect::<Vec<_>>(),
+        "tools": plan.tools.iter().map(|tool| &tool.tool_id).collect::<Vec<_>>(),
     });
-    let bytes = serde_json::to_vec(&digest_input).map_err(|e| BedrockError::Json(e.to_string()))?;
+    let bytes =
+        serde_json::to_vec(&digest_input).map_err(|error| BedrockError::Json(error.to_string()))?;
     Ok(ContentDigest::sha256_of(&bytes))
 }
 
@@ -285,10 +286,10 @@ fn encode_tool_outcome_multimodal(
             let joined = parts.join("\n");
             if output.is_error {
                 let text = if joined.trim().is_empty() {
-                    if !images.is_empty() {
-                        "(see attached image)".to_owned()
-                    } else {
+                    if images.is_empty() {
                         "Tool execution returned an error.".to_owned()
+                    } else {
+                        "(see attached image)".to_owned()
                     }
                 } else {
                     joined
@@ -296,10 +297,10 @@ fn encode_tool_outcome_multimodal(
                 (text, images, true)
             } else {
                 let text = if joined.is_empty() {
-                    if !images.is_empty() {
-                        "(see attached image)".to_owned()
-                    } else {
+                    if images.is_empty() {
                         "(ok)".to_owned()
+                    } else {
+                        "(see attached image)".to_owned()
                     }
                 } else {
                     joined
@@ -410,8 +411,11 @@ fn build_additional_model_request_fields(
             let mut thinking_obj = Map::new();
             thinking_obj.insert("type".to_owned(), Value::String("enabled".to_owned()));
             thinking_obj.insert("budget_tokens".to_owned(), json!(budget_tokens));
-            if let Some(d) = display {
-                thinking_obj.insert("display".to_owned(), Value::String(d.as_str().to_owned()));
+            if let Some(mode) = display {
+                thinking_obj.insert(
+                    "display".to_owned(),
+                    Value::String(mode.as_str().to_owned()),
+                );
             }
             let prefix_binding = if let Some(behavior) = prefix_mismatch {
                 thinking_obj.insert(
@@ -435,8 +439,11 @@ fn build_additional_model_request_fields(
         BedrockThinkingConfig::Adaptive { effort, display } => {
             let mut thinking_obj = Map::new();
             thinking_obj.insert("type".to_owned(), Value::String("adaptive".to_owned()));
-            if let Some(d) = display {
-                thinking_obj.insert("display".to_owned(), Value::String(d.as_str().to_owned()));
+            if let Some(mode) = display {
+                thinking_obj.insert(
+                    "display".to_owned(),
+                    Value::String(mode.as_str().to_owned()),
+                );
             }
             let prefix_binding = if let Some(behavior) = prefix_mismatch {
                 thinking_obj.insert(
@@ -473,12 +480,11 @@ fn wire_messages_contain_tools(wire_messages: &[Value]) -> bool {
     wire_messages.iter().any(|msg| {
         msg.get("content")
             .and_then(Value::as_array)
-            .map(|blocks| {
-                blocks
-                    .iter()
-                    .any(|b| b.get("toolUse").is_some() || b.get("toolResult").is_some())
+            .is_some_and(|blocks| {
+                blocks.iter().any(|block| {
+                    block.get("toolUse").is_some() || block.get("toolResult").is_some()
+                })
             })
-            .unwrap_or(false)
     })
 }
 
@@ -536,7 +542,7 @@ pub fn encode_converse_request_with_options(
     let model = effective_model(config, plan).to_owned();
     let endpoint_url = config.endpoint_url_for_model(&model)?;
     let mut compat_key = config.compatibility_key();
-    compat_key.endpoint = endpoint_url.clone();
+    compat_key.endpoint.clone_from(&endpoint_url);
 
     // Load compatible signed/redacted reasoning ReplayAttachments indexed by TurnId -> block_index.
     let mut signed_by_turn: HashMap<TurnId, BTreeMap<usize, Vec<BedrockReasoningBlockKind>>> =
@@ -551,9 +557,9 @@ pub fn encode_converse_request_with_options(
             if let Some(store) = opts.replay_store {
                 if let Some(bytes) = load_verified_payload(store, &att.payload_ref)? {
                     let payload: BedrockSignedReasoningPayload = serde_json::from_slice(&bytes)
-                        .map_err(|e| {
+                        .map_err(|error| {
                             BedrockError::ReplayIntegrityError(format!(
-                                "invalid BedrockSignedReasoningPayload in {}: {e}",
+                                "invalid BedrockSignedReasoningPayload in {}: {error}",
                                 att.payload_ref
                             ))
                         })?;
@@ -599,8 +605,7 @@ pub fn encode_converse_request_with_options(
     let mut covered_entries: Vec<u64> = Vec::with_capacity(plan.messages.len());
 
     let mut idx = 0usize;
-    while idx < plan.messages.len() {
-        let msg = &plan.messages[idx];
+    while let Some(msg) = plan.messages.get(idx) {
         covered_entries.push(msg.entry_id);
 
         match msg.role {
@@ -655,8 +660,8 @@ pub fn encode_converse_request_with_options(
                 let mut att_signed: VecDeque<Value> = VecDeque::new();
                 if let Some(by_idx) = signed_by_turn.remove(&msg.turn_id) {
                     for (_b_idx, kinds) in by_idx {
-                        let has_redacted = kinds.iter().any(|k| {
-                            matches!(k, BedrockReasoningBlockKind::Redacted { redacted_content } if !redacted_content.is_empty())
+                        let has_redacted = kinds.iter().any(|kind| {
+                            matches!(kind, BedrockReasoningBlockKind::Redacted { redacted_content } if !redacted_content.is_empty())
                         });
                         for rb in kinds {
                             match rb {
@@ -703,8 +708,7 @@ pub fn encode_converse_request_with_options(
                             }
                         }
                         ContentBlock::Reasoning { text, signature } => {
-                            let is_unsigned =
-                                signature.as_deref().map(str::is_empty).unwrap_or(true);
+                            let is_unsigned = signature.as_deref().is_none_or(str::is_empty);
                             if skip_next_unsigned_reasoning_sibling && is_unsigned {
                                 skip_next_unsigned_reasoning_sibling = false;
                                 continue;
@@ -745,13 +749,10 @@ pub fn encode_converse_request_with_options(
                             if spec.execution_owner != ExecutionOwner::Host {
                                 continue;
                             }
-                            let native_id = spec
-                                .provider_call_id
-                                .as_ref()
-                                .map(|id| id.as_str().to_owned())
-                                .unwrap_or_else(|| {
-                                    format!("call_{}", spec.logical_call_id.as_u64())
-                                });
+                            let native_id = spec.provider_call_id.as_ref().map_or_else(
+                                || format!("call_{}", spec.logical_call_id.as_u64()),
+                                |id| id.as_str().to_owned(),
+                            );
                             logical_to_native_id.insert(spec.logical_call_id, native_id.clone());
                             last_assistant_call_order.push(native_id.clone());
                             let input = if spec.arguments_json.is_object() {
@@ -802,10 +803,14 @@ pub fn encode_converse_request_with_options(
                     &mut hoisted_images,
                 );
                 let mut next = idx + 1;
-                while next < plan.messages.len() && plan.messages[next].role == MessageRole::Tool {
-                    covered_entries.push(plan.messages[next].entry_id);
+                while let Some(tool_msg) = plan
+                    .messages
+                    .get(next)
+                    .filter(|candidate| candidate.role == MessageRole::Tool)
+                {
+                    covered_entries.push(tool_msg.entry_id);
                     collect_tool_results_from_msg(
-                        &plan.messages[next],
+                        tool_msg,
                         &logical_to_native_id,
                         opts.image_resolver,
                         config.requires_tool_result_image_hoisting,
@@ -827,7 +832,8 @@ pub fn encode_converse_request_with_options(
                     });
                 }
 
-                let mut content: Vec<Value> = tool_results.into_iter().map(|(_, v)| v).collect();
+                let mut content: Vec<Value> =
+                    tool_results.into_iter().map(|(_, block)| block).collect();
                 content.extend(hoisted_images);
                 push_or_merge_user_message(&mut wire_messages, content);
                 idx = next;
@@ -959,7 +965,7 @@ pub fn encode_converse_request_with_options(
     if !sanitized_meta.is_empty() {
         let meta_obj: Map<String, Value> = sanitized_meta
             .into_iter()
-            .map(|(k, v)| (k, Value::String(v)))
+            .map(|(key, value)| (key, Value::String(value)))
             .collect();
         root.insert("requestMetadata".to_owned(), Value::Object(meta_obj));
     }
@@ -980,7 +986,8 @@ pub fn encode_converse_request_with_options(
     }
 
     let body = Value::Object(root);
-    let body_bytes = serde_json::to_vec(&body).map_err(|e| BedrockError::Json(e.to_string()))?;
+    let body_bytes =
+        serde_json::to_vec(&body).map_err(|error| BedrockError::Json(error.to_string()))?;
     let next_projection_digest = compute_projection_digest(config, plan)?;
 
     Ok(EncodedConverseRequest {

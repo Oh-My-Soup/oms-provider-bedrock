@@ -10,12 +10,12 @@
 //!      cache lookup, transparent OIDC `refresh_token` exchange with atomic `0o600` cache write-back)
 //!    - `role_arn` chaining (cycle-guarded recursive `source_profile`, `web_identity_token_file`,
 //!      `credential_source` in `Environment|EcsContainer|Ec2InstanceMetadata`, `external_id`,
-//!      `duration_seconds`, clear error on non-interactive `mfa_serial`, SigV4 STS `AssumeRole`)
+//!      `duration_seconds`, clear error on non-interactive `mfa_serial`, `SigV4` STS `AssumeRole`)
 //!    - `credential_process` (botocore-compatible POSIX tokenizer, direct exec without shell,
 //!      explicitly gated by `allow_credential_process`)
 //! 4. ECS / Container credentials (`AWS_CONTAINER_CREDENTIALS_RELATIVE_URI` or HTTPS/loopback/metadata
 //!    `AWS_CONTAINER_CREDENTIALS_FULL_URI` + `AWS_CONTAINER_AUTHORIZATION_TOKEN[_FILE]`)
-//! 5. EC2 IMDSv2 (`PUT /latest/api/token` + role credentials, respecting `AWS_EC2_METADATA_DISABLED=true`,
+//! 5. EC2 `IMDSv2` (`PUT /latest/api/token` + role credentials, respecting `AWS_EC2_METADATA_DISABLED=true`,
 //!    IPv4 `169.254.169.254` and IPv6 `[fd00:ec2::254]`, 1s bounded timeout).
 //!
 //! # Security Guarantees
@@ -70,14 +70,14 @@ pub const DEFAULT_EXPIRY_SKEW_MS: u64 = 60_000;
 /// Default TTL (5 minutes) for file-sourced credentials carrying an `aws_session_token` without
 /// an explicit expiration timestamp (e.g. `aws-vault` / `saml2aws` rotations).
 pub const FILE_SESSION_CREDS_TTL_MS: u64 = 5 * 60_000;
-/// Default timeout for EC2 IMDSv2 link-local metadata requests (1 second).
+/// Default timeout for EC2 `IMDSv2` link-local metadata requests (1 second).
 pub const DEFAULT_IMDS_TIMEOUT_MS: u64 = 1_000;
 /// Default timeout for STS, SSO, and ECS credential exchanges (15 seconds).
 pub const DEFAULT_STS_TIMEOUT_MS: u64 = 15_000;
 /// Default timeout for external `credential_process` execution (30 seconds).
 pub const DEFAULT_CREDENTIAL_PROCESS_TIMEOUT_MS: u64 = 30_000;
 
-/// Minimal HTTP request DTO used by [`AwsHttpTransport`] for STS, SSO, ECS, IMDSv2, and discovery.
+/// Minimal HTTP request DTO used by [`AwsHttpTransport`] for STS, SSO, ECS, `IMDSv2`, and discovery.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AwsHttpRequest {
     pub method: String,
@@ -95,7 +95,7 @@ pub struct AwsHttpResponse {
     pub body: Vec<u8>,
 }
 
-/// Pluggable HTTP transport for AWS control-plane and credential endpoints (STS, SSO, ECS, IMDSv2,
+/// Pluggable HTTP transport for AWS control-plane and credential endpoints (STS, SSO, ECS, `IMDSv2`,
 /// Bedrock model discovery) so all resolution paths are 100% unit-testable offline.
 #[async_trait]
 pub trait AwsHttpTransport: Send + Sync {
@@ -123,16 +123,18 @@ impl ReqwestAwsTransport {
         let public_client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .build()
-            .map_err(|e| {
-                BedrockError::CredentialResolution(format!("failed to build AWS HTTP client: {e}"))
+            .map_err(|error| {
+                BedrockError::CredentialResolution(format!(
+                    "failed to build AWS HTTP client: {error}"
+                ))
             })?;
         let local_client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
             .build()
-            .map_err(|e| {
+            .map_err(|error| {
                 BedrockError::CredentialResolution(format!(
-                    "failed to build AWS link-local HTTP client: {e}"
+                    "failed to build AWS link-local HTTP client: {error}"
                 ))
             })?;
         Ok(Self {
@@ -176,43 +178,50 @@ fn is_local_or_metadata_host(url: &Url) -> bool {
 #[async_trait]
 impl AwsHttpTransport for ReqwestAwsTransport {
     async fn send(&self, req: AwsHttpRequest) -> Result<AwsHttpResponse, BedrockError> {
-        let parsed = Url::parse(&req.url).map_err(|e| {
-            BedrockError::CredentialResolution(format!("invalid AWS HTTP URL `{}`: {e}", req.url))
+        let parsed = Url::parse(&req.url).map_err(|error| {
+            BedrockError::CredentialResolution(format!(
+                "invalid AWS HTTP URL `{}`: {error}",
+                req.url
+            ))
         })?;
         let client = if is_local_or_metadata_host(&parsed) {
             &self.local_client
         } else {
             &self.public_client
         };
-        let method = reqwest::Method::from_bytes(req.method.trim().as_bytes()).map_err(|e| {
-            BedrockError::CredentialResolution(format!("invalid HTTP method `{}`: {e}", req.method))
-        })?;
+        let method =
+            reqwest::Method::from_bytes(req.method.trim().as_bytes()).map_err(|error| {
+                BedrockError::CredentialResolution(format!(
+                    "invalid HTTP method `{}`: {error}",
+                    req.method
+                ))
+            })?;
 
         let mut builder = client
             .request(method, parsed)
             .timeout(Duration::from_millis(req.timeout_ms.max(100)));
-        for (k, v) in &req.headers {
-            builder = builder.header(k.as_str(), v.as_str());
+        for (name, value) in &req.headers {
+            builder = builder.header(name.as_str(), value.as_str());
         }
         if !req.body.is_empty() {
             builder = builder.body(req.body);
         }
 
-        let resp = builder.send().await.map_err(|e| {
+        let resp = builder.send().await.map_err(|error| {
             BedrockError::CredentialResolution(scrub_aws_secrets_in_text(&format!(
-                "AWS HTTP request failed: {e}"
+                "AWS HTTP request failed: {error}"
             )))
         })?;
         let status = resp.status().as_u16();
         let mut headers = BTreeMap::new();
-        for (k, v) in resp.headers() {
-            if let Ok(val) = v.to_str() {
-                headers.insert(k.as_str().to_ascii_lowercase(), val.to_owned());
+        for (name, value) in resp.headers() {
+            if let Ok(val) = value.to_str() {
+                headers.insert(name.as_str().to_ascii_lowercase(), val.to_owned());
             }
         }
-        let body = resp.bytes().await.map_err(|e| {
+        let body = resp.bytes().await.map_err(|error| {
             BedrockError::CredentialResolution(format!(
-                "failed reading AWS HTTP response body: {e}"
+                "failed reading AWS HTTP response body: {error}"
             ))
         })?;
         Ok(AwsHttpResponse {
@@ -254,7 +263,7 @@ pub struct AwsCredentialChainOptions {
     pub expiry_skew_ms: u64,
     /// TTL cap for file-sourced static credentials that include an `aws_session_token` (default: 5m).
     pub file_session_ttl_ms: u64,
-    /// Bounded timeout for EC2 IMDSv2 link-local HTTP calls (default: 1s).
+    /// Bounded timeout for EC2 `IMDSv2` link-local HTTP calls (default: 1s).
     pub imds_timeout_ms: u64,
     /// Bounded timeout for STS / SSO / ECS HTTP calls (default: 15s).
     pub sts_timeout_ms: u64,
@@ -329,7 +338,7 @@ impl fmt::Debug for AwsCredentialChain {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AwsCredentialChain")
             .field("options", &self.options)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -379,7 +388,9 @@ impl AwsCredentialChain {
         explicit_profile: Option<&str>,
         explicit_region: Option<&str>,
     ) -> Result<ResolvedAwsCredentials, BedrockError> {
-        let normalized_explicit = explicit_profile.map(str::trim).filter(|s| !s.is_empty());
+        let normalized_explicit = explicit_profile
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
         let profile = resolve_aws_profile_with_env(normalized_explicit, self.env.as_ref());
         let region =
             resolve_aws_region_with_env(explicit_region, normalized_explicit, self.env.as_ref());
@@ -451,9 +462,9 @@ impl AwsCredentialChain {
         let mut guard = self.cache.lock().await;
         self.generation.fetch_add(1, Ordering::AcqRel);
         let before = guard.len();
-        guard.retain(|k, _| {
-            let profile_matches = profile.map(|p| k.profile == p).unwrap_or(true);
-            let region_matches = region.map(|r| k.region == r).unwrap_or(true);
+        guard.retain(|key, _| {
+            let profile_matches = profile.is_none_or(|wanted| key.profile == wanted);
+            let region_matches = region.is_none_or(|wanted| key.region == wanted);
             !(profile_matches && region_matches)
         });
         guard.len() < before
@@ -600,7 +611,7 @@ impl AwsCredentialChain {
                 .get("region")
                 .map(String::as_str)
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
+                .filter(|value| !value.is_empty())
                 .unwrap_or(region);
 
             // 3a. Role chaining (`role_arn`)
@@ -611,11 +622,12 @@ impl AwsCredentialChain {
                     )));
                 }
 
-                let session_name = non_empty(&merged, "role_session_name")
-                    .map(ToOwned::to_owned)
-                    .unwrap_or_else(|| format!("oms-bedrock-{}", sanitize_session_name(profile)));
-                let duration_secs =
-                    non_empty(&merged, "duration_seconds").and_then(|s| s.parse::<u32>().ok());
+                let session_name = non_empty(&merged, "role_session_name").map_or_else(
+                    || format!("oms-bedrock-{}", sanitize_session_name(profile)),
+                    ToOwned::to_owned,
+                );
+                let duration_secs = non_empty(&merged, "duration_seconds")
+                    .and_then(|text| text.parse::<u32>().ok());
                 let external_id = non_empty(&merged, "external_id");
 
                 if let Some(token_file) = non_empty(&merged, "web_identity_token_file") {
@@ -809,15 +821,15 @@ impl AwsCredentialChain {
 
             // Always reread from disk after acquiring the per-cache-file lock so a waiter
             // sees any freshly persisted accessToken / refreshToken written by another profile.
-            let raw = std::fs::read_to_string(&cache_file).map_err(|e| {
+            let raw = std::fs::read_to_string(&cache_file).map_err(|error| {
                 BedrockError::CredentialResolution(format!(
-                    "AWS SSO cache file `{}` missing or unreadable for profile `{profile}` ({e}); run `aws sso login --profile {profile}`",
+                    "AWS SSO cache file `{}` missing or unreadable for profile `{profile}` ({error}); run `aws sso login --profile {profile}`",
                     cache_file.display()
                 ))
             })?;
-            let mut token_doc: Value = serde_json::from_str(&raw).map_err(|e| {
+            let mut token_doc: Value = serde_json::from_str(&raw).map_err(|error| {
                 BedrockError::CredentialResolution(format!(
-                    "invalid JSON in AWS SSO cache `{}`: {e}",
+                    "invalid JSON in AWS SSO cache `{}`: {error}",
                     cache_file.display()
                 ))
             })?;
@@ -832,7 +844,7 @@ impl AwsCredentialChain {
                 .get("accessToken")
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned)
-                .filter(|s| !s.is_empty());
+                .filter(|value| !value.is_empty());
 
             let needs_refresh = access_token.is_none()
                 || expires_ms <= now_ms.saturating_add(self.options.expiry_skew_ms);
@@ -841,15 +853,15 @@ impl AwsCredentialChain {
                 let refresh_token = token_doc
                     .get("refreshToken")
                     .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty());
+                    .filter(|value| !value.is_empty());
                 let client_id = token_doc
                     .get("clientId")
                     .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty());
+                    .filter(|value| !value.is_empty());
                 let client_secret = token_doc
                     .get("clientSecret")
                     .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty());
+                    .filter(|value| !value.is_empty());
 
                 if let (Some(rt), Some(cid), Some(csec)) = (refresh_token, client_id, client_secret)
                 {
@@ -860,7 +872,7 @@ impl AwsCredentialChain {
                         "clientSecret": csec,
                         "refreshToken": rt,
                     }))
-                    .map_err(|e| BedrockError::Json(e.to_string()))?;
+                    .map_err(|error| BedrockError::Json(error.to_string()))?;
 
                     let mut headers = BTreeMap::new();
                     headers.insert("content-type".to_owned(), "application/json".to_owned());
@@ -883,15 +895,15 @@ impl AwsCredentialChain {
                             excerpt.trim()
                         )));
                     }
-                    let refreshed: Value = serde_json::from_slice(&resp.body).map_err(|e| {
+                    let refreshed: Value = serde_json::from_slice(&resp.body).map_err(|error| {
                         BedrockError::CredentialResolution(format!(
-                            "invalid JSON from AWS SSO OIDC refresh: {e}"
+                            "invalid JSON from AWS SSO OIDC refresh: {error}"
                         ))
                     })?;
                     let new_access = refreshed
                         .get("accessToken")
                         .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
+                        .filter(|value| !value.is_empty())
                         .ok_or_else(|| {
                             BedrockError::CredentialResolution(
                                 "AWS SSO OIDC refresh response missing `accessToken`".to_owned(),
@@ -914,7 +926,7 @@ impl AwsCredentialChain {
                         if let Some(new_rt) = refreshed
                             .get("refreshToken")
                             .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty())
+                            .filter(|value| !value.is_empty())
                         {
                             obj.insert("refreshToken".to_owned(), Value::String(new_rt.to_owned()));
                         }
@@ -965,9 +977,9 @@ impl AwsCredentialChain {
             )));
         }
 
-        let doc: Value = serde_json::from_slice(&resp.body).map_err(|e| {
+        let doc: Value = serde_json::from_slice(&resp.body).map_err(|error| {
             BedrockError::CredentialResolution(format!(
-                "invalid JSON from AWS SSO GetRoleCredentials: {e}"
+                "invalid JSON from AWS SSO GetRoleCredentials: {error}"
             ))
         })?;
         let rc = doc
@@ -982,7 +994,7 @@ impl AwsCredentialChain {
         let access_key_id = rc
             .get("accessKeyId")
             .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
+            .filter(|value| !value.is_empty())
             .ok_or_else(|| {
                 BedrockError::CredentialResolution("AWS SSO missing `accessKeyId`".to_owned())
             })?
@@ -990,7 +1002,7 @@ impl AwsCredentialChain {
         let secret_access_key = rc
             .get("secretAccessKey")
             .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
+            .filter(|value| !value.is_empty())
             .ok_or_else(|| {
                 BedrockError::CredentialResolution("AWS SSO missing `secretAccessKey`".to_owned())
             })?
@@ -998,7 +1010,7 @@ impl AwsCredentialChain {
         let session_token = rc
             .get("sessionToken")
             .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
+            .filter(|value| !value.is_empty())
             .map(ToOwned::to_owned);
         let expiration = rc
             .get("expiration")
@@ -1024,9 +1036,9 @@ impl AwsCredentialChain {
         duration_seconds: Option<u32>,
         region: &str,
     ) -> Result<ResolvedAwsCredentials, BedrockError> {
-        let token = std::fs::read_to_string(token_file).map_err(|e| {
+        let token = std::fs::read_to_string(token_file).map_err(|error| {
             BedrockError::CredentialResolution(format!(
-                "failed reading AWS web identity token file `{token_file}`: {e}"
+                "failed reading AWS web identity token file `{token_file}`: {error}"
             ))
         })?;
         let token = token.trim();
@@ -1043,7 +1055,8 @@ impl AwsCredentialChain {
             encode_rfc3986(token),
         );
         if let Some(dur) = duration_seconds {
-            form.push_str(&format!("&DurationSeconds={dur}"));
+            form.push_str("&DurationSeconds=");
+            form.push_str(&dur.to_string());
         }
 
         let sts_url = sts_endpoint_url(region);
@@ -1068,7 +1081,10 @@ impl AwsCredentialChain {
         parse_sts_credentials_xml(&resp, "STS AssumeRoleWithWebIdentity", "web_identity")
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "private helper taking the independent STS AssumeRole parameters"
+    )]
     async fn assume_role(
         &self,
         source_creds: &AwsCredentials,
@@ -1085,15 +1101,17 @@ impl AwsCredentialChain {
             encode_rfc3986(session_name),
         );
         if let Some(ext) = external_id {
-            form.push_str(&format!("&ExternalId={}", encode_rfc3986(ext)));
+            form.push_str("&ExternalId=");
+            form.push_str(&encode_rfc3986(ext));
         }
         if let Some(dur) = duration_seconds {
-            form.push_str(&format!("&DurationSeconds={dur}"));
+            form.push_str("&DurationSeconds=");
+            form.push_str(&dur.to_string());
         }
 
         let sts_url = sts_endpoint_url(region);
-        let parsed = Url::parse(&sts_url).map_err(|e| {
-            BedrockError::CredentialResolution(format!("invalid STS URL `{sts_url}`: {e}"))
+        let parsed = Url::parse(&sts_url).map_err(|error| {
+            BedrockError::CredentialResolution(format!("invalid STS URL `{sts_url}`: {error}"))
         })?;
         let host = parsed.host_str().unwrap_or("sts.amazonaws.com").to_owned();
         let body_bytes = form.into_bytes();
@@ -1146,23 +1164,31 @@ impl AwsCredentialChain {
         )
     }
 
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "killing and reaping the child is best-effort; the original failure is returned"
+    )]
     async fn run_credential_process(
         &self,
         profile: &str,
         cmd_line: &str,
     ) -> Result<ResolvedAwsCredentials, BedrockError> {
         let argv = parse_posix_command(cmd_line)?;
-        let mut cmd = tokio::process::Command::new(&argv[0]);
-        cmd.args(&argv[1..]);
+        let Some((program, program_args)) = argv.split_first() else {
+            return Err(BedrockError::CredentialResolution(
+                "credential_process command is empty".to_owned(),
+            ));
+        };
+        let mut cmd = tokio::process::Command::new(program);
+        cmd.args(program_args);
         cmd.stdin(std::process::Stdio::null());
         cmd.stdout(std::process::Stdio::piped());
         cmd.stderr(std::process::Stdio::piped());
         cmd.kill_on_drop(true);
 
-        let mut child = cmd.spawn().map_err(|e| {
+        let mut child = cmd.spawn().map_err(|error| {
             BedrockError::CredentialResolution(format!(
-                "failed executing credential_process `{}` for profile `{profile}`: {e}",
-                argv[0]
+                "failed executing credential_process `{program}` for profile `{profile}`: {error}"
             ))
         })?;
 
@@ -1172,15 +1198,15 @@ impl AwsCredentialChain {
             use tokio::io::AsyncReadExt as _;
             let read_out = async {
                 let mut buf = Vec::new();
-                if let Some(ref mut s) = stdout_pipe {
-                    s.read_to_end(&mut buf).await?;
+                if let Some(ref mut pipe) = stdout_pipe {
+                    pipe.read_to_end(&mut buf).await?;
                 }
                 Ok::<Vec<u8>, std::io::Error>(buf)
             };
             let read_err = async {
                 let mut buf = Vec::new();
-                if let Some(ref mut s) = stderr_pipe {
-                    s.read_to_end(&mut buf).await?;
+                if let Some(ref mut pipe) = stderr_pipe {
+                    pipe.read_to_end(&mut buf).await?;
                 }
                 Ok::<Vec<u8>, std::io::Error>(buf)
             };
@@ -1202,12 +1228,11 @@ impl AwsCredentialChain {
         .await
         {
             Ok(Ok(out)) => out,
-            Ok(Err(e)) => {
+            Ok(Err(error)) => {
                 let _ = child.start_kill();
                 let _ = child.wait().await;
                 return Err(BedrockError::CredentialResolution(format!(
-                    "failed waiting on credential_process `{}` for profile `{profile}`: {e}",
-                    argv[0]
+                    "failed waiting on credential_process `{program}` for profile `{profile}`: {error}"
                 )));
             }
             Err(_) => {
@@ -1230,9 +1255,9 @@ impl AwsCredentialChain {
             )));
         }
 
-        let doc: Value = serde_json::from_slice(&output.stdout).map_err(|e| {
+        let doc: Value = serde_json::from_slice(&output.stdout).map_err(|error| {
             BedrockError::CredentialResolution(format!(
-                "credential_process returned invalid JSON for profile `{profile}`: {e}"
+                "credential_process returned invalid JSON for profile `{profile}`: {error}"
             ))
         })?;
         let version = doc.get("Version").and_then(Value::as_u64).unwrap_or(0);
@@ -1244,7 +1269,7 @@ impl AwsCredentialChain {
         let access_key_id = doc
             .get("AccessKeyId")
             .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
+            .filter(|value| !value.is_empty())
             .ok_or_else(|| {
                 BedrockError::CredentialResolution(
                     "credential_process response missing `AccessKeyId`".to_owned(),
@@ -1254,7 +1279,7 @@ impl AwsCredentialChain {
         let secret_access_key = doc
             .get("SecretAccessKey")
             .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
+            .filter(|value| !value.is_empty())
             .ok_or_else(|| {
                 BedrockError::CredentialResolution(
                     "credential_process response missing `SecretAccessKey`".to_owned(),
@@ -1264,7 +1289,7 @@ impl AwsCredentialChain {
         let session_token = doc
             .get("SessionToken")
             .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
+            .filter(|value| !value.is_empty())
             .map(ToOwned::to_owned);
         // Optional Expiration: when absent or malformed, set expires_at to now so we don't cache indefinitely.
         let expires_at_unix_ms = doc
@@ -1291,9 +1316,9 @@ impl AwsCredentialChain {
             };
             format!("http://169.254.170.2{normalized}")
         } else if let Some(full) = self.env.get("AWS_CONTAINER_CREDENTIALS_FULL_URI") {
-            let parsed = Url::parse(&full).map_err(|e| {
+            let parsed = Url::parse(&full).map_err(|error| {
                 BedrockError::CredentialResolution(format!(
-                    "invalid AWS_CONTAINER_CREDENTIALS_FULL_URI `{full}`: {e}"
+                    "invalid AWS_CONTAINER_CREDENTIALS_FULL_URI `{full}`: {error}"
                 ))
             })?;
             let allowed = parsed.scheme() == "https"
@@ -1311,9 +1336,9 @@ impl AwsCredentialChain {
         let mut headers = BTreeMap::new();
         headers.insert("accept".to_owned(), "application/json".to_owned());
         if let Some(auth_file) = self.env.get("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE") {
-            let tok = std::fs::read_to_string(&auth_file).map_err(|e| {
+            let tok = std::fs::read_to_string(&auth_file).map_err(|error| {
                 BedrockError::CredentialResolution(format!(
-                    "failed reading AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE `{auth_file}`: {e}"
+                    "failed reading AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE `{auth_file}`: {error}"
                 ))
             })?;
             let trimmed = tok.trim();
@@ -1381,7 +1406,7 @@ impl AwsCredentialChain {
             })
             .await
         {
-            Ok(r) if (200..300).contains(&r.status) => r,
+            Ok(response) if (200..300).contains(&response.status) => response,
             _ => return Ok(None),
         };
         let imds_token = String::from_utf8_lossy(&token_resp.body).trim().to_owned();
@@ -1403,11 +1428,15 @@ impl AwsCredentialChain {
             })
             .await
         {
-            Ok(r) if (200..300).contains(&r.status) => r,
+            Ok(response) if (200..300).contains(&response.status) => response,
             _ => return Ok(None),
         };
         let role_list = String::from_utf8_lossy(&roles_resp.body);
-        let Some(role_name) = role_list.lines().map(str::trim).find(|l| !l.is_empty()) else {
+        let Some(role_name) = role_list
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+        else {
             return Ok(None);
         };
 
@@ -1443,15 +1472,15 @@ fn non_empty<'a>(map: &'a BTreeMap<String, String>, key: &str) -> Option<&'a str
     map.get(key)
         .map(String::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|value| !value.is_empty())
 }
 
 fn sanitize_session_name(raw: &str) -> String {
     let cleaned: String = raw
         .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '=' | ',' | '.' | '@' | '-' | '_') {
-                c
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '=' | ',' | '.' | '@' | '-' | '_') {
+                ch
             } else {
                 '_'
             }
@@ -1467,11 +1496,11 @@ fn sanitize_session_name(raw: &str) -> String {
 
 /// Resolve the regional STS endpoint URL (honoring `cn-*` partition suffix).
 pub fn sts_endpoint_url(region: &str) -> String {
-    let r = region.trim();
-    if r.starts_with("cn-") {
-        format!("https://sts.{r}.amazonaws.com.cn/")
+    let trimmed = region.trim();
+    if trimmed.starts_with("cn-") {
+        format!("https://sts.{trimmed}.amazonaws.com.cn/")
     } else {
-        format!("https://sts.{r}.amazonaws.com/")
+        format!("https://sts.{trimmed}.amazonaws.com/")
     }
 }
 
@@ -1492,12 +1521,12 @@ fn is_allowed_ecs_http_host(url: &Url) -> bool {
         }
         match ip {
             IpAddr::V4(v4) => {
-                let o = v4.octets();
-                o == [169, 254, 170, 2] || o == [169, 254, 170, 23]
+                let octets = v4.octets();
+                octets == [169, 254, 170, 2] || octets == [169, 254, 170, 23]
             }
             IpAddr::V6(v6) => {
-                let s = v6.segments();
-                s == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0023]
+                let segments = v6.segments();
+                segments == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0023]
             }
         }
     } else {
@@ -1524,16 +1553,16 @@ fn parse_sts_credentials_xml(
     }
 
     let access_key_id = extract_xml_tag(&xml, "AccessKeyId")
-        .filter(|s| !s.is_empty())
+        .filter(|value| !value.is_empty())
         .ok_or_else(|| {
             BedrockError::CredentialResolution(format!("{op_name} XML missing `<AccessKeyId>`"))
         })?;
     let secret_access_key = extract_xml_tag(&xml, "SecretAccessKey")
-        .filter(|s| !s.is_empty())
+        .filter(|value| !value.is_empty())
         .ok_or_else(|| {
             BedrockError::CredentialResolution(format!("{op_name} XML missing `<SecretAccessKey>`"))
         })?;
-    let session_token = extract_xml_tag(&xml, "SessionToken").filter(|s| !s.is_empty());
+    let session_token = extract_xml_tag(&xml, "SessionToken").filter(|value| !value.is_empty());
     let exp_raw = extract_xml_tag(&xml, "Expiration");
     let expires_at = exp_raw
         .as_deref()
@@ -1556,13 +1585,13 @@ fn parse_aws_metadata_json(
     op_name: &str,
     source: &str,
 ) -> Result<ResolvedAwsCredentials, BedrockError> {
-    let doc: Value = serde_json::from_slice(body).map_err(|e| {
-        BedrockError::CredentialResolution(format!("{op_name} returned invalid JSON: {e}"))
+    let doc: Value = serde_json::from_slice(body).map_err(|error| {
+        BedrockError::CredentialResolution(format!("{op_name} returned invalid JSON: {error}"))
     })?;
     let access_key_id = doc
         .get("AccessKeyId")
         .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
+        .filter(|value| !value.is_empty())
         .ok_or_else(|| {
             BedrockError::CredentialResolution(format!("{op_name} missing `AccessKeyId`"))
         })?
@@ -1570,7 +1599,7 @@ fn parse_aws_metadata_json(
     let secret_access_key = doc
         .get("SecretAccessKey")
         .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
+        .filter(|value| !value.is_empty())
         .ok_or_else(|| {
             BedrockError::CredentialResolution(format!("{op_name} missing `SecretAccessKey`"))
         })?
@@ -1579,7 +1608,7 @@ fn parse_aws_metadata_json(
         .get("Token")
         .or_else(|| doc.get("SessionToken"))
         .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
+        .filter(|value| !value.is_empty())
         .map(ToOwned::to_owned);
     let expires_at = doc
         .get("Expiration")
@@ -1602,19 +1631,14 @@ fn parse_aws_metadata_json(
 pub fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {
     let open_prefix = format!("<{tag}");
     let close_tag = format!("</{tag}>");
-    let mut search_from = 0usize;
-    while let Some(rel_start) = xml[search_from..].find(&open_prefix) {
-        let start = search_from + rel_start;
-        let after_name = start + open_prefix.len();
-        let next_byte = xml.as_bytes().get(after_name).copied();
-        if !matches!(next_byte, Some(b'>' | b' ' | b'\t' | b'\r' | b'\n')) {
-            search_from = after_name;
+    let mut rest = xml;
+    while let Some((_, after_name)) = rest.split_once(open_prefix.as_str()) {
+        if !after_name.starts_with(['>', ' ', '\t', '\r', '\n']) {
+            rest = after_name;
             continue;
         }
-        let open_end = xml[after_name..].find('>')? + after_name;
-        let content_start = open_end + 1;
-        let close_rel = xml[content_start..].find(&close_tag)?;
-        let raw = &xml[content_start..content_start + close_rel];
+        let (_, content) = after_name.split_once('>')?;
+        let (raw, _) = content.split_once(close_tag.as_str())?;
         return Some(unescape_xml_entities(raw.trim()));
     }
     None
@@ -1625,38 +1649,34 @@ fn unescape_xml_entities(input: &str) -> String {
         return input.to_owned();
     }
     let mut out = String::with_capacity(input.len());
-    let bytes = input.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'&' {
-            if let Some(semi_rel) = input[i..].find(';') {
-                let entity = &input[i + 1..i + semi_rel];
-                let decoded = match entity {
-                    "amp" => Some('&'),
-                    "lt" => Some('<'),
-                    "gt" => Some('>'),
-                    "quot" => Some('"'),
-                    "apos" => Some('\''),
-                    _ if entity.starts_with("#x") || entity.starts_with("#X") => {
-                        u32::from_str_radix(&entity[2..], 16)
-                            .ok()
-                            .and_then(char::from_u32)
-                    }
-                    _ if entity.starts_with('#') => {
-                        entity[1..].parse::<u32>().ok().and_then(char::from_u32)
-                    }
-                    _ => None,
-                };
-                if let Some(ch) = decoded {
-                    out.push(ch);
-                    i += semi_rel + 1;
-                    continue;
-                }
+    let mut rest = input;
+    while let Some(ch) = rest.chars().next() {
+        if let Some((entity, tail)) = rest
+            .strip_prefix('&')
+            .and_then(|after| after.split_once(';'))
+        {
+            let decoded = match entity {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                _ => entity
+                    .strip_prefix('#')
+                    .and_then(|number| match number.strip_prefix(['x', 'X']) {
+                        Some(hex_digits) => u32::from_str_radix(hex_digits, 16).ok(),
+                        None => number.parse::<u32>().ok(),
+                    })
+                    .and_then(char::from_u32),
+            };
+            if let Some(unescaped) = decoded {
+                out.push(unescaped);
+                rest = tail;
+                continue;
             }
         }
-        let ch = input[i..].chars().next().unwrap();
         out.push(ch);
-        i += ch.len_utf8();
+        rest = rest.split_at(ch.len_utf8()).1;
     }
     out
 }
@@ -1683,12 +1703,12 @@ pub fn parse_posix_command(command: &str) -> Result<Vec<String>, BedrockError> {
             match ch {
                 '"' => in_double = false,
                 '\\' => {
-                    if let Some(&next) = chars.peek() {
-                        if matches!(next, '"' | '\\' | '$' | '`' | '\n') {
-                            current.push(chars.next().unwrap());
-                        } else {
-                            current.push('\\');
-                        }
+                    if let Some(next) =
+                        chars.next_if(|&next| matches!(next, '"' | '\\' | '$' | '`' | '\n'))
+                    {
+                        current.push(next);
+                    } else if chars.peek().is_some() {
+                        current.push('\\');
                     } else {
                         return Err(BedrockError::CredentialResolution(
                             "unterminated escape inside double-quoted credential_process"
@@ -1719,7 +1739,7 @@ pub fn parse_posix_command(command: &str) -> Result<Vec<String>, BedrockError> {
                 current.push(escaped);
                 in_token = true;
             }
-            c if c.is_ascii_whitespace() => {
+            space if space.is_ascii_whitespace() => {
                 if in_token {
                     args.push(std::mem::take(&mut current));
                     in_token = false;
@@ -1749,14 +1769,19 @@ pub fn parse_posix_command(command: &str) -> Result<Vec<String>, BedrockError> {
 }
 
 /// Pure-Rust RFC-3339 / ISO-8601 UTC timestamp parser returning Unix epoch milliseconds.
+#[expect(
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    reason = "the time of day is at most 86_400 and `secs_utc` is checked non-negative"
+)]
 pub fn parse_iso8601_utc_ms(raw: &str) -> Option<u64> {
-    let s = raw.trim();
-    if s.is_empty() {
+    let text = raw.trim();
+    if text.is_empty() {
         return None;
     }
     // Accept plain numeric Unix timestamps (seconds or ms) if returned by external tools.
-    if s.bytes().all(|b| b.is_ascii_digit()) {
-        let num = s.parse::<u64>().ok()?;
+    if text.bytes().all(|byte| byte.is_ascii_digit()) {
+        let num = text.parse::<u64>().ok()?;
         return Some(if num > 10_000_000_000 {
             num
         } else {
@@ -1765,23 +1790,39 @@ pub fn parse_iso8601_utc_ms(raw: &str) -> Option<u64> {
     }
 
     // Expected minimum: YYYY-MM-DDTHH:MM:SSZ (20 chars)
-    if s.len() < 20 {
+    if text.len() < 20 {
         return None;
     }
-    let bytes = s.as_bytes();
-    if bytes[4] != b'-' || bytes[7] != b'-' || !matches!(bytes[10], b'T' | b't' | b' ') {
+    let &[
+        _,
+        _,
+        _,
+        _,
+        b'-',
+        _,
+        _,
+        b'-',
+        _,
+        _,
+        b'T' | b't' | b' ',
+        _,
+        _,
+        b':',
+        _,
+        _,
+        b':',
+        ..,
+    ] = text.as_bytes()
+    else {
         return None;
-    }
-    if bytes[13] != b':' || bytes[16] != b':' {
-        return None;
-    }
+    };
 
-    let year: i64 = s[0..4].parse().ok()?;
-    let month: u32 = s[5..7].parse().ok()?;
-    let day: u32 = s[8..10].parse().ok()?;
-    let hour: u64 = s[11..13].parse().ok()?;
-    let minute: u64 = s[14..16].parse().ok()?;
-    let second: u64 = s[17..19].parse().ok()?;
+    let year: i64 = text.get(0..4)?.parse().ok()?;
+    let month: u32 = text.get(5..7)?.parse().ok()?;
+    let day: u32 = text.get(8..10)?.parse().ok()?;
+    let hour: u64 = text.get(11..13)?.parse().ok()?;
+    let minute: u64 = text.get(14..16)?.parse().ok()?;
+    let second: u64 = text.get(17..19)?.parse().ok()?;
 
     if !(1..=12).contains(&month)
         || !(1..=31).contains(&day)
@@ -1792,14 +1833,14 @@ pub fn parse_iso8601_utc_ms(raw: &str) -> Option<u64> {
         return None;
     }
 
-    let mut rest = &s[19..];
+    let mut rest = text.get(19..)?;
     let mut millis: u64 = 0;
     if let Some(after_dot) = rest.strip_prefix('.') {
-        let frac_len = after_dot.bytes().take_while(|b| b.is_ascii_digit()).count();
+        let frac_len = after_dot.bytes().take_while(u8::is_ascii_digit).count();
         if frac_len == 0 {
             return None;
         }
-        let frac_str = &after_dot[..frac_len];
+        let (frac_str, tail) = after_dot.split_at_checked(frac_len)?;
         let mut scaled = String::with_capacity(3);
         for ch in frac_str.chars().take(3) {
             scaled.push(ch);
@@ -1808,26 +1849,23 @@ pub fn parse_iso8601_utc_ms(raw: &str) -> Option<u64> {
             scaled.push('0');
         }
         millis = scaled.parse().ok()?;
-        rest = &after_dot[frac_len..];
+        rest = tail;
     }
 
     let offset_secs: i64 = if rest.eq_ignore_ascii_case("Z") {
         0
-    } else if rest.len() == 6
-        && matches!(rest.as_bytes()[0], b'+' | b'-')
-        && rest.as_bytes()[3] == b':'
-    {
-        let sign: i64 = if rest.as_bytes()[0] == b'+' { 1 } else { -1 };
-        let oh: i64 = rest[1..3].parse().ok()?;
-        let om: i64 = rest[4..6].parse().ok()?;
+    } else if let &[sign_byte @ (b'+' | b'-'), _, _, b':', _, _] = rest.as_bytes() {
+        let sign: i64 = if sign_byte == b'+' { 1 } else { -1 };
+        let oh: i64 = rest.get(1..3)?.parse().ok()?;
+        let om: i64 = rest.get(4..6)?.parse().ok()?;
         if oh > 23 || om > 59 {
             return None;
         }
         sign * (oh * 3_600 + om * 60)
-    } else if rest.len() == 5 && matches!(rest.as_bytes()[0], b'+' | b'-') {
-        let sign: i64 = if rest.as_bytes()[0] == b'+' { 1 } else { -1 };
-        let oh: i64 = rest[1..3].parse().ok()?;
-        let om: i64 = rest[3..5].parse().ok()?;
+    } else if let &[sign_byte @ (b'+' | b'-'), _, _, _, _] = rest.as_bytes() {
+        let sign: i64 = if sign_byte == b'+' { 1 } else { -1 };
+        let oh: i64 = rest.get(1..3)?.parse().ok()?;
+        let om: i64 = rest.get(3..5)?.parse().ok()?;
         if oh > 23 || om > 59 {
             return None;
         }
@@ -1849,16 +1887,33 @@ pub fn parse_iso8601_utc_ms(raw: &str) -> Option<u64> {
 }
 
 /// Howard Hinnant's `days_from_civil` (days since 1970-01-01 in proleptic Gregorian calendar).
+#[expect(
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    reason = "`yoe` is in 0..=399 and `doe` in 0..=146_096"
+)]
 fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     let y = year - i64::from(month <= 2);
     let era = if y >= 0 { y } else { y - 399 } / 400;
     let yoe = (y - era * 400) as u64;
-    let m = month as u64;
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + (day as u64) - 1;
+    let month_number = u64::from(month);
+    let doy =
+        (153 * (if month_number > 2 {
+            month_number - 3
+        } else {
+            month_number + 9
+        }) + 2)
+            / 5
+            + u64::from(day)
+            - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     era * 146_097 + (doe as i64) - 719_468
 }
 
+#[expect(
+    clippy::string_slice,
+    reason = "`format_amz_date` returns at least 16 ASCII bytes"
+)]
 fn format_iso8601_utc(unix_secs: u64) -> String {
     let (long_date, _) = crate::sigv4::format_amz_date(unix_secs);
     // Convert YYYYMMDDTHHMMSSZ -> YYYY-MM-DDTHH:MM:SSZ
@@ -1878,25 +1933,28 @@ fn sha1_hex(bytes: &[u8]) -> String {
     hex::encode(digest)
 }
 
+#[expect(
+    clippy::let_underscore_must_use,
+    reason = "syncing and removing the temp file are best-effort; the write or rename error is returned"
+)]
 fn write_json_atomic_0600(target: &Path, value: &Value) -> Result<(), BedrockError> {
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
     let parent = target.parent().unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(parent).map_err(|e| {
+    std::fs::create_dir_all(parent).map_err(|error| {
         BedrockError::CredentialResolution(format!(
-            "failed creating SSO cache directory `{}`: {e}",
+            "failed creating SSO cache directory `{}`: {error}",
             parent.display()
         ))
     })?;
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
+        .map_or(0, |elapsed| elapsed.as_nanos());
     let tmp_name = format!(
         ".{}.{}.{}.{}.tmp",
         target
             .file_name()
-            .and_then(|s| s.to_str())
+            .and_then(|name| name.to_str())
             .unwrap_or("sso-cache"),
         std::process::id(),
         seq,
@@ -1904,46 +1962,46 @@ fn write_json_atomic_0600(target: &Path, value: &Value) -> Result<(), BedrockErr
     );
     let tmp_path: PathBuf = parent.join(tmp_name);
     let serialized =
-        serde_json::to_vec_pretty(value).map_err(|e| BedrockError::Json(e.to_string()))?;
+        serde_json::to_vec_pretty(value).map_err(|error| BedrockError::Json(error.to_string()))?;
 
     #[cfg(unix)]
     {
         use std::{io::Write as _, os::unix::fs::OpenOptionsExt as _};
-        let mut f = std::fs::OpenOptions::new()
+        let mut file = std::fs::OpenOptions::new()
             .create_new(true)
             .write(true)
             .mode(0o600)
             .open(&tmp_path)
-            .map_err(|e| {
+            .map_err(|error| {
                 BedrockError::CredentialResolution(format!(
-                    "failed opening temp SSO cache `{}`: {e}",
+                    "failed opening temp SSO cache `{}`: {error}",
                     tmp_path.display()
                 ))
             })?;
-        if let Err(e) = f.write_all(&serialized) {
+        if let Err(error) = file.write_all(&serialized) {
             let _ = std::fs::remove_file(&tmp_path);
             return Err(BedrockError::CredentialResolution(format!(
-                "failed writing temp SSO cache `{}`: {e}",
+                "failed writing temp SSO cache `{}`: {error}",
                 tmp_path.display()
             )));
         }
-        let _ = f.sync_all();
+        let _ = file.sync_all();
     }
     #[cfg(not(unix))]
     {
-        if let Err(e) = std::fs::write(&tmp_path, &serialized) {
+        if let Err(error) = std::fs::write(&tmp_path, &serialized) {
             let _ = std::fs::remove_file(&tmp_path);
             return Err(BedrockError::CredentialResolution(format!(
-                "failed writing temp SSO cache `{}`: {e}",
+                "failed writing temp SSO cache `{}`: {error}",
                 tmp_path.display()
             )));
         }
     }
 
-    std::fs::rename(&tmp_path, target).map_err(|e| {
+    std::fs::rename(&tmp_path, target).map_err(|error| {
         let _ = std::fs::remove_file(&tmp_path);
         BedrockError::CredentialResolution(format!(
-            "failed atomically updating SSO cache `{}`: {e}",
+            "failed atomically updating SSO cache `{}`: {error}",
             target.display()
         ))
     })?;
@@ -1954,7 +2012,7 @@ fn write_json_atomic_0600(target: &Path, value: &Value) -> Result<(), BedrockErr
 // DynamicAwsCredentialBroker (implements AwsSigningBroker with live chain + refresh)
 // ============================================================================
 
-/// Dynamic brokered AWS SigV4 signer backed by [`AwsCredentialChain`].
+/// Dynamic brokered AWS `SigV4` signer backed by [`AwsCredentialChain`].
 ///
 /// Enforces:
 /// - [`LiveEpochFence`] validation on every outbound call
@@ -1981,13 +2039,17 @@ impl fmt::Debug for DynamicAwsCredentialBroker {
             .field("profile", &self.profile)
             .field("allowed_origins", &self.allowed_origins)
             .field("allowed_path_prefixes", &self.allowed_path_prefixes)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
 impl DynamicAwsCredentialBroker {
     /// Construct a [`DynamicAwsCredentialBroker`] bound to an explicit [`AwsCredentialChain`]
     /// and [`HttpCredentialBroker`].
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "public signature that callers build against"
+    )]
     pub fn new(
         epochs: LiveEpochFence,
         chain: Arc<AwsCredentialChain>,
@@ -1999,7 +2061,7 @@ impl DynamicAwsCredentialBroker {
     ) -> Result<Self, SdkError> {
         let normalized_origins = allowed_origins
             .iter()
-            .map(|o| parse_canonical_origin(o))
+            .map(|origin| parse_canonical_origin(origin))
             .collect::<Result<Vec<_>, _>>()?;
         for prefix in &allowed_path_prefixes {
             if !prefix.starts_with('/') {
@@ -2131,9 +2193,7 @@ impl DynamicAwsCredentialBroker {
         let origin = canonical_origin(&parsed_url)?;
 
         let origin_allowed = self.allowed_origins.iter().any(|allowed| {
-            parse_canonical_origin(allowed)
-                .map(|c| c == origin)
-                .unwrap_or(false)
+            parse_canonical_origin(allowed).is_ok_and(|canonical| canonical == origin)
         });
         if !origin_allowed {
             return Err(SdkError::CapabilityDenied(format!(
@@ -2187,10 +2247,10 @@ impl DynamicAwsCredentialBroker {
         .with_query(parsed_url.query().map(ToOwned::to_owned))
         .with_headers(sign_headers.clone());
 
-        let signed = sign_request(&sign_params, &resolved.credentials).map_err(|e| {
+        let signed = sign_request(&sign_params, &resolved.credentials).map_err(|error| {
             SdkError::Internal(Self::scrub_with_creds(
                 &resolved.credentials,
-                &e.to_string(),
+                &error.to_string(),
             ))
         })?;
 
@@ -2224,14 +2284,18 @@ impl DynamicAwsCredentialBroker {
 
     fn scrub_err(creds: &AwsCredentials, err: SdkError) -> SdkError {
         match err {
-            SdkError::CapabilityDenied(m) => {
-                SdkError::CapabilityDenied(Self::scrub_with_creds(creds, &m))
+            SdkError::CapabilityDenied(message) => {
+                SdkError::CapabilityDenied(Self::scrub_with_creds(creds, &message))
             }
-            SdkError::StaleEpoch(m) => SdkError::StaleEpoch(Self::scrub_with_creds(creds, &m)),
-            SdkError::InvalidArgument(m) => {
-                SdkError::InvalidArgument(Self::scrub_with_creds(creds, &m))
+            SdkError::StaleEpoch(message) => {
+                SdkError::StaleEpoch(Self::scrub_with_creds(creds, &message))
             }
-            SdkError::Internal(m) => SdkError::Internal(Self::scrub_with_creds(creds, &m)),
+            SdkError::InvalidArgument(message) => {
+                SdkError::InvalidArgument(Self::scrub_with_creds(creds, &message))
+            }
+            SdkError::Internal(message) => {
+                SdkError::Internal(Self::scrub_with_creds(creds, &message))
+            }
             other => other,
         }
     }

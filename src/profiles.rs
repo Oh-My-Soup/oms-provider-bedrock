@@ -1,6 +1,6 @@
 //! Geo-aware Amazon Bedrock inference profile routing, profile naming/ranking,
-//! and per-model capability profiles (Claude 4.7/4.6/4.x/3.7, OpenAI GPT-5/o-series,
-//! Amazon Ergo, Amazon Nova, DeepSeek, Qwen, Llama, Mistral).
+//! and per-model capability profiles (Claude 4.7/4.6/4.x/3.7, `OpenAI` GPT-5/o-series,
+//! Amazon Ergo, Amazon Nova, `DeepSeek`, Qwen, Llama, Mistral).
 //!
 //! Mirrors upstream `oh-my-soup/packages/catalog/src/provider-models/bedrock-profiles.ts`
 //! and `amazon-bedrock.ts` region routing rules in pure Rust (`#![forbid(unsafe_code)]`).
@@ -74,7 +74,7 @@ pub fn parse_bedrock_arn_region(identifier: &str) -> Option<&str> {
     }
     if region
         .bytes()
-        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
     {
         Some(region)
     } else {
@@ -107,17 +107,21 @@ pub fn parse_bedrock_geo_prefix(model_id: &str) -> Option<BedrockGeoScope> {
 
 /// Returns `true` if AWS `region` is valid for serving Bedrock inference profile `geo`.
 pub fn region_serves_geo(region: &str, geo: BedrockGeoScope) -> bool {
-    let r = region.trim().to_ascii_lowercase();
-    if r.is_empty() {
+    let normalized = region.trim().to_ascii_lowercase();
+    if normalized.is_empty() {
         return false;
     }
     match geo {
-        BedrockGeoScope::Us => r.starts_with("us-") && !r.starts_with("us-gov-"),
-        BedrockGeoScope::UsGov => r.starts_with("us-gov-"),
-        BedrockGeoScope::Eu => r.starts_with("eu-"),
-        BedrockGeoScope::Apac => r.starts_with("ap-"),
-        BedrockGeoScope::Au => matches!(r.as_str(), "ap-southeast-2" | "ap-southeast-4"),
-        BedrockGeoScope::Jp => matches!(r.as_str(), "ap-northeast-1" | "ap-northeast-3"),
+        BedrockGeoScope::Us => normalized.starts_with("us-") && !normalized.starts_with("us-gov-"),
+        BedrockGeoScope::UsGov => normalized.starts_with("us-gov-"),
+        BedrockGeoScope::Eu => normalized.starts_with("eu-"),
+        BedrockGeoScope::Apac => normalized.starts_with("ap-"),
+        BedrockGeoScope::Au => {
+            matches!(normalized.as_str(), "ap-southeast-2" | "ap-southeast-4")
+        }
+        BedrockGeoScope::Jp => {
+            matches!(normalized.as_str(), "ap-northeast-1" | "ap-northeast-3")
+        }
         BedrockGeoScope::Global => true,
     }
 }
@@ -149,7 +153,7 @@ pub fn extract_aws_regional_bedrock_host_region(base_url: &str) -> Option<String
     if !region.is_empty()
         && region
             .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
     {
         Some(region.to_owned())
     } else {
@@ -186,7 +190,7 @@ pub fn resolve_bedrock_region_with_env(
     if let Some(explicit) = input
         .explicit_region
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|region| !region.is_empty())
     {
         return explicit.to_owned();
     }
@@ -206,19 +210,19 @@ pub fn resolve_bedrock_region_with_env(
 
     if let Some(geo) = parse_bedrock_geo_prefix(input.model_id) {
         if geo != BedrockGeoScope::Global {
-            if let Some(ref r) = ambient {
-                if region_serves_geo(r, geo) {
-                    return r.clone();
+            if let Some(region) = &ambient {
+                if region_serves_geo(region, geo) {
+                    return region.clone();
                 }
             }
-            if let Some(ref r) = guardrail_region {
-                if region_serves_geo(r, geo) {
-                    return r.clone();
+            if let Some(region) = &guardrail_region {
+                if region_serves_geo(region, geo) {
+                    return region.clone();
                 }
             }
-            if let Some(ref r) = base_url_region {
-                if region_serves_geo(r, geo) {
-                    return r.clone();
+            if let Some(region) = &base_url_region {
+                if region_serves_geo(region, geo) {
+                    return region.clone();
                 }
             }
             return default_region_for_geo(geo).to_owned();
@@ -282,14 +286,10 @@ pub fn bedrock_profile_rank(model_id: &str) -> u8 {
 /// Derive a clean human-readable foundation model name from a Bedrock model ID.
 pub fn bedrock_foundation_name(model_id: &str) -> String {
     let key = bedrock_foundation_key(model_id);
-    let raw_model = key
-        .split_once('.')
-        .map(|(_, rest)| rest)
-        .unwrap_or(key.as_str());
+    let raw_model = key.split_once('.').map_or(key.as_str(), |(_, rest)| rest);
     let without_version = raw_model
         .split_once(':')
-        .map(|(head, _)| head)
-        .unwrap_or(raw_model);
+        .map_or(raw_model, |(head, _)| head);
     let cleaned = without_version
         .trim_end_matches("-v1")
         .trim_end_matches("-v2")
@@ -298,7 +298,7 @@ pub fn bedrock_foundation_name(model_id: &str) -> String {
     cleaned
         .split('-')
         .filter(|seg| !seg.is_empty())
-        .filter(|seg| !(seg.len() == 8 && seg.bytes().all(|b| b.is_ascii_digit())))
+        .filter(|seg| !(seg.len() == 8 && seg.bytes().all(|byte| byte.is_ascii_digit())))
         .map(|seg| {
             let mut chars = seg.chars();
             match chars.next() {
@@ -329,7 +329,7 @@ pub enum BedrockReasoningApiKind {
     AnthropicAdaptive,
     /// Anthropic fixed-budget extended thinking (`{"thinking":{"type":"enabled","budget_tokens":N}}`).
     AnthropicFixedBudget,
-    /// OpenAI on Bedrock (`{"reasoning":{"effort":...}}`).
+    /// `OpenAI` on Bedrock (`{"reasoning":{"effort":...}}`).
     OpenAiReasoningEffort,
     /// Amazon Ergo (`{"reasoning":{"effort":...,"summary":"auto"}}`).
     AmazonErgoReasoningEffort,
@@ -340,6 +340,10 @@ pub enum BedrockReasoningApiKind {
 /// Per-model capability profile driving request encoding, thinking configuration,
 /// prompt caching, tool-choice conflict resolution, and image hoisting on Amazon Bedrock.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "public serialized capability record; each flag is an independent model feature"
+)]
 pub struct BedrockModelCapabilities {
     pub reasoning_api: BedrockReasoningApiKind,
     /// Whether `thinking.display` (`summarized` / `omitted`) is accepted (Claude 4.7 / Fable 5).
@@ -646,7 +650,6 @@ impl BedrockModelCapabilities {
                 _ => None,
             },
             BedrockReasoningApiKind::OpenAiReasoningEffort => match norm.as_str() {
-                "off" | "none" => None,
                 "minimal" | "low" => Some(BedrockThinkingConfig::ReasoningEffort {
                     effort: "low".to_owned(),
                     summary: None,
@@ -662,7 +665,6 @@ impl BedrockModelCapabilities {
                 _ => None,
             },
             BedrockReasoningApiKind::AmazonErgoReasoningEffort => match norm.as_str() {
-                "off" | "none" => None,
                 "minimal" | "low" => Some(BedrockThinkingConfig::ReasoningEffort {
                     effort: "low".to_owned(),
                     summary: Some(BedrockReasoningSummary::Auto),
