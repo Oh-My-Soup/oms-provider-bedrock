@@ -3,7 +3,7 @@
 //!
 //! Decodes binary `application/vnd.amazon.eventstream` frames incrementally via
 //! [`EventStreamDecoder`], maps in-stream `:message-type = "exception"` / `"error"` frames
-//! using [`bedrock_stream_exception_status`], enforces RFC-0001 B4 `toolUseId` uniqueness
+//! using [`crate::bedrock_stream_exception_status`], enforces RFC-0001 B4 `toolUseId` uniqueness
 //! BEFORE emitting `ToolCallProposed` or `Completed`, tracks `contentBlockStop` so truncated
 //! `max_tokens` tool calls never fail with bogus JSON errors or fabricate empty `{}` proposals,
 //! returns no content for refusals and guardrail stops, defers `RequestAcknowledged` until the
@@ -12,24 +12,27 @@
 //! `cacheWriteInputTokens`, and persists verbatim signed `reasoningContent` into durable
 //! `ReplayAttachment`s.
 
+mod helpers;
+
 use std::collections::{BTreeMap, HashMap};
 
-use base64::Engine as _;
 use oms_contracts::{
     ContentBlock, ContentDigest, ExecutionOwner, LogicalCallId, ModuleId,
     PROVIDER_ATTACHMENT_VERSION, ProviderCallId, ProviderEvent, ProviderFinishReason,
     ReplayAttachment, ReplayCompatibilityKey, ReplayMode, TokenUsage, ToolCallSpec, TurnId,
 };
+use oms_provider_support::retry::has_visible_assistant_content;
 use oms_sdk::SdkError;
 use serde_json::Value;
 use tokio::sync::mpsc;
 
+use self::helpers::{
+    extract_exception_message, join_redacted_base64_chunks, map_stop_reason, send_event,
+    stream_exception, to_block_index,
+};
 use crate::{
     config::{BEDROCK_NO_TOOLS_SENTINEL, LogicalCallIdAllocator, PROVIDER_MODULE_ID},
-    error::{
-        BedrockError, MalformedCorrelationKind, bedrock_stream_exception_status,
-        is_retryable_status, scrub_error_label, scrub_error_message,
-    },
+    error::{BedrockError, MalformedCorrelationKind, scrub_error_label, scrub_error_message},
     eventstream::{EventStreamDecoder, EventStreamMessage},
     replay::{
         BedrockCallCorrelation, BedrockCorrelationPayload, BedrockReasoningBlockKind,
@@ -69,6 +72,13 @@ pub struct ParseStreamOutcome {
 
 /// Removes the active credentials from upstream error text before it is truncated.
 pub(crate) type UpstreamScrub<'a> = &'a (dyn Fn(&str) -> String + Send + Sync);
+
+/// Internal parse outcome pairing [`ParseStreamOutcome`] with any terminal events deferred so
+/// benign empty-completion retries never emit duplicate `RequestAcknowledged`/`UsageUpdate`/`Completed`.
+pub(crate) struct ParsedStreamInternal {
+    pub outcome: ParseStreamOutcome,
+    pub deferred_events: Vec<ProviderEvent>,
+}
 
 enum InProgressBlock {
     Text {
@@ -176,8 +186,9 @@ where
     }
     check_stream_end(&mut decoder)?;
     state
-        .finalize(ctx, options, call_ids, replay_store, event_tx)
+        .finalize(ctx, options, call_ids, replay_store, event_tx, false)
         .await
+        .map(|parsed| parsed.outcome)
 }
 
 /// Incrementally parse live HTTP response chunks arriving from an async
@@ -192,7 +203,7 @@ pub async fn parse_converse_stream_receiver(
     event_tx: &mpsc::Sender<ProviderEvent>,
     emitted_any_observable: &mut bool,
 ) -> Result<ParseStreamOutcome, BedrockError> {
-    parse_converse_stream_receiver_scrubbed(
+    parse_converse_stream_receiver_internal(
         chunks,
         ctx,
         options,
@@ -200,17 +211,20 @@ pub async fn parse_converse_stream_receiver(
         replay_store,
         event_tx,
         emitted_any_observable,
+        false,
         &str::to_owned,
     )
     .await
+    .map(|parsed| parsed.outcome)
 }
 
-/// [`parse_converse_stream_receiver`] that also passes in-stream error text through `scrub`.
+/// [`parse_converse_stream_receiver`] with upstream error scrubbing and optional deferral of
+/// terminal events on benign empty completions so pre-delta retries emit zero duplicates.
 #[expect(
     clippy::too_many_arguments,
-    reason = "the public signature of `parse_converse_stream_receiver` plus the scrubber"
+    reason = "the public signature of `parse_converse_stream_receiver` plus deferral and scrubber hooks"
 )]
-pub(crate) async fn parse_converse_stream_receiver_scrubbed(
+pub(crate) async fn parse_converse_stream_receiver_internal(
     mut chunks: mpsc::Receiver<Result<Vec<u8>, SdkError>>,
     ctx: &ParseContext,
     options: &ParseOptions,
@@ -218,8 +232,9 @@ pub(crate) async fn parse_converse_stream_receiver_scrubbed(
     replay_store: Option<&dyn ReplayPayloadStore>,
     event_tx: &mpsc::Sender<ProviderEvent>,
     emitted_any_observable: &mut bool,
+    defer_empty_completion_events: bool,
     scrub: UpstreamScrub<'_>,
-) -> Result<ParseStreamOutcome, BedrockError> {
+) -> Result<ParsedStreamInternal, BedrockError> {
     let mut decoder = EventStreamDecoder::new();
     let mut state = ConverseStreamState::default();
 
@@ -234,13 +249,20 @@ pub(crate) async fn parse_converse_stream_receiver_scrubbed(
     }
     check_stream_end(&mut decoder)?;
 
-    let outcome = state
-        .finalize(ctx, options, call_ids, replay_store, event_tx)
+    let parsed = state
+        .finalize(
+            ctx,
+            options,
+            call_ids,
+            replay_store,
+            event_tx,
+            defer_empty_completion_events,
+        )
         .await;
-    if let Ok(parsed) = &outcome {
-        *emitted_any_observable = parsed.emitted_any_delta;
+    if let Ok(done) = &parsed {
+        *emitted_any_observable = done.outcome.emitted_any_delta;
     }
-    outcome
+    parsed
 }
 
 /// Report a stream that was cut off inside a frame like one that was cut off between two frames.
@@ -254,9 +276,11 @@ fn check_stream_end(decoder: &mut EventStreamDecoder) -> Result<(), BedrockError
 struct ConverseStreamState {
     acknowledged: bool,
     /// Buffered `RequestAcknowledged` held until the first committed content/usage/stop
-    /// event so a `messageStart` immediately followed by a retryable exception never emits
-    /// duplicate acknowledgments across retries.
+    /// event so a `messageStart` immediately followed by a retryable exception or benign empty
+    /// completion never emits duplicate acknowledgments across retries.
     pending_ack: Option<ProviderEvent>,
+    /// Buffered `UsageUpdate` held until output commits when no deltas have been emitted yet.
+    pending_usage: Option<TokenUsage>,
     /// `true` once ANY externally observable [`ProviderEvent`] has been sent to `event_tx`.
     emitted_any_observable: bool,
     saw_message_stop: bool,
@@ -278,6 +302,18 @@ impl ConverseStreamState {
         if let Some(ack) = self.pending_ack.take() {
             self.emitted_any_observable = true;
             send_event(event_tx, ack).await?;
+        }
+        Ok(())
+    }
+
+    async fn flush_pending_ack_and_usage(
+        &mut self,
+        event_tx: &mpsc::Sender<ProviderEvent>,
+    ) -> Result<(), BedrockError> {
+        self.flush_pending_ack(event_tx).await?;
+        if let Some(usage) = self.pending_usage.take() {
+            self.emitted_any_observable = true;
+            send_event(event_tx, ProviderEvent::UsageUpdate(usage)).await?;
         }
         Ok(())
     }
@@ -495,8 +531,6 @@ impl ConverseStreamState {
                 {
                     self.input_transformations = Some(transforms.clone());
                 }
-                // Commit acknowledgment on messageStop for responses with no text/reasoning deltas.
-                self.flush_pending_ack(event_tx).await?;
             }
             "metadata" => {
                 if let Some(usage) = payload.get("usage").and_then(Value::as_object) {
@@ -518,8 +552,12 @@ impl ConverseStreamState {
                         .uncached_input_tokens
                         .saturating_add(self.usage.cached_input_tokens)
                         .saturating_add(self.cache_write_input_tokens);
-                    self.emit_observable(event_tx, ProviderEvent::UsageUpdate(self.usage))
-                        .await?;
+                    if self.emitted_any_observable {
+                        self.emit_observable(event_tx, ProviderEvent::UsageUpdate(self.usage))
+                            .await?;
+                    } else {
+                        self.pending_usage = Some(self.usage);
+                    }
                 }
                 if let Some(g_trace) = payload
                     .get("trace")
@@ -549,20 +587,20 @@ impl ConverseStreamState {
         call_ids: &LogicalCallIdAllocator,
         replay_store: Option<&dyn ReplayPayloadStore>,
         event_tx: &mpsc::Sender<ProviderEvent>,
-    ) -> Result<ParseStreamOutcome, BedrockError> {
+        defer_empty_completion_events: bool,
+    ) -> Result<ParsedStreamInternal, BedrockError> {
         if !self.saw_message_stop {
             return Err(BedrockError::IncompleteStream(
                 "Bedrock stream closed before a terminal messageStop event was received".to_owned(),
             ));
         }
 
-        self.flush_pending_ack(event_tx).await?;
-
         let finish_reason = map_stop_reason(self.stop_reason.as_deref());
         if matches!(
             finish_reason,
             ProviderFinishReason::ContentFilter | ProviderFinishReason::Refusal
         ) {
+            self.flush_pending_ack_and_usage(event_tx).await?;
             let reason = self.stop_reason.as_deref().unwrap_or("content_filtered");
             let summary = if finish_reason == ProviderFinishReason::Refusal {
                 "The model refused to answer"
@@ -594,11 +632,14 @@ impl ConverseStreamState {
                 continuation: None,
             };
             send_event(event_tx, ProviderEvent::Completed(result.clone())).await?;
-            return Ok(ParseStreamOutcome {
-                turn_result: result,
-                cache_write_input_tokens: self.cache_write_input_tokens,
-                input_transformations: self.input_transformations,
-                emitted_any_delta: true,
+            return Ok(ParsedStreamInternal {
+                outcome: ParseStreamOutcome {
+                    turn_result: result,
+                    cache_write_input_tokens: self.cache_write_input_tokens,
+                    input_transformations: self.input_transformations,
+                    emitted_any_delta: true,
+                },
+                deferred_events: Vec::new(),
             });
         }
 
@@ -618,7 +659,7 @@ impl ConverseStreamState {
         let mut suppressed_sentinel_tool = false;
 
         // Phase 1: Validate all blocks & enforce RFC-0001 B4 BEFORE emitting any ToolCallProposed!
-        for (block_idx, block) in self.blocks {
+        for (block_idx, block) in std::mem::take(&mut self.blocks) {
             match block {
                 InProgressBlock::Text { text } => {
                     if !text.is_empty() {
@@ -769,6 +810,58 @@ impl ConverseStreamState {
             }
         }
 
+        let effective_finish = if suppressed_sentinel_tool
+            && pending_tool_calls.is_empty()
+            && finish_reason == ProviderFinishReason::ToolCalls
+        {
+            ProviderFinishReason::Stop
+        } else if finish_reason == ProviderFinishReason::Stop && !pending_tool_calls.is_empty() {
+            ProviderFinishReason::ToolCalls
+        } else {
+            finish_reason
+        };
+
+        // When empty-completion retries are active and no output/tool/reasoning attachment was
+        // produced, defer terminal events so a discarded empty attempt leaks zero duplicate events.
+        if defer_empty_completion_events
+            && !self.emitted_any_observable
+            && pending_tool_calls.is_empty()
+            && signed_reasoning_records.is_empty()
+            && effective_finish == ProviderFinishReason::Stop
+            && self.usage.output_tokens <= 1
+        {
+            let candidate = oms_contracts::ProviderTurnResult {
+                response_id: ctx.response_id.clone(),
+                assistant_content: assistant_content.clone(),
+                tool_calls: Vec::new(),
+                finish_reason: effective_finish,
+                usage: self.usage,
+                replay_attachments: Vec::new(),
+                continuation: None,
+            };
+            if !has_visible_assistant_content(&candidate) {
+                let mut deferred_events = Vec::with_capacity(3);
+                if let Some(ack) = self.pending_ack.take() {
+                    deferred_events.push(ack);
+                }
+                if let Some(usage) = self.pending_usage.take() {
+                    deferred_events.push(ProviderEvent::UsageUpdate(usage));
+                }
+                deferred_events.push(ProviderEvent::Completed(candidate.clone()));
+                return Ok(ParsedStreamInternal {
+                    outcome: ParseStreamOutcome {
+                        turn_result: candidate,
+                        cache_write_input_tokens: self.cache_write_input_tokens,
+                        input_transformations: self.input_transformations,
+                        emitted_any_delta: false,
+                    },
+                    deferred_events,
+                });
+            }
+        }
+
+        self.flush_pending_ack_and_usage(event_tx).await?;
+
         // Phase 2: All B4 checks succeeded — emit ToolCallProposed + ToolCallArgumentsDelta.
         let mut tool_calls = Vec::with_capacity(pending_tool_calls.len());
         let mut correlations = Vec::with_capacity(pending_tool_calls.len());
@@ -860,17 +953,6 @@ impl ConverseStreamState {
             replay_attachments.push(attachment);
         }
 
-        let effective_finish = if suppressed_sentinel_tool
-            && tool_calls.is_empty()
-            && finish_reason == ProviderFinishReason::ToolCalls
-        {
-            ProviderFinishReason::Stop
-        } else if finish_reason == ProviderFinishReason::Stop && !tool_calls.is_empty() {
-            ProviderFinishReason::ToolCalls
-        } else {
-            finish_reason
-        };
-
         let result = oms_contracts::ProviderTurnResult {
             response_id: ctx.response_id.clone(),
             assistant_content,
@@ -882,75 +964,14 @@ impl ConverseStreamState {
         };
 
         send_event(event_tx, ProviderEvent::Completed(result.clone())).await?;
-        Ok(ParseStreamOutcome {
-            turn_result: result,
-            cache_write_input_tokens: self.cache_write_input_tokens,
-            input_transformations: self.input_transformations,
-            emitted_any_delta: emitted_any_observable,
+        Ok(ParsedStreamInternal {
+            outcome: ParseStreamOutcome {
+                turn_result: result,
+                cache_write_input_tokens: self.cache_write_input_tokens,
+                input_transformations: self.input_transformations,
+                emitted_any_delta: emitted_any_observable,
+            },
+            deferred_events: Vec::new(),
         })
     }
-}
-
-fn to_block_index(raw: u64) -> Result<usize, BedrockError> {
-    usize::try_from(raw).map_err(|_| {
-        BedrockError::MalformedResponse(format!("contentBlockIndex {raw} is out of range"))
-    })
-}
-
-fn map_stop_reason(reason: Option<&str>) -> ProviderFinishReason {
-    match reason {
-        Some("end_turn" | "stop_sequence") => ProviderFinishReason::Stop,
-        Some("tool_use") => ProviderFinishReason::ToolCalls,
-        Some("max_tokens" | "model_context_window_exceeded") => ProviderFinishReason::Length,
-        Some("guardrail_intervened" | "content_filtered") => ProviderFinishReason::ContentFilter,
-        Some("refusal") => ProviderFinishReason::Refusal,
-        _ => ProviderFinishReason::Error,
-    }
-}
-
-fn stream_exception(code: &str, message: &str, scrub: UpstreamScrub<'_>) -> BedrockError {
-    let status = bedrock_stream_exception_status(code);
-    BedrockError::StreamException {
-        code: scrub_error_label(&scrub(code)),
-        status,
-        message: scrub_error_message(&scrub(message)),
-        retryable: is_retryable_status(status),
-    }
-}
-
-fn extract_exception_message(payload: &[u8]) -> String {
-    if let Ok(val) = serde_json::from_slice::<Value>(payload) {
-        if let Some(msg) = val
-            .get("message")
-            .or_else(|| val.get("Message"))
-            .and_then(Value::as_str)
-        {
-            return msg.to_owned();
-        }
-    }
-    String::from_utf8_lossy(payload).trim().to_owned()
-}
-
-fn join_redacted_base64_chunks(chunks: &[String]) -> Result<String, BedrockError> {
-    let mut raw = Vec::new();
-    for chunk in chunks {
-        let decoded = base64::engine::general_purpose::STANDARD
-            .decode(chunk.trim())
-            .map_err(|error| {
-                BedrockError::MalformedResponse(format!(
-                    "invalid base64 in Bedrock redactedContent delta: {error}"
-                ))
-            })?;
-        raw.extend_from_slice(&decoded);
-    }
-    Ok(base64::engine::general_purpose::STANDARD.encode(&raw))
-}
-
-async fn send_event(
-    tx: &mpsc::Sender<ProviderEvent>,
-    event: ProviderEvent,
-) -> Result<(), BedrockError> {
-    tx.send(event)
-        .await
-        .map_err(|_| BedrockError::StreamReceiverClosed)
 }

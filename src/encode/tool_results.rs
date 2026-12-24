@@ -7,20 +7,34 @@ use oms_contracts::{
 };
 use serde_json::{Value, json};
 
-use super::{ImageBlobResolver, encode_image_block};
+use super::media::{ActiveImageResolver, encode_image_ref_block};
 use crate::error::{BedrockError, MalformedCorrelationKind, scrub_error_label};
 
 /// Encode a canonical [`ToolOutcome`] into `(content_text, is_error)` enforcing the
 /// non-empty text invariant whenever `status == "error"`.
 pub fn encode_tool_outcome(outcome: &ToolOutcome) -> (String, bool) {
-    let (text, _images, is_error) = encode_tool_outcome_multimodal(outcome, None);
+    let (text, _images, is_error) = encode_tool_outcome_text_only(outcome);
     (text, is_error)
+}
+
+fn encode_tool_outcome_text_only(outcome: &ToolOutcome) -> (String, Vec<Value>, bool) {
+    match encode_tool_outcome_inner(outcome, None) {
+        Ok(encoded) => encoded,
+        Err(_) => (String::new(), Vec::new(), true),
+    }
 }
 
 fn encode_tool_outcome_multimodal(
     outcome: &ToolOutcome,
-    image_resolver: Option<&dyn ImageBlobResolver>,
-) -> (String, Vec<Value>, bool) {
+    image_resolver: ActiveImageResolver<'_>,
+) -> Result<(String, Vec<Value>, bool), BedrockError> {
+    encode_tool_outcome_inner(outcome, Some(image_resolver))
+}
+
+fn encode_tool_outcome_inner(
+    outcome: &ToolOutcome,
+    image_resolver: Option<ActiveImageResolver<'_>>,
+) -> Result<(String, Vec<Value>, bool), BedrockError> {
     match outcome {
         ToolOutcome::Completed { output } => {
             let mut parts = Vec::new();
@@ -31,14 +45,20 @@ fn encode_tool_outcome_multimodal(
                     ContentBlock::ImageRef {
                         blob_ref,
                         media_type,
-                    } => {
-                        if let Some(img) = encode_image_block(blob_ref, media_type, image_resolver)
-                        {
-                            images.push(img);
-                        } else {
+                    } => match image_resolver {
+                        Some(resolver) => {
+                            if let Some(img) =
+                                encode_image_ref_block(blob_ref, media_type, resolver)?
+                            {
+                                images.push(img);
+                            } else {
+                                parts.push(format!("[image: {media_type} ({blob_ref})]"));
+                            }
+                        }
+                        None => {
                             parts.push(format!("[image: {media_type} ({blob_ref})]"));
                         }
-                    }
+                    },
                     ContentBlock::ArtifactRef {
                         blob_ref,
                         media_type,
@@ -64,7 +84,7 @@ fn encode_tool_outcome_multimodal(
                 } else {
                     joined
                 };
-                (text, images, true)
+                Ok((text, images, true))
             } else {
                 let text = if joined.is_empty() {
                     if images.is_empty() {
@@ -75,7 +95,7 @@ fn encode_tool_outcome_multimodal(
                 } else {
                     joined
                 };
-                (text, images, false)
+                Ok((text, images, false))
             }
         }
         ToolOutcome::Failed {
@@ -88,7 +108,7 @@ fn encode_tool_outcome_multimodal(
             } else {
                 format!("Tool failed [{error_code}] (retryable={retryable}): {message}")
             };
-            (detail, Vec::new(), true)
+            Ok((detail, Vec::new(), true))
         }
         ToolOutcome::Denied {
             reason,
@@ -99,7 +119,7 @@ fn encode_tool_outcome_multimodal(
             } else {
                 format!("Tool execution denied (hard_denial={hard_denial}): {reason}")
             };
-            (detail, Vec::new(), true)
+            Ok((detail, Vec::new(), true))
         }
         ToolOutcome::Cancelled {
             reason,
@@ -112,7 +132,7 @@ fn encode_tool_outcome_multimodal(
                     "Tool execution cancelled (non_execution_proven={non_execution_proven}): {reason}"
                 )
             };
-            (detail, Vec::new(), true)
+            Ok((detail, Vec::new(), true))
         }
         ToolOutcome::OutcomeUnknown {
             reason,
@@ -127,7 +147,7 @@ fn encode_tool_outcome_multimodal(
                     "Tool execution outcome unknown (last_observed_state={last_observed_state:?}): {reason}"
                 )
             };
-            (detail, Vec::new(), true)
+            Ok((detail, Vec::new(), true))
         }
     }
 }
@@ -155,7 +175,7 @@ pub(super) fn require_tool_use_id<'a>(
 pub(super) fn collect_tool_results_from_msg(
     msg: &CanonicalMessage,
     call_id_by_logical: &HashMap<LogicalCallId, ProviderCallId>,
-    image_resolver: Option<&dyn ImageBlobResolver>,
+    image_resolver: ActiveImageResolver<'_>,
     force_hoist_images: bool,
     out: &mut Vec<(String, Value)>,
     hoisted_images: &mut Vec<Value>,
@@ -177,7 +197,7 @@ pub(super) fn collect_tool_results_from_msg(
                 *logical_call_id,
             )?
             .to_owned();
-            let (text, images, is_error) = encode_tool_outcome_multimodal(outcome, image_resolver);
+            let (text, images, is_error) = encode_tool_outcome_multimodal(outcome, image_resolver)?;
             let status = if is_error { "error" } else { "success" };
 
             let mut content_blocks = vec![json!({ "text": text })];

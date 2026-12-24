@@ -5,8 +5,8 @@ use std::{cmp::Reverse, fmt};
 
 use oms_contracts::{ContractError, LogicalCallId};
 use oms_provider_support::{
-    LogicalCallIdsExhausted, REDACTED_CREDENTIAL, ReplayDigestMismatch, UnresolvedContribution,
-    WireCallIdConflict,
+    ImageEncodeError, LogicalCallIdsExhausted, REDACTED_CREDENTIAL, ReplayDigestMismatch,
+    UnresolvedContribution, WireCallIdConflict, retry::is_retryable_http_status,
 };
 use oms_sdk::SdkError;
 use thiserror::Error;
@@ -56,9 +56,10 @@ pub fn bedrock_stream_exception_status(code: &str) -> u16 {
 }
 
 /// Returns `true` when an HTTP status code represents a transient / retryable
-/// Bedrock Runtime failure rather than a deterministic client rejection.
+/// Bedrock Runtime failure rather than a deterministic client rejection
+/// (`408`, `424`, `429`, `500`, `502`, `503`, `504`, `529`).
 pub const fn is_retryable_status(status: u16) -> bool {
-    matches!(status, 408 | 424 | 429 | 500 | 502 | 503 | 504)
+    is_retryable_http_status(status)
 }
 
 /// Typed errors produced by `oms-provider-bedrock` across AWS credential resolution,
@@ -129,6 +130,10 @@ pub enum BedrockError {
     /// A prompt contribution of the plan has no text. The request was not sent.
     #[error(transparent)]
     UnresolvedContribution(#[from] UnresolvedContribution),
+
+    /// Inline multimodal `ImageRef` validation, digest verification, or payload resolution failed.
+    #[error("inline image encoding error: {0}")]
+    ImageEncode(#[from] ImageEncodeError),
 
     /// Checked non-wrapping identifier counter overflowed `u64::MAX`.
     #[error("checked identifier overflow: {0}")]
@@ -224,6 +229,7 @@ impl From<BedrockError> for SdkError {
             BedrockError::Broker(sdk_err) => sdk_err,
             BedrockError::Contract(contract_err) => Self::Contract(contract_err),
             BedrockError::InvalidConfig(msg) => Self::InvalidArgument(msg),
+            BedrockError::ImageEncode(err) => Self::InvalidArgument(err.to_string()),
             BedrockError::CredentialResolution(msg) => Self::CapabilityDenied(msg),
             BedrockError::StreamReceiverClosed => {
                 Self::Cancelled("provider event receiver dropped".to_owned())

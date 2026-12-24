@@ -6,21 +6,33 @@
 //! - Automatic single credential cache invalidation + retry on HTTP 401/403 in dynamic `SigV4` mode
 //! - Automatic single prefix-binding recovery retry on HTTP 400 thinking-block mismatch
 //!   (stripping `reasoningContent` unless `BedrockPrefixMismatchBehavior::Error`)
-//! - Optional pre-delta transient retries (`408/424/429/500/502/503/504`, retryable in-stream
-//!   exceptions, and premature EOF before any delta) with `Retry-After` & exponential backoff
+//! - Shared pre-delta transient retries (`408/424/429/500/502/503/504/529`, retryable in-stream
+//!   exceptions, premature EOF before any delta, and benign empty completions) via
+//!   [`oms_provider_support::retry::execute_pre_delta_with_retry`] &
+//!   [`oms_provider_support::retry::evaluate_empty_completion_retry`] with `Retry-After` &
+//!   bounded jittered backoff
 //! - AWS secret scrubbing and size limits on every surfaced HTTP and in-stream error.
 
 use std::{sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use oms_contracts::{
-    ContentBlock, CredentialScope, HttpBrokerRequest, LogicalCallId, ProjectionConstraints,
-    ProviderEvent, ProviderRequestPlan, ProviderTurnResult, ReplayMode,
+    ContentBlock, CredentialScope, HttpBrokerRequest, LogicalCallId, ModelRequestOptions,
+    ProjectionConstraints, ProviderEvent, ProviderRequestEnvelope, ProviderRequestPlan,
+    ProviderTurnResult, ReplayMode,
 };
-use oms_provider_support::ProjectionOutline;
-use oms_sdk::{HttpBrokerStreamResponse, HttpCredentialBroker, Provider, SdkError};
+use oms_provider_support::{
+    ProjectionOutline,
+    media::ImagePayloadResolver,
+    retry::{
+        PreDeltaAttemptOutcome, PreDeltaRetryError, RetryPolicy, RetryableHttpOutcome,
+        classify_http_response, evaluate_empty_completion_retry, execute_pre_delta_with_retry,
+        parse_retry_after_headers,
+    },
+};
+use oms_sdk::{CancelSignal, HttpBrokerStreamResponse, HttpCredentialBroker, Provider, SdkError};
 use serde_json::Value;
-use tokio::sync::mpsc;
+use tokio::sync::{Mutex as AsyncMutex, mpsc};
 
 use crate::{
     config::{
@@ -31,14 +43,22 @@ use crate::{
         ContributionResolver, EncodeOptions, EncodedConverseRequest, ImageBlobResolver,
         encode_converse_request_with_options, strip_reasoning_content_from_body,
     },
-    error::{
-        BedrockError, is_retryable_status, scrub_error_label, scrub_error_message,
-        upstream_body_excerpt,
+    error::{BedrockError, scrub_error_label, scrub_error_message, upstream_body_excerpt},
+    parse::{
+        ParseContext, ParseOptions, ParsedStreamInternal, UpstreamScrub,
+        parse_converse_stream_receiver_internal,
     },
-    parse::{ParseContext, ParseOptions, UpstreamScrub, parse_converse_stream_receiver_scrubbed},
     replay::{InMemoryReplayPayloadStore, ReplayPayloadStore},
     sigv4::{AwsSignedHttpRequest, AwsSigningBroker, BEDROCK_SERVICE_NAME},
 };
+
+const MAX_HTTP_RECOVERY_ITERATIONS: usize = 3;
+
+struct TurnRecoveryState {
+    encoded: EncodedConverseRequest,
+    auth_refreshed: bool,
+    prefix_binding_retried: bool,
+}
 
 enum TransportBroker {
     SigV4(Arc<dyn AwsSigningBroker>),
@@ -58,6 +78,7 @@ pub struct BedrockConverseProvider {
     clock: Arc<dyn Clock>,
     contribution_resolver: Option<Arc<dyn ContributionResolver>>,
     image_resolver: Option<Arc<dyn ImageBlobResolver>>,
+    image_payload_resolver: Option<Arc<dyn ImagePayloadResolver>>,
     replay_store: Arc<dyn ReplayPayloadStore>,
     logical_call_ids: LogicalCallIdAllocator,
 }
@@ -81,6 +102,7 @@ impl BedrockConverseProvider {
             clock: Arc::new(SystemClock),
             contribution_resolver: None,
             image_resolver: None,
+            image_payload_resolver: None,
             replay_store: Arc::new(InMemoryReplayPayloadStore::new()),
             logical_call_ids: LogicalCallIdAllocator::default(),
         })
@@ -105,6 +127,7 @@ impl BedrockConverseProvider {
             clock: Arc::new(SystemClock),
             contribution_resolver: None,
             image_resolver: None,
+            image_payload_resolver: None,
             replay_store: Arc::new(InMemoryReplayPayloadStore::new()),
             logical_call_ids: LogicalCallIdAllocator::default(),
         })
@@ -128,6 +151,25 @@ impl BedrockConverseProvider {
     pub fn with_image_resolver(mut self, resolver: Arc<dyn ImageBlobResolver>) -> Self {
         self.image_resolver = Some(resolver);
         self
+    }
+
+    /// Attach a bounded [`ImagePayloadResolver`] for native Bedrock Converse multimodal image
+    /// wire encoding (`{"image": {"format": ..., "source": {"bytes": "<base64>"}}}`).
+    pub fn with_image_payload_resolver(mut self, resolver: Arc<dyn ImagePayloadResolver>) -> Self {
+        self.image_payload_resolver = Some(resolver);
+        self
+    }
+
+    /// Override the bounded pre-delta [`RetryPolicy`] used for transient HTTP/stream and
+    /// empty-completion retries.
+    pub fn with_retry_policy(mut self, retry_policy: RetryPolicy) -> Self {
+        self.config = self.config.with_retry_policy(retry_policy);
+        self
+    }
+
+    /// Return the effective bounded pre-delta [`RetryPolicy`].
+    pub fn retry_policy(&self) -> RetryPolicy {
+        self.config.effective_retry_policy()
     }
 
     pub fn with_replay_store(mut self, store: Arc<dyn ReplayPayloadStore>) -> Self {
@@ -276,26 +318,121 @@ impl BedrockConverseProvider {
         plan: ProviderRequestPlan,
         event_tx: mpsc::Sender<ProviderEvent>,
     ) -> Result<ProviderTurnResult, BedrockError> {
-        let mut encode_opts = EncodeOptions::new().with_replay_store(self.replay_store.as_ref());
+        self.stream_turn_typed_with_options(plan, ModelRequestOptions::default(), event_tx)
+            .await
+    }
+
+    /// Execute a streaming Bedrock Converse turn from a [`ProviderRequestEnvelope`] returning
+    /// strongly typed [`BedrockError`].
+    pub async fn stream_envelope_typed(
+        &self,
+        envelope: ProviderRequestEnvelope,
+        event_tx: mpsc::Sender<ProviderEvent>,
+    ) -> Result<ProviderTurnResult, BedrockError> {
+        self.stream_turn_typed_with_options(envelope.plan, envelope.options, event_tx)
+            .await
+    }
+
+    /// Execute a streaming Bedrock Converse turn with additive [`ModelRequestOptions`]
+    /// (`ServiceTier`, `CacheRetention`, `SamplingParams`) returning strongly typed
+    /// [`BedrockError`].
+    pub async fn stream_turn_typed_with_options(
+        &self,
+        plan: ProviderRequestPlan,
+        options: ModelRequestOptions,
+        event_tx: mpsc::Sender<ProviderEvent>,
+    ) -> Result<ProviderTurnResult, BedrockError> {
+        options.validate()?;
+
+        let mut encode_opts = EncodeOptions::new()
+            .with_replay_store(self.replay_store.as_ref())
+            .with_request_options(&options);
         if let Some(ref resolver) = self.contribution_resolver {
             encode_opts = encode_opts.with_contribution_resolver(resolver.as_ref());
         }
         if let Some(ref img_resolver) = self.image_resolver {
             encode_opts = encode_opts.with_image_resolver(img_resolver.as_ref());
         }
+        if let Some(ref payload_resolver) = self.image_payload_resolver {
+            encode_opts = encode_opts.with_image_payload_resolver(payload_resolver.as_ref());
+        }
 
-        let mut encoded = encode_converse_request_with_options(&self.config, &plan, &encode_opts)?;
+        let encoded = encode_converse_request_with_options(&self.config, &plan, &encode_opts)?;
         let parse_options = ParseOptions {
             sentinel_injected: encoded.sentinel_injected,
         };
+        let policy = self.config.effective_retry_policy();
+        let defer_empty_completion_events = policy.empty_completion_retries() > 0;
+        let cancel = CancelSignal::never();
+        let turn_id = plan.turn_id;
 
+        let recovery = AsyncMutex::new(TurnRecoveryState {
+            encoded,
+            auth_refreshed: false,
+            prefix_binding_retried: false,
+        });
+
+        let final_parsed = execute_pre_delta_with_retry(
+            &policy,
+            &cancel,
+            self.clock.as_ref(),
+            tokio::time::sleep,
+            |_attempt| {
+                let recovery_ref = &recovery;
+                let event_tx_ref = &event_tx;
+                let parse_options_ref = &parse_options;
+                async move {
+                    self.execute_single_attempt(
+                        turn_id,
+                        recovery_ref,
+                        parse_options_ref,
+                        &policy,
+                        defer_empty_completion_events,
+                        event_tx_ref,
+                    )
+                    .await
+                }
+            },
+        )
+        .await
+        .map_err(|retry_err| match retry_err {
+            PreDeltaRetryError::Cancelled => BedrockError::Broker(SdkError::Cancelled(
+                "Bedrock pre-delta retry cancelled".to_owned(),
+            )),
+            PreDeltaRetryError::Attempt(err) => err,
+        })?;
+
+        for event in final_parsed.deferred_events {
+            event_tx
+                .send(event)
+                .await
+                .map_err(|_| BedrockError::StreamReceiverClosed)?;
+        }
+
+        Ok(final_parsed.outcome.turn_result)
+    }
+
+    async fn execute_single_attempt(
+        &self,
+        turn_id: oms_contracts::TurnId,
+        recovery: &AsyncMutex<TurnRecoveryState>,
+        parse_options: &ParseOptions,
+        policy: &RetryPolicy,
+        defer_empty_completion_events: bool,
+        event_tx: &mpsc::Sender<ProviderEvent>,
+    ) -> PreDeltaAttemptOutcome<ParsedStreamInternal, BedrockError> {
         let scrub = |text: &str| self.scrub_upstream_text(text);
-        let mut auth_refreshed = false;
-        let mut prefix_binding_retried = false;
-        let mut transient_retries = 0u32;
 
-        loop {
-            let mut http_stream = self.execute_encoded_stream(&encoded).await?;
+        for _ in 0..MAX_HTTP_RECOVERY_ITERATIONS {
+            let current_encoded = {
+                let guard = recovery.lock().await;
+                guard.encoded.clone()
+            };
+
+            let mut http_stream = match self.execute_encoded_stream(&current_encoded).await {
+                Ok(stream) => stream,
+                Err(err) => return PreDeltaAttemptOutcome::FatalError(err),
+            };
 
             if !(200..300).contains(&http_stream.status) {
                 let mut err_body = Vec::new();
@@ -309,61 +446,82 @@ impl BedrockConverseProvider {
                     }
                 }
                 let (provider_code, body_excerpt) = parse_http_error_excerpt(&err_body, &scrub);
+                let http_outcome = classify_http_response(
+                    http_stream.status,
+                    &http_stream.headers,
+                    self.clock.now_unix_ms(),
+                    policy,
+                );
                 let err = BedrockError::HttpStatus {
                     status: http_stream.status,
                     provider_code,
                     body_excerpt,
-                    retryable: is_retryable_status(http_stream.status),
+                    retryable: http_outcome.is_retryable(),
                 };
 
                 // 1. Dynamic AWS credential refresh on 401/403 (single transparent retry).
-                if matches!(http_stream.status, 401 | 403) && !auth_refreshed {
-                    if let TransportBroker::SigV4(ref aws_broker) = self.broker {
-                        if aws_broker
-                            .invalidate_credentials(
-                                self.config.auth.secret_handle(),
-                                &self.config.region,
-                            )
-                            .await
-                        {
-                            auth_refreshed = true;
-                            continue;
+                if matches!(http_stream.status, 401 | 403) {
+                    let should_try_refresh = {
+                        let guard = recovery.lock().await;
+                        !guard.auth_refreshed
+                    };
+                    if should_try_refresh {
+                        if let TransportBroker::SigV4(ref aws_broker) = self.broker {
+                            if aws_broker
+                                .invalidate_credentials(
+                                    self.config.auth.secret_handle(),
+                                    &self.config.region,
+                                )
+                                .await
+                            {
+                                let mut guard = recovery.lock().await;
+                                guard.auth_refreshed = true;
+                                continue;
+                            }
                         }
                     }
                 }
 
                 // 2. Anthropic thinking prefix-binding mismatch recovery (single transparent retry).
-                if !prefix_binding_retried
-                    && self.config.prefix_mismatch_behavior
-                        != Some(BedrockPrefixMismatchBehavior::Error)
+                if self.config.prefix_mismatch_behavior
+                    != Some(BedrockPrefixMismatchBehavior::Error)
                     && err.is_thinking_prefix_binding_error()
                 {
-                    let (stripped_body, removed_any) =
-                        strip_reasoning_content_from_body(&encoded.body);
-                    if removed_any {
-                        encoded.body_bytes = serde_json::to_vec(&stripped_body)
-                            .map_err(|error| BedrockError::Json(error.to_string()))?;
-                        encoded.body = stripped_body;
-                        prefix_binding_retried = true;
-                        continue;
+                    let mut guard = recovery.lock().await;
+                    if !guard.prefix_binding_retried {
+                        let (stripped_body, removed_any) =
+                            strip_reasoning_content_from_body(&guard.encoded.body);
+                        if removed_any {
+                            match serde_json::to_vec(&stripped_body) {
+                                Ok(bytes) => {
+                                    guard.encoded.body_bytes = bytes;
+                                    guard.encoded.body = stripped_body;
+                                    guard.prefix_binding_retried = true;
+                                    continue;
+                                }
+                                Err(json_err) => {
+                                    return PreDeltaAttemptOutcome::FatalError(BedrockError::Json(
+                                        json_err.to_string(),
+                                    ));
+                                }
+                            }
+                        }
                     }
                 }
 
-                // 3. Transient retryable HTTP status with Retry-After / bounded backoff.
-                if err.is_retryable() && transient_retries < self.config.max_retries {
-                    let delay = compute_retry_delay_ms(
-                        &http_stream.headers,
-                        self.config.retry_base_delay_ms,
-                        transient_retries,
-                    );
-                    transient_retries += 1;
-                    if delay > 0 {
-                        tokio::time::sleep(Duration::from_millis(delay)).await;
+                // 3. Classify transient HTTP failure for shared pre-delta retry executor.
+                return match http_outcome {
+                    RetryableHttpOutcome::Retryable { retry_after, .. } => {
+                        PreDeltaAttemptOutcome::RetryableError {
+                            error: err,
+                            emitted_any_delta: false,
+                            retry_after,
+                        }
                     }
-                    continue;
-                }
-
-                return Err(err);
+                    RetryableHttpOutcome::NonRetryable { .. } | RetryableHttpOutcome::Success => {
+                        PreDeltaAttemptOutcome::FatalError(err)
+                    }
+                };
             }
 
             let response_id = http_stream
@@ -373,46 +531,69 @@ impl BedrockConverseProvider {
                 .cloned();
 
             let parse_ctx = ParseContext {
-                turn_id: plan.turn_id,
-                covered_entries: encoded.covered_entries.clone(),
-                base_projection_digest: encoded.next_projection_digest.clone(),
-                compatibility_key: encoded.compatibility_key.clone(),
+                turn_id,
+                covered_entries: current_encoded.covered_entries.clone(),
+                base_projection_digest: current_encoded.next_projection_digest.clone(),
+                compatibility_key: current_encoded.compatibility_key.clone(),
                 now_unix_ms: self.clock.now_unix_ms(),
                 response_id,
             };
 
             let mut emitted_any_observable = false;
-            match parse_converse_stream_receiver_scrubbed(
+            return match parse_converse_stream_receiver_internal(
                 http_stream.chunks,
                 &parse_ctx,
-                &parse_options,
+                parse_options,
                 &self.logical_call_ids,
                 Some(self.replay_store.as_ref()),
-                &event_tx,
+                event_tx,
                 &mut emitted_any_observable,
+                defer_empty_completion_events,
                 &scrub,
             )
             .await
             {
-                Ok(outcome) => return Ok(outcome.turn_result),
-                Err(err)
-                    if !emitted_any_observable
-                        && err.is_retryable()
-                        && transient_retries < self.config.max_retries =>
-                {
-                    let delay = compute_retry_delay_ms(
-                        &http_stream.headers,
-                        self.config.retry_base_delay_ms,
-                        transient_retries,
+                Ok(parsed) => {
+                    let decision = evaluate_empty_completion_retry(
+                        &parsed.outcome.turn_result,
+                        emitted_any_observable,
+                        0,
+                        Duration::ZERO,
+                        policy,
+                        0.0,
                     );
-                    transient_retries += 1;
-                    if delay > 0 {
-                        tokio::time::sleep(Duration::from_millis(delay)).await;
+                    if decision.should_retry() {
+                        PreDeltaAttemptOutcome::EmptyCompletion {
+                            result: parsed,
+                            emitted_any_delta: emitted_any_observable,
+                        }
+                    } else {
+                        PreDeltaAttemptOutcome::Completed(parsed)
                     }
                 }
-                Err(err) => return Err(err),
-            }
+                Err(err) if err.is_retryable() => {
+                    let retry_after = if emitted_any_observable {
+                        None
+                    } else {
+                        parse_retry_after_headers(
+                            &http_stream.headers,
+                            self.clock.now_unix_ms(),
+                            policy,
+                        )
+                    };
+                    PreDeltaAttemptOutcome::RetryableError {
+                        error: err,
+                        emitted_any_delta: emitted_any_observable,
+                        retry_after,
+                    }
+                }
+                Err(err) => PreDeltaAttemptOutcome::FatalError(err),
+            };
         }
+
+        PreDeltaAttemptOutcome::FatalError(BedrockError::MalformedResponse(
+            "Bedrock HTTP recovery iteration cap exceeded".to_owned(),
+        ))
     }
 }
 
@@ -438,20 +619,17 @@ impl Provider for BedrockConverseProvider {
             .await
             .map_err(SdkError::from)
     }
-}
 
-fn compute_retry_delay_ms(
-    headers: &std::collections::BTreeMap<String, String>,
-    base_delay_ms: u64,
-    attempt: u32,
-) -> u64 {
-    if let Some(ra) = headers.get("retry-after") {
-        if let Ok(secs) = ra.trim().parse::<u64>() {
-            return secs.min(30).saturating_mul(1_000);
-        }
+    async fn stream_turn_with_options(
+        &self,
+        plan: ProviderRequestPlan,
+        options: ModelRequestOptions,
+        event_tx: mpsc::Sender<ProviderEvent>,
+    ) -> Result<ProviderTurnResult, SdkError> {
+        self.stream_turn_typed_with_options(plan, options, event_tx)
+            .await
+            .map_err(SdkError::from)
     }
-    let mult = 1u64.checked_shl(attempt.min(10)).unwrap_or(1_024);
-    base_delay_ms.saturating_mul(mult).min(10_000)
 }
 
 fn estimate_input_tokens(plan: &ProviderRequestPlan) -> u64 {

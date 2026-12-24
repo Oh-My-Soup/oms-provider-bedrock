@@ -1289,16 +1289,12 @@ async fn test_encode_and_parse_full_converse_parity() {
 
     // Multimodal images + error toolResult hoisting + consecutive user merging + __no_tools__ sentinel + cache budget=1
     let mut img_resolver = InMemoryImageBlobResolver::new();
-    let img_ref_ok = BlobRef::new(
-        "blob:sha256:1111111111111111111111111111111111111111111111111111111111111111",
-    )
-    .unwrap();
-    let img_ref_err = BlobRef::new(
-        "blob:sha256:2222222222222222222222222222222222222222222222222222222222222222",
-    )
-    .unwrap();
-    img_resolver.insert(img_ref_ok.clone(), vec![0x89, b'P', b'N', b'G']);
-    img_resolver.insert(img_ref_err.clone(), vec![0xFF, 0xD8, 0xFF]);
+    let png_bytes = vec![0x89, b'P', b'N', b'G'];
+    let jpeg_bytes = vec![0xFF, 0xD8, 0xFF];
+    let img_ref_ok = BlobRef::from_sha256_digest(&ContentDigest::sha256_of(&png_bytes));
+    let img_ref_err = BlobRef::from_sha256_digest(&ContentDigest::sha256_of(&jpeg_bytes));
+    img_resolver.insert(img_ref_ok.clone(), png_bytes);
+    img_resolver.insert(img_ref_err.clone(), jpeg_bytes);
 
     let history_plan = mk_plan(
         2,

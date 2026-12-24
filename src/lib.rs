@@ -52,7 +52,7 @@ pub use config::{
     BedrockToolChoice, Clock, DEFAULT_BEDROCK_REGION, DEFAULT_COMPAT_CLASS, DEFAULT_ENCODING_REV,
     DEFAULT_MAX_CACHE_CHECKPOINTS, DEFAULT_RETRY_BASE_DELAY_MS, DEFAULT_TIMEOUT_MS, EpochProvider,
     EpochSnapshot, FixedClock, LogicalCallIdAllocator, PROVIDER_MODULE_ID, PROVIDER_VERSION,
-    StaticEpochProvider, SystemClock, is_bedrock_request_metadata_value,
+    RetryPolicy, StaticEpochProvider, SystemClock, is_bedrock_request_metadata_value,
     resolve_bedrock_converse_endpoint, sanitize_request_metadata,
 };
 pub use credentials::{
@@ -68,8 +68,10 @@ pub use discovery::{
     parse_foundation_models_json, parse_inference_profiles_json,
 };
 pub use encode::{
-    ContributionResolver, EncodeOptions, EncodedConverseRequest, ImageBlobResolver,
-    InMemoryContributionResolver, InMemoryImageBlobResolver, bedrock_image_format,
+    ContributionResolver, EncodeOptions, EncodedConverseRequest, EncodedImageBlock,
+    ImageBlobResolver, ImageDetail, ImageEncodeError, ImagePayloadLookup, ImagePayloadResolver,
+    InMemoryContributionResolver, InMemoryImageBlobResolver, InMemoryImagePayloadResolver,
+    MAX_INLINE_IMAGE_BYTES, bedrock_image_format, bedrock_service_tier_wire,
     compute_projection_digest, effective_model, encode_converse_request,
     encode_converse_request_with_options, encode_tool_outcome, encode_tool_spec,
     strip_reasoning_content_from_body,
