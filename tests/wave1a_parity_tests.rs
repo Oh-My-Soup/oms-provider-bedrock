@@ -1,0 +1,1401 @@
+//! Wave 1A `[P0-01]` parity regression suite for `oms-provider-bedrock`:
+//! - Shared pre-delta transient HTTP retries (`408`/`424`/`429`/`500`/`502`/`503`/`504`/`529`)
+//!   with `Retry-After` / `retry-after-ms` honoring and `x-should-retry` / zero-quota guards
+//! - Strict post-delta no-retry invariant (`R9`, `R13`) and brokered `RedirectPolicy::DenyAll` (`R19`)
+//! - Safe benign empty-completion retry via `evaluate_empty_completion_retry` with zero duplicate
+//!   downstream events
+//! - Real multimodal `ImageRef` native Bedrock Converse wire encoding via `ImagePayloadResolver`
+//!   plus fail-closed invalid-MIME, oversized, missing, empty, and digest-mismatch rejection
+//! - Wave 0 `ModelRequestOptions` (`ServiceTier`, `CacheRetention`, `SamplingParams`) through
+//!   `Provider::stream_turn_with_options` and `ProviderRequestEnvelope`.
+
+#![forbid(unsafe_code)]
+#![allow(clippy::let_underscore_must_use, reason = "test code")]
+
+use std::{
+    collections::{BTreeMap, VecDeque},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use base64::Engine as _;
+use oms_contracts::{
+    AttemptId, AuthorizationDomain, BlobRef, BranchId, CacheRetention, CanonicalMessage,
+    ContentBlock, ContentDigest, ExecutionOwner, LogicalCallId, MessageRole, ModelRequestOptions,
+    ProviderAccountAffinity, ProviderCallId, ProviderEvent, ProviderFinishReason,
+    ProviderRequestPlan, RedirectPolicy, RunId, SamplingParams, SecretHandleId, ServiceTier,
+    SessionId, ToolCallSpec, ToolOutcome, ToolOutput, ToolResultBlock, TurnId,
+};
+use oms_provider_bedrock::{
+    AwsBrokerSecretEntry, AwsCredentials, BedrockAdaptiveEffort, BedrockAuthMode, BedrockConfig,
+    BedrockConverseProvider, BedrockError, BedrockPromptCacheTtl, BedrockThinkingConfig,
+    EncodeOptions, FixedClock, ImageEncodeError, ImagePayloadLookup, ImagePayloadResolver,
+    InMemoryImagePayloadResolver, MAX_INLINE_IMAGE_BYTES, RetryPolicy, ScopedAwsCredentialBroker,
+    bedrock_image_format, bedrock_service_tier_wire, encode_converse_request_with_options,
+    encode_eventstream_exception, encode_eventstream_json_event, is_retryable_status,
+    resolve_bedrock_converse_endpoint,
+};
+use oms_sdk::{Provider, SdkError};
+use oms_security_runtime::{
+    BrokerSecretEntry, LiveEpochFence, ScopedHttpCredentialBroker, canonical_origin,
+};
+use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    sync::mpsc,
+};
+use url::Url;
+
+const CLAUDE_MODEL: &str = "us.anthropic.claude-sonnet-4-5-20250929-v1:0";
+
+#[derive(Debug, Clone)]
+struct CapturedRequest {
+    headers: BTreeMap<String, String>,
+    body: Vec<u8>,
+}
+
+async fn read_http_request(stream: &mut TcpStream) -> CapturedRequest {
+    let mut buf = Vec::with_capacity(4096);
+    let header_end = loop {
+        let mut tmp = [0u8; 1024];
+        let bytes_read = stream.read(&mut tmp).await.expect("read HTTP request");
+        if bytes_read == 0 {
+            break buf.len();
+        }
+        buf.extend_from_slice(&tmp[..bytes_read]);
+        if let Some(pos) = buf.windows(4).position(|window| window == b"\r\n\r\n") {
+            break pos + 4;
+        }
+    };
+
+    let header_text = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+    let mut lines = header_text.split("\r\n");
+    let _request_line = lines.next();
+    let mut headers = BTreeMap::new();
+    let mut content_length = 0usize;
+
+    for line in lines {
+        if let Some((raw_name, raw_value)) = line.split_once(':') {
+            let key = raw_name.trim().to_ascii_lowercase();
+            let value = raw_value.trim().to_owned();
+            if key == "content-length" {
+                content_length = value.parse::<usize>().unwrap_or(0);
+            }
+            headers.insert(key, value);
+        }
+    }
+
+    let already_read = buf.len().saturating_sub(header_end);
+    let mut body = buf[header_end..].to_vec();
+    if content_length > already_read {
+        let mut rest = vec![0u8; content_length - already_read];
+        stream
+            .read_exact(&mut rest)
+            .await
+            .expect("read HTTP request body");
+        body.extend_from_slice(&rest);
+    }
+
+    CapturedRequest { headers, body }
+}
+
+fn user_message(entry_id: u64, turn_id: u64, content: Vec<ContentBlock>) -> CanonicalMessage {
+    CanonicalMessage {
+        entry_id,
+        parent_entry_id: entry_id.checked_sub(1).filter(|parent| *parent > 0),
+        turn_id: TurnId::new(turn_id),
+        role: MessageRole::User,
+        content,
+        created_at_unix_ms: 1_781_000_000_000 + entry_id,
+        injection_receipts: Vec::new(),
+    }
+}
+
+fn build_plan(model: &str, messages: Vec<CanonicalMessage>) -> ProviderRequestPlan {
+    ProviderRequestPlan {
+        session_id: SessionId::initial(),
+        branch_id: BranchId::initial(),
+        run_id: RunId::initial(),
+        turn_id: TurnId::initial(),
+        attempt_id: AttemptId::initial(),
+        model: model.to_owned(),
+        messages,
+        tools: Vec::new(),
+        rendered_contributions: Vec::new(),
+        replay_attachments: Vec::new(),
+        continuation: None,
+        projection_constraints: None,
+        cache_routing_key: None,
+        prefix_fingerprint: None,
+        authorization_domain: AuthorizationDomain::new("domain-wave1a").unwrap(),
+        plan_digest: ContentDigest::sha256_of(b"wave1a-plan"),
+    }
+}
+
+fn text_converse_stream(reply: &str) -> Vec<u8> {
+    let mut wire = Vec::new();
+    wire.extend(
+        encode_eventstream_json_event("messageStart", &json!({ "role": "assistant" })).unwrap(),
+    );
+    wire.extend(
+        encode_eventstream_json_event(
+            "contentBlockDelta",
+            &json!({ "contentBlockIndex": 0, "delta": { "text": reply } }),
+        )
+        .unwrap(),
+    );
+    wire.extend(
+        encode_eventstream_json_event("messageStop", &json!({ "stopReason": "end_turn" })).unwrap(),
+    );
+    wire.extend(
+        encode_eventstream_json_event(
+            "metadata",
+            &json!({ "usage": { "inputTokens": 15, "outputTokens": 8 } }),
+        )
+        .unwrap(),
+    );
+    wire
+}
+
+fn empty_converse_stream(stop_reason: &str, output_tokens: u64) -> Vec<u8> {
+    let mut wire = Vec::new();
+    wire.extend(
+        encode_eventstream_json_event("messageStart", &json!({ "role": "assistant" })).unwrap(),
+    );
+    wire.extend(
+        encode_eventstream_json_event("messageStop", &json!({ "stopReason": stop_reason }))
+            .unwrap(),
+    );
+    wire.extend(
+        encode_eventstream_json_event(
+            "metadata",
+            &json!({ "usage": { "inputTokens": 10, "outputTokens": output_tokens } }),
+        )
+        .unwrap(),
+    );
+    wire
+}
+
+async fn drain_events(mut receiver: mpsc::Receiver<ProviderEvent>) -> Vec<ProviderEvent> {
+    let mut events = Vec::new();
+    while let Some(event) = receiver.recv().await {
+        events.push(event);
+    }
+    events
+}
+
+fn bearer_broker_and_config(
+    base_url: &str,
+    model_id: &str,
+    handle_name: &str,
+    secret_value: &str,
+) -> (Arc<ScopedHttpCredentialBroker>, BedrockConfig) {
+    let endpoint =
+        resolve_bedrock_converse_endpoint("us-east-1", model_id, Some(base_url)).unwrap();
+    let parsed = Url::parse(&endpoint).unwrap();
+    let origin = canonical_origin(&parsed).unwrap();
+    let handle = SecretHandleId::new(handle_name).unwrap();
+    let broker = Arc::new(ScopedHttpCredentialBroker::new(LiveEpochFence::initial()).unwrap());
+    broker
+        .register_secret(
+            BrokerSecretEntry::new(
+                handle.clone(),
+                secret_value,
+                vec![origin],
+                vec!["/model/".to_owned()],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let config = BedrockConfig::new(
+        "us-east-1",
+        model_id,
+        ProviderAccountAffinity::new("acct-wave1a").unwrap(),
+        BedrockAuthMode::BearerToken {
+            secret_handle: handle,
+        },
+    )
+    .with_base_url(base_url);
+    (broker, config)
+}
+
+#[tokio::test]
+async fn pre_delta_transient_http_statuses_retry_with_retry_after_and_preserve_broker_security() {
+    for status in [408u16, 424, 429, 500, 502, 503, 504, 529] {
+        assert!(is_retryable_status(status), "status {status}");
+    }
+    for status in [400u16, 401, 403, 404, 422] {
+        assert!(!is_retryable_status(status), "status {status}");
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let captured = Arc::new(Mutex::new(Vec::<CapturedRequest>::new()));
+    let captured_srv = Arc::clone(&captured);
+
+    let ok_wire = text_converse_stream("Recovered after 429/529/503!");
+    let server = tokio::spawn(async move {
+        let mut responses: VecDeque<Vec<u8>> = VecDeque::from([
+            b"HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nRetry-After: 0.03\r\nContent-Length: 26\r\nConnection: close\r\n\r\n{\"message\":\"rate limited\"}".to_vec(),
+            b"HTTP/1.1 529 Overloaded\r\nContent-Type: application/json\r\nretry-after-ms: 25\r\nContent-Length: 24\r\nConnection: close\r\n\r\n{\"message\":\"overloaded\"}".to_vec(),
+            b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: 25\r\nConnection: close\r\n\r\n{\"message\":\"unavailable\"}".to_vec(),
+            {
+                let mut resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.amazon.eventstream\r\nx-amzn-requestid: req-final\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    ok_wire.len()
+                )
+                .into_bytes();
+                resp.extend_from_slice(&ok_wire);
+                resp
+            },
+        ]);
+        while let Some(response) = responses.pop_front() {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let req = read_http_request(&mut socket).await;
+            captured_srv.lock().unwrap().push(req);
+            socket.write_all(&response).await.unwrap();
+            let _ = socket.shutdown().await;
+        }
+    });
+
+    let (broker, config) = bearer_broker_and_config(
+        &base_url,
+        CLAUDE_MODEL,
+        "wave1a-retry-bearer",
+        "secret-wave1a-tok",
+    );
+    assert_eq!(config.redirect_policy, RedirectPolicy::DenyAll);
+
+    let policy = RetryPolicy::default()
+        .with_max_attempts(4)
+        .with_base_delay(Duration::from_millis(5))
+        .with_max_delay(Duration::from_millis(100))
+        .with_max_total_wait(Duration::from_secs(5));
+    let provider = BedrockConverseProvider::new_with_bearer(config, broker)
+        .unwrap()
+        .with_retry_policy(policy)
+        .with_clock(Arc::new(FixedClock::new(1_781_000_000_000)));
+    assert_eq!(provider.retry_policy(), policy);
+
+    let plan = build_plan(
+        CLAUDE_MODEL,
+        vec![user_message(
+            1,
+            1,
+            vec![ContentBlock::Text {
+                text: "retry me".to_owned(),
+            }],
+        )],
+    );
+    let (event_tx, event_rx) = mpsc::channel(32);
+    let started = Instant::now();
+    let result = Provider::stream_turn(&provider, plan, event_tx)
+        .await
+        .unwrap();
+    let elapsed = started.elapsed();
+    let events = drain_events(event_rx).await;
+    server.await.unwrap();
+
+    assert!(
+        elapsed >= Duration::from_millis(45),
+        "expected Retry-After delays to be honored (elapsed={elapsed:?})"
+    );
+    assert_eq!(result.response_id.as_deref(), Some("req-final"));
+    assert_eq!(
+        result.assistant_content,
+        vec![ContentBlock::Text {
+            text: "Recovered after 429/529/503!".to_owned(),
+        }]
+    );
+
+    let ack_count = events
+        .iter()
+        .filter(|event| matches!(event, ProviderEvent::RequestAcknowledged { .. }))
+        .count();
+    let completed_count = events
+        .iter()
+        .filter(|event| matches!(event, ProviderEvent::Completed(_)))
+        .count();
+    assert_eq!(ack_count, 1);
+    assert_eq!(completed_count, 1);
+
+    {
+        let requests = captured.lock().unwrap();
+        assert_eq!(requests.len(), 4);
+        for request in requests.iter() {
+            assert_eq!(
+                request.headers.get("authorization").map(String::as_str),
+                Some("Bearer secret-wave1a-tok")
+            );
+        }
+    }
+
+    // RedirectPolicy::DenyAll MUST still fail closed on the first attempt without retrying.
+    let redirect_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let redirect_base = format!("http://{}", redirect_listener.local_addr().unwrap());
+    let redirect_hits = Arc::new(AtomicUsize::new(0));
+    let redirect_hits_srv = Arc::clone(&redirect_hits);
+    let redirect_server = tokio::spawn(async move {
+        let (mut socket, _) = redirect_listener.accept().await.unwrap();
+        redirect_hits_srv.fetch_add(1, Ordering::SeqCst);
+        let _ = read_http_request(&mut socket).await;
+        socket
+            .write_all(
+                b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:9/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let _ = socket.shutdown().await;
+    });
+    let (redirect_broker, redirect_cfg) = bearer_broker_and_config(
+        &redirect_base,
+        CLAUDE_MODEL,
+        "wave1a-redirect-bearer",
+        "secret-redirect-tok",
+    );
+    let redirect_provider = BedrockConverseProvider::new_with_bearer(
+        redirect_cfg.with_retry_policy(policy),
+        redirect_broker,
+    )
+    .unwrap();
+    let (redirect_tx, _redirect_rx) = mpsc::channel(8);
+    let redirect_err = redirect_provider
+        .stream_turn_typed(
+            build_plan(
+                CLAUDE_MODEL,
+                vec![user_message(
+                    1,
+                    1,
+                    vec![ContentBlock::Text {
+                        text: "deny redirect".to_owned(),
+                    }],
+                )],
+            ),
+            redirect_tx,
+        )
+        .await
+        .unwrap_err();
+    redirect_server.await.unwrap();
+    assert!(matches!(
+        redirect_err,
+        BedrockError::Broker(SdkError::CapabilityDenied(_))
+    ));
+    assert_eq!(redirect_hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn non_retryable_rate_limit_headers_stop_retries_immediately() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let hit_count = Arc::new(AtomicUsize::new(0));
+    let hit_count_srv = Arc::clone(&hit_count);
+
+    let server = tokio::spawn(async move {
+        let replies: [&[u8]; 2] = [
+            b"HTTP/1.1 503 Service Unavailable\r\nX-Should-Retry: false\r\nContent-Type: application/json\r\nContent-Length: 23\r\nConnection: close\r\n\r\n{\"message\":\"do not try\"}",
+            b"HTTP/1.1 429 Too Many Requests\r\nx-ratelimit-limit-requests: 0\r\nRetry-After: 1\r\nContent-Type: application/json\r\nContent-Length: 22\r\nConnection: close\r\n\r\n{\"message\":\"no quota!\"}",
+        ];
+        for reply in replies {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            hit_count_srv.fetch_add(1, Ordering::SeqCst);
+            let _ = read_http_request(&mut socket).await;
+            socket.write_all(reply).await.unwrap();
+            let _ = socket.shutdown().await;
+        }
+    });
+
+    let (broker, config) = bearer_broker_and_config(
+        &base_url,
+        CLAUDE_MODEL,
+        "wave1a-noretry-hdr",
+        "secret-noretry-tok",
+    );
+    let policy = RetryPolicy::default()
+        .with_max_attempts(4)
+        .with_base_delay(Duration::from_millis(5));
+    let provider =
+        BedrockConverseProvider::new_with_bearer(config.with_retry_policy(policy), broker).unwrap();
+
+    let plan = build_plan(
+        CLAUDE_MODEL,
+        vec![user_message(
+            1,
+            1,
+            vec![ContentBlock::Text {
+                text: "probe".to_owned(),
+            }],
+        )],
+    );
+
+    let (tx_first, _rx_first) = mpsc::channel(8);
+    let first_err = provider
+        .stream_turn_typed(plan.clone(), tx_first)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        first_err,
+        BedrockError::HttpStatus {
+            status: 503,
+            retryable: false,
+            ..
+        }
+    ));
+
+    let (tx_second, _rx_second) = mpsc::channel(8);
+    let second_err = provider
+        .stream_turn_typed(plan, tx_second)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        second_err,
+        BedrockError::HttpStatus {
+            status: 429,
+            retryable: false,
+            ..
+        }
+    ));
+
+    server.await.unwrap();
+    assert_eq!(hit_count.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn mid_stream_retryable_failure_never_retries_after_delta_emitted() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&hits);
+
+    let mut text_then_throttle = Vec::new();
+    text_then_throttle.extend(
+        encode_eventstream_json_event("messageStart", &json!({ "role": "assistant" })).unwrap(),
+    );
+    text_then_throttle.extend(
+        encode_eventstream_json_event(
+            "contentBlockDelta",
+            &json!({ "contentBlockIndex": 0, "delta": { "text": "partial output" } }),
+        )
+        .unwrap(),
+    );
+    text_then_throttle
+        .extend(encode_eventstream_exception("throttlingException", "mid-stream limit").unwrap());
+
+    let mut reasoning_then_eof = Vec::new();
+    reasoning_then_eof.extend(
+        encode_eventstream_json_event("messageStart", &json!({ "role": "assistant" })).unwrap(),
+    );
+    reasoning_then_eof.extend(
+        encode_eventstream_json_event(
+            "contentBlockDelta",
+            &json!({ "contentBlockIndex": 0, "delta": { "reasoningContent": { "text": "thinking..." } } }),
+        )
+        .unwrap(),
+    );
+
+    let server = tokio::spawn(async move {
+        for payload in [text_then_throttle, reasoning_then_eof] {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            hits_srv.fetch_add(1, Ordering::SeqCst);
+            let _ = read_http_request(&mut socket).await;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.amazon.eventstream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                payload.len()
+            );
+            socket.write_all(head.as_bytes()).await.unwrap();
+            socket.write_all(&payload).await.unwrap();
+            let _ = socket.shutdown().await;
+        }
+    });
+
+    let (broker, config) = bearer_broker_and_config(
+        &base_url,
+        CLAUDE_MODEL,
+        "wave1a-postdelta-bearer",
+        "secret-postdelta-tok",
+    );
+    let policy = RetryPolicy::default()
+        .with_max_attempts(4)
+        .with_base_delay(Duration::from_millis(5));
+    let provider =
+        BedrockConverseProvider::new_with_bearer(config.with_retry_policy(policy), broker).unwrap();
+
+    let plan = build_plan(
+        CLAUDE_MODEL,
+        vec![user_message(
+            1,
+            1,
+            vec![ContentBlock::Text {
+                text: "stream".to_owned(),
+            }],
+        )],
+    );
+
+    let (tx_text, rx_text) = mpsc::channel(16);
+    let err_text = provider
+        .stream_turn_typed(plan.clone(), tx_text)
+        .await
+        .unwrap_err();
+    let events_text = drain_events(rx_text).await;
+    assert!(matches!(
+        err_text,
+        BedrockError::StreamException {
+            status: 429,
+            retryable: true,
+            ..
+        }
+    ));
+    assert!(events_text.iter().any(
+        |event| matches!(event, ProviderEvent::TextDelta { delta } if delta == "partial output")
+    ));
+
+    let (tx_reason, rx_reason) = mpsc::channel(16);
+    let err_reason = provider
+        .stream_turn_typed(plan, tx_reason)
+        .await
+        .unwrap_err();
+    let events_reason = drain_events(rx_reason).await;
+    assert!(matches!(err_reason, BedrockError::IncompleteStream(_)));
+    assert!(events_reason.iter().any(
+        |event| matches!(event, ProviderEvent::ReasoningDelta { delta } if delta == "thinking...")
+    ));
+
+    server.await.unwrap();
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn benign_empty_completion_retries_without_duplicating_events_and_respects_skip_rules() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&hits);
+
+    let payloads = vec![
+        // Turn A: benign empty completion followed by visible reply.
+        ("req-empty-a1", empty_converse_stream("end_turn", 0)),
+        ("req-empty-a2", text_converse_stream("Recovered reply")),
+        // Turn B: two benign empty completions exhausting empty_completion_retries = 1.
+        ("req-empty-b1", empty_converse_stream("end_turn", 0)),
+        ("req-empty-b2", empty_converse_stream("end_turn", 0)),
+        // Turn C: refusal with 0 output tokens MUST NOT retry.
+        ("req-refusal", empty_converse_stream("refusal", 0)),
+        // Turn D: outputTokens > 1 MUST NOT retry.
+        ("req-tokens", empty_converse_stream("end_turn", 5)),
+    ];
+
+    let server = tokio::spawn(async move {
+        for (req_id, payload) in payloads {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            hits_srv.fetch_add(1, Ordering::SeqCst);
+            let _ = read_http_request(&mut socket).await;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.amazon.eventstream\r\nx-amzn-requestid: {req_id}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                payload.len()
+            );
+            socket.write_all(head.as_bytes()).await.unwrap();
+            socket.write_all(&payload).await.unwrap();
+            let _ = socket.shutdown().await;
+        }
+    });
+
+    let (broker, config) = bearer_broker_and_config(
+        &base_url,
+        CLAUDE_MODEL,
+        "wave1a-empty-bearer",
+        "secret-empty-tok",
+    );
+    let policy = RetryPolicy::default()
+        .with_max_attempts(1)
+        .with_base_delay(Duration::from_millis(5))
+        .with_empty_completion_retries(1);
+    let provider =
+        BedrockConverseProvider::new_with_bearer(config.with_retry_policy(policy), broker).unwrap();
+
+    let plan = build_plan(
+        CLAUDE_MODEL,
+        vec![user_message(
+            1,
+            1,
+            vec![ContentBlock::Text {
+                text: "say something".to_owned(),
+            }],
+        )],
+    );
+
+    // Turn A: recovers on attempt 2 with exactly one Ack, one UsageUpdate, one Completed.
+    let (tx_recover, rx_recover) = mpsc::channel(32);
+    let res_recover = provider
+        .stream_turn_typed(plan.clone(), tx_recover)
+        .await
+        .unwrap();
+    let ev_recover = drain_events(rx_recover).await;
+    assert_eq!(res_recover.response_id.as_deref(), Some("req-empty-a2"));
+    assert_eq!(
+        res_recover.assistant_content,
+        vec![ContentBlock::Text {
+            text: "Recovered reply".to_owned(),
+        }]
+    );
+    assert_eq!(
+        ev_recover
+            .iter()
+            .filter(|event| matches!(event, ProviderEvent::RequestAcknowledged { .. }))
+            .count(),
+        1
+    );
+    assert_eq!(
+        ev_recover
+            .iter()
+            .filter(|event| matches!(event, ProviderEvent::UsageUpdate(_)))
+            .count(),
+        1
+    );
+    assert_eq!(
+        ev_recover
+            .iter()
+            .filter(|event| matches!(event, ProviderEvent::Completed(_)))
+            .count(),
+        1
+    );
+
+    // Turn B: exhausts retry budget cleanly, delivering final empty turn once.
+    let (tx_exhaust, rx_exhaust) = mpsc::channel(32);
+    let res_exhaust = provider
+        .stream_turn_typed(plan.clone(), tx_exhaust)
+        .await
+        .unwrap();
+    let ev_exhaust = drain_events(rx_exhaust).await;
+    assert_eq!(res_exhaust.response_id.as_deref(), Some("req-empty-b2"));
+    assert_eq!(res_exhaust.finish_reason, ProviderFinishReason::Stop);
+    assert_eq!(res_exhaust.assistant_content, [] as [ContentBlock; 0]);
+    assert_eq!(
+        ev_exhaust
+            .iter()
+            .filter(|event| matches!(event, ProviderEvent::RequestAcknowledged { .. }))
+            .count(),
+        1
+    );
+    assert_eq!(
+        ev_exhaust
+            .iter()
+            .filter(|event| matches!(event, ProviderEvent::UsageUpdate(_)))
+            .count(),
+        1
+    );
+    assert_eq!(
+        ev_exhaust
+            .iter()
+            .filter(|event| matches!(event, ProviderEvent::Completed(_)))
+            .count(),
+        1
+    );
+
+    // Turn C: refusal is never retried.
+    let (tx_refusal, _rx_refusal) = mpsc::channel(16);
+    let res_refusal = provider
+        .stream_turn_typed(plan.clone(), tx_refusal)
+        .await
+        .unwrap();
+    assert_eq!(res_refusal.response_id.as_deref(), Some("req-refusal"));
+    assert_eq!(res_refusal.finish_reason, ProviderFinishReason::Refusal);
+
+    // Turn D: output_tokens > 1 is never retried.
+    let (tx_tokens, _rx_tokens) = mpsc::channel(16);
+    let res_tokens = provider.stream_turn_typed(plan, tx_tokens).await.unwrap();
+    assert_eq!(res_tokens.response_id.as_deref(), Some("req-tokens"));
+    assert_eq!(res_tokens.usage.output_tokens, 5);
+
+    server.await.unwrap();
+    assert_eq!(hits.load(Ordering::SeqCst), 6);
+}
+
+#[tokio::test]
+async fn multimodal_image_ref_encodes_native_bedrock_blocks_over_wire_and_hoists_error_tool_images()
+{
+    assert_eq!(bedrock_image_format("image/png"), Some("png"));
+    assert_eq!(
+        bedrock_image_format("IMAGE/JPEG; charset=binary"),
+        Some("jpeg")
+    );
+    assert_eq!(bedrock_image_format("image/webp"), Some("webp"));
+    assert_eq!(bedrock_image_format("image/gif"), Some("gif"));
+    assert_eq!(bedrock_image_format("image/svg+xml"), None);
+    assert_eq!(bedrock_image_format("image/jpg"), None);
+
+    let png_bytes = b"\x89PNG\r\n\x1a\npayload".to_vec();
+    let jpeg_bytes = b"\xff\xd8\xff\xe0jpeg".to_vec();
+    let webp_bytes = b"RIFF\x00\x00\x00\x00WEBP".to_vec();
+    let gif_bytes = b"GIF89a!".to_vec();
+    let hoisted_webp_bytes = b"RIFF\x01\x02\x03\x04WEBP".to_vec();
+
+    let png_ref = BlobRef::from_sha256_digest(&ContentDigest::sha256_of(&png_bytes));
+    let jpeg_ref = BlobRef::from_sha256_digest(&ContentDigest::sha256_of(&jpeg_bytes));
+    let webp_ref = BlobRef::from_sha256_digest(&ContentDigest::sha256_of(&webp_bytes));
+    let gif_ref = BlobRef::from_sha256_digest(&ContentDigest::sha256_of(&gif_bytes));
+    let hoisted_ref = BlobRef::from_sha256_digest(&ContentDigest::sha256_of(&hoisted_webp_bytes));
+
+    let mut resolver = InMemoryImagePayloadResolver::new();
+    resolver.insert(png_ref.clone(), png_bytes.clone());
+    resolver.insert(jpeg_ref.clone(), jpeg_bytes.clone());
+    resolver.insert(webp_ref.clone(), webp_bytes.clone());
+    resolver.insert(gif_ref.clone(), gif_bytes.clone());
+    resolver.insert(hoisted_ref.clone(), hoisted_webp_bytes.clone());
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let captured_bodies = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let captured_srv = Arc::clone(&captured_bodies);
+
+    let ok_wire = text_converse_stream("Saw all four images.");
+    let server = tokio::spawn(async move {
+        for _ in 0..2 {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let req = read_http_request(&mut socket).await;
+            captured_srv
+                .lock()
+                .unwrap()
+                .push(serde_json::from_slice(&req.body).unwrap());
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.amazon.eventstream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                ok_wire.len()
+            );
+            socket.write_all(head.as_bytes()).await.unwrap();
+            socket.write_all(&ok_wire).await.unwrap();
+            let _ = socket.shutdown().await;
+        }
+    });
+
+    let (broker, config) = bearer_broker_and_config(
+        &base_url,
+        CLAUDE_MODEL,
+        "wave1a-img-bearer",
+        "secret-img-tok",
+    );
+    let provider =
+        BedrockConverseProvider::new_with_bearer(config.clone(), Arc::clone(&broker) as _)
+            .unwrap()
+            .with_image_payload_resolver(Arc::new(resolver));
+
+    let messages = vec![
+        user_message(
+            1,
+            1,
+            vec![
+                ContentBlock::Text {
+                    text: "Compare these images.".to_owned(),
+                },
+                ContentBlock::ImageRef {
+                    blob_ref: png_ref.clone(),
+                    media_type: "image/png".to_owned(),
+                },
+                ContentBlock::ImageRef {
+                    blob_ref: jpeg_ref,
+                    media_type: "image/jpeg".to_owned(),
+                },
+                ContentBlock::ImageRef {
+                    blob_ref: webp_ref,
+                    media_type: "image/webp".to_owned(),
+                },
+                ContentBlock::ImageRef {
+                    blob_ref: gif_ref,
+                    media_type: "image/gif".to_owned(),
+                },
+            ],
+        ),
+        CanonicalMessage {
+            entry_id: 2,
+            parent_entry_id: Some(1),
+            turn_id: TurnId::new(1),
+            role: MessageRole::Assistant,
+            content: vec![ContentBlock::ToolCall(ToolCallSpec {
+                logical_call_id: LogicalCallId::new(1),
+                provider_call_id: Some(ProviderCallId::new("tu_capture").unwrap()),
+                provider_item_id: None,
+                execution_owner: ExecutionOwner::Host,
+                tool_name: "capture".to_owned(),
+                arguments_json: json!({}),
+            })],
+            created_at_unix_ms: 1_781_000_000_002,
+            injection_receipts: Vec::new(),
+        },
+        CanonicalMessage {
+            entry_id: 3,
+            parent_entry_id: Some(2),
+            turn_id: TurnId::new(1),
+            role: MessageRole::Tool,
+            content: vec![ContentBlock::ToolResult(ToolResultBlock {
+                logical_call_id: LogicalCallId::new(1),
+                provider_call_id: Some(ProviderCallId::new("tu_capture").unwrap()),
+                provider_item_id: None,
+                tool_name: "capture".to_owned(),
+                outcome: ToolOutcome::Completed {
+                    output: ToolOutput {
+                        content_blocks: vec![ContentBlock::ImageRef {
+                            blob_ref: hoisted_ref,
+                            media_type: "image/webp".to_owned(),
+                        }],
+                        is_error: true,
+                        details_json: Value::Null,
+                        artifacts: Vec::new(),
+                    },
+                },
+            })],
+            created_at_unix_ms: 1_781_000_000_003,
+            injection_receipts: Vec::new(),
+        },
+    ];
+
+    let (tx_img, _rx_img) = mpsc::channel(16);
+    provider
+        .stream_turn_typed(build_plan(CLAUDE_MODEL, messages), tx_img)
+        .await
+        .unwrap();
+
+    // Without a resolver configured, valid MIME falls back to explicit text placeholder.
+    let no_resolver_provider = BedrockConverseProvider::new_with_bearer(config, broker).unwrap();
+    let (tx_placeholder, _rx_placeholder) = mpsc::channel(16);
+    no_resolver_provider
+        .stream_turn_typed(
+            build_plan(
+                CLAUDE_MODEL,
+                vec![user_message(
+                    1,
+                    1,
+                    vec![ContentBlock::ImageRef {
+                        blob_ref: png_ref.clone(),
+                        media_type: "image/png".to_owned(),
+                    }],
+                )],
+            ),
+            tx_placeholder,
+        )
+        .await
+        .unwrap();
+
+    server.await.unwrap();
+
+    let bodies = captured_bodies.lock().unwrap();
+    assert_eq!(bodies.len(), 2);
+
+    let first_user_blocks = bodies[0]["messages"][0]["content"].as_array().unwrap();
+    assert_eq!(
+        first_user_blocks[0],
+        json!({ "text": "Compare these images." })
+    );
+    assert_eq!(
+        first_user_blocks[1],
+        json!({
+            "image": {
+                "format": "png",
+                "source": { "bytes": base64::engine::general_purpose::STANDARD.encode(&png_bytes) }
+            }
+        })
+    );
+    assert_eq!(
+        first_user_blocks[2],
+        json!({
+            "image": {
+                "format": "jpeg",
+                "source": { "bytes": base64::engine::general_purpose::STANDARD.encode(&jpeg_bytes) }
+            }
+        })
+    );
+    assert_eq!(
+        first_user_blocks[3],
+        json!({
+            "image": {
+                "format": "webp",
+                "source": { "bytes": base64::engine::general_purpose::STANDARD.encode(&webp_bytes) }
+            }
+        })
+    );
+    assert_eq!(
+        first_user_blocks[4],
+        json!({
+            "image": {
+                "format": "gif",
+                "source": { "bytes": base64::engine::general_purpose::STANDARD.encode(&gif_bytes) }
+            }
+        })
+    );
+
+    let tool_turn_blocks = bodies[0]["messages"][2]["content"].as_array().unwrap();
+    assert_eq!(tool_turn_blocks[0]["toolResult"]["status"], "error");
+    assert_eq!(
+        tool_turn_blocks[1],
+        json!({
+            "image": {
+                "format": "webp",
+                "source": { "bytes": base64::engine::general_purpose::STANDARD.encode(&hoisted_webp_bytes) }
+            }
+        })
+    );
+
+    assert_eq!(
+        bodies[1]["messages"][0]["content"][0],
+        json!({ "text": format!("[image: image/png ({png_ref})]") })
+    );
+}
+
+struct OversizedStubResolver;
+
+impl ImagePayloadResolver for OversizedStubResolver {
+    fn resolve_image_bytes(
+        &self,
+        _blob_ref: &BlobRef,
+        _media_type: &str,
+        max_bytes: usize,
+    ) -> ImagePayloadLookup {
+        ImagePayloadLookup::TooLarge {
+            byte_len: max_bytes.saturating_add(1),
+        }
+    }
+}
+
+#[tokio::test]
+async fn multimodal_image_ref_rejects_invalid_mime_oversized_missing_empty_and_tampered_digest_fail_closed()
+ {
+    let config = BedrockConfig::new(
+        "us-east-1",
+        CLAUDE_MODEL,
+        ProviderAccountAffinity::new("acct-img-err").unwrap(),
+        BedrockAuthMode::BearerToken {
+            secret_handle: SecretHandleId::new("img-err-handle").unwrap(),
+        },
+    );
+
+    let sample_bytes = b"valid-bytes".to_vec();
+    let valid_ref = BlobRef::from_sha256_digest(&ContentDigest::sha256_of(&sample_bytes));
+    let empty_ref = BlobRef::new("blob:empty").unwrap();
+    let missing_ref = BlobRef::new("blob:missing").unwrap();
+    let tampered_ref = BlobRef::new(
+        "blob:sha256:0000000000000000000000000000000000000000000000000000000000000000",
+    )
+    .unwrap();
+
+    let mut resolver = InMemoryImagePayloadResolver::new();
+    resolver.insert(valid_ref.clone(), sample_bytes.clone());
+    resolver.insert(empty_ref.clone(), Vec::new());
+    resolver.insert(tampered_ref.clone(), sample_bytes);
+
+    // Invalid MIME types rejected fail-closed BOTH with and without a resolver.
+    for bad_mime in [
+        "image/svg+xml",
+        "image/jpg",
+        "text/html",
+        "image/png\r\nX-Inject: 1",
+    ] {
+        let plan = build_plan(
+            CLAUDE_MODEL,
+            vec![user_message(
+                1,
+                1,
+                vec![ContentBlock::ImageRef {
+                    blob_ref: valid_ref.clone(),
+                    media_type: bad_mime.to_owned(),
+                }],
+            )],
+        );
+        let with_res_err = encode_converse_request_with_options(
+            &config,
+            &plan,
+            &EncodeOptions::new().with_image_payload_resolver(&resolver),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                with_res_err,
+                BedrockError::ImageEncode(ImageEncodeError::UnsupportedMediaType { .. })
+            ),
+            "expected UnsupportedMediaType with resolver for {bad_mime}, got {with_res_err:?}"
+        );
+        let without_res_err =
+            encode_converse_request_with_options(&config, &plan, &EncodeOptions::new())
+                .unwrap_err();
+        assert!(
+            matches!(
+                without_res_err,
+                BedrockError::ImageEncode(ImageEncodeError::UnsupportedMediaType { .. })
+            ),
+            "expected UnsupportedMediaType without resolver for {bad_mime}, got {without_res_err:?}"
+        );
+    }
+
+    // Oversized image rejected fail-closed before encoding.
+    let oversized_plan = build_plan(
+        CLAUDE_MODEL,
+        vec![user_message(
+            1,
+            1,
+            vec![ContentBlock::ImageRef {
+                blob_ref: valid_ref,
+                media_type: "image/png".to_owned(),
+            }],
+        )],
+    );
+    let oversized_err = encode_converse_request_with_options(
+        &config,
+        &oversized_plan,
+        &EncodeOptions::new().with_image_payload_resolver(&OversizedStubResolver),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        oversized_err,
+        BedrockError::ImageEncode(ImageEncodeError::PayloadTooLarge {
+            byte_len,
+            max_bytes: MAX_INLINE_IMAGE_BYTES,
+        }) if byte_len == MAX_INLINE_IMAGE_BYTES + 1
+    ));
+
+    // Empty payload rejected fail-closed.
+    let empty_err = encode_converse_request_with_options(
+        &config,
+        &build_plan(
+            CLAUDE_MODEL,
+            vec![user_message(
+                1,
+                1,
+                vec![ContentBlock::ImageRef {
+                    blob_ref: empty_ref,
+                    media_type: "image/png".to_owned(),
+                }],
+            )],
+        ),
+        &EncodeOptions::new().with_image_payload_resolver(&resolver),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        empty_err,
+        BedrockError::ImageEncode(ImageEncodeError::EmptyPayload { .. })
+    ));
+
+    // Missing payload rejected fail-closed when resolver is attached.
+    let missing_err = encode_converse_request_with_options(
+        &config,
+        &build_plan(
+            CLAUDE_MODEL,
+            vec![user_message(
+                1,
+                1,
+                vec![ContentBlock::ImageRef {
+                    blob_ref: missing_ref,
+                    media_type: "image/png".to_owned(),
+                }],
+            )],
+        ),
+        &EncodeOptions::new().with_image_payload_resolver(&resolver),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        missing_err,
+        BedrockError::ImageEncode(ImageEncodeError::MissingPayload { .. })
+    ));
+
+    // Tampered SHA-256 content digest rejected fail-closed.
+    let digest_err = encode_converse_request_with_options(
+        &config,
+        &build_plan(
+            CLAUDE_MODEL,
+            vec![user_message(
+                1,
+                1,
+                vec![ContentBlock::ImageRef {
+                    blob_ref: tampered_ref,
+                    media_type: "image/png".to_owned(),
+                }],
+            )],
+        ),
+        &EncodeOptions::new().with_image_payload_resolver(&resolver),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        digest_err,
+        BedrockError::ImageEncode(ImageEncodeError::DigestMismatch(_))
+    ));
+
+    // Provider::stream_turn surfaces ImageEncode as SdkError::InvalidArgument without hitting HTTP.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let (broker, live_cfg) = bearer_broker_and_config(
+        &base_url,
+        CLAUDE_MODEL,
+        "wave1a-img-fail-bearer",
+        "secret-img-fail",
+    );
+    let provider = BedrockConverseProvider::new_with_bearer(live_cfg, broker)
+        .unwrap()
+        .with_image_payload_resolver(Arc::new(OversizedStubResolver));
+    let (tx_fail, _rx_fail) = mpsc::channel(4);
+    let sdk_err = Provider::stream_turn(&provider, oversized_plan, tx_fail)
+        .await
+        .unwrap_err();
+    assert!(matches!(sdk_err, SdkError::InvalidArgument(_)));
+}
+
+#[tokio::test]
+async fn stream_turn_with_options_maps_sampling_service_tier_and_cache_retention_over_wire() {
+    assert_eq!(bedrock_service_tier_wire(ServiceTier::Default), None);
+    assert_eq!(
+        bedrock_service_tier_wire(ServiceTier::Fast),
+        Some("priority")
+    );
+    assert_eq!(
+        bedrock_service_tier_wire(ServiceTier::UltraFast),
+        Some("priority")
+    );
+    assert_eq!(bedrock_service_tier_wire(ServiceTier::Slow), Some("flex"));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let captured_bodies = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let captured_srv = Arc::clone(&captured_bodies);
+
+    let ok_wire = text_converse_stream("Options applied.");
+    let server = tokio::spawn(async move {
+        for _ in 0..4 {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let req = read_http_request(&mut socket).await;
+            captured_srv
+                .lock()
+                .unwrap()
+                .push(serde_json::from_slice(&req.body).unwrap());
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.amazon.eventstream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                ok_wire.len()
+            );
+            socket.write_all(head.as_bytes()).await.unwrap();
+            socket.write_all(&ok_wire).await.unwrap();
+            let _ = socket.shutdown().await;
+        }
+    });
+
+    // SigV4 broker verifying options work identically over SigV4 transport.
+    let claude_ep =
+        resolve_bedrock_converse_endpoint("us-east-1", CLAUDE_MODEL, Some(&base_url)).unwrap();
+    let origin = canonical_origin(&Url::parse(&claude_ep).unwrap()).unwrap();
+    let sigv4_handle = SecretHandleId::new("wave1a-opts-sigv4").unwrap();
+    let aws_broker = Arc::new(
+        ScopedAwsCredentialBroker::with_scoped_http_broker(LiveEpochFence::initial()).unwrap(),
+    );
+    aws_broker
+        .register_credentials(
+            AwsBrokerSecretEntry::new(
+                sigv4_handle.clone(),
+                AwsCredentials::new("AKIAWAVE1ATEST000001", "wave1a-secret-key", None),
+                vec![origin],
+                vec!["/model/".to_owned()],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+    let config = BedrockConfig::new(
+        "us-east-1",
+        CLAUDE_MODEL,
+        ProviderAccountAffinity::new("acct-opts").unwrap(),
+        BedrockAuthMode::SigV4 {
+            secret_handle: sigv4_handle,
+        },
+    )
+    .with_base_url(&base_url)
+    .with_system_override("Follow strict instructions.")
+    .with_max_tokens(4096)
+    .with_temperature(0.9)
+    .with_top_p(0.95)
+    .with_cache_ttl(BedrockPromptCacheTtl::Extended1h)
+    .with_thinking(BedrockThinkingConfig::Adaptive {
+        effort: BedrockAdaptiveEffort::Medium,
+        display: None,
+    });
+    let provider = BedrockConverseProvider::new_with_sigv4(config, aws_broker)
+        .unwrap()
+        .with_clock(Arc::new(FixedClock::new(1_781_000_000_000)));
+
+    let base_messages = vec![user_message(
+        1,
+        1,
+        vec![ContentBlock::Text {
+            text: "Hello Bedrock".to_owned(),
+        }],
+    )];
+
+    // 1. Claude turn via Provider::stream_turn_with_options: full SamplingParams + Fast + Persistent.
+    let claude_options = ModelRequestOptions::new()
+        .with_service_tier(ServiceTier::Fast)
+        .with_cache_retention(CacheRetention::Persistent)
+        .with_sampling(
+            SamplingParams::new()
+                .with_temperature(0.35)
+                .unwrap()
+                .with_top_p(0.85)
+                .unwrap()
+                .with_top_k(40)
+                .unwrap()
+                .with_max_output_tokens(1024)
+                .unwrap()
+                .with_stop_sequences(vec!["END".to_owned(), "STOP".to_owned()])
+                .unwrap(),
+        )
+        .unwrap();
+    let (tx_claude, _rx_claude) = mpsc::channel(16);
+    Provider::stream_turn_with_options(
+        &provider,
+        build_plan(CLAUDE_MODEL, base_messages.clone()),
+        claude_options,
+        tx_claude,
+    )
+    .await
+    .unwrap();
+
+    // 2. Amazon Nova turn via ProviderRequestEnvelope: Slow tier + Ephemeral cache + topK in Nova shape.
+    let nova_options = ModelRequestOptions::new()
+        .with_service_tier(ServiceTier::Slow)
+        .with_cache_retention(CacheRetention::Ephemeral)
+        .with_sampling(SamplingParams::new().with_top_k(25).unwrap())
+        .unwrap();
+    let nova_envelope =
+        build_plan("amazon.nova-pro-v1:0", base_messages.clone()).with_options(nova_options);
+    let (tx_nova, _rx_nova) = mpsc::channel(16);
+    provider
+        .stream_envelope_typed(nova_envelope, tx_nova)
+        .await
+        .unwrap();
+
+    // 3. OpenAI on Bedrock turn: top_k omitted cleanly so upstream does not reject unknown field.
+    let openai_options = ModelRequestOptions::new()
+        .with_service_tier(ServiceTier::UltraFast)
+        .with_sampling(SamplingParams::new().with_top_k(50).unwrap())
+        .unwrap();
+    let (tx_openai, _rx_openai) = mpsc::channel(16);
+    Provider::stream_turn_with_options(
+        &provider,
+        build_plan("openai.gpt-5-v1:0", base_messages.clone()),
+        openai_options,
+        tx_openai,
+    )
+    .await
+    .unwrap();
+
+    // 4. Backwards-compatible Provider::stream_turn uses config defaults and omits serviceTier.
+    let (tx_default, _rx_default) = mpsc::channel(16);
+    Provider::stream_turn(
+        &provider,
+        build_plan(CLAUDE_MODEL, base_messages),
+        tx_default,
+    )
+    .await
+    .unwrap();
+
+    server.await.unwrap();
+
+    let bodies = captured_bodies.lock().unwrap();
+    assert_eq!(bodies.len(), 4);
+
+    // Verify Request 1 (Claude with options)
+    assert_eq!(bodies[0]["inferenceConfig"]["maxTokens"], 1024);
+    assert_eq!(bodies[0]["inferenceConfig"]["temperature"], 0.35);
+    assert_eq!(bodies[0]["inferenceConfig"]["topP"], 0.85);
+    assert_eq!(
+        bodies[0]["inferenceConfig"]["stopSequences"],
+        json!(["END", "STOP"])
+    );
+    assert_eq!(bodies[0]["serviceTier"], json!({ "type": "priority" }));
+    assert_eq!(bodies[0]["additionalModelRequestFields"]["top_k"], 40);
+    assert_eq!(
+        bodies[0]["additionalModelRequestFields"]["thinking"]["type"],
+        "adaptive"
+    );
+    assert_eq!(
+        bodies[0]["system"][1],
+        json!({ "cachePoint": { "type": "default", "ttl": "1h" } })
+    );
+    assert_eq!(
+        bodies[0]["messages"][0]["content"][1],
+        json!({ "cachePoint": { "type": "default", "ttl": "1h" } })
+    );
+
+    // Verify Request 2 (Nova with Slow + Ephemeral + topK)
+    assert_eq!(bodies[1]["serviceTier"], json!({ "type": "flex" }));
+    assert_eq!(bodies[1]["inferenceConfig"]["maxTokens"], 4096);
+    assert_eq!(
+        bodies[1]["additionalModelRequestFields"]["inferenceConfig"]["topK"],
+        25
+    );
+    assert_eq!(
+        bodies[1]["system"][1],
+        json!({ "cachePoint": { "type": "default" } })
+    );
+
+    // Verify Request 3 (OpenAI on Bedrock: UltraFast -> priority, top_k omitted)
+    assert_eq!(bodies[2]["serviceTier"], json!({ "type": "priority" }));
+    assert!(
+        bodies[2]["additionalModelRequestFields"]
+            .get("top_k")
+            .is_none()
+    );
+    assert!(
+        bodies[2]["additionalModelRequestFields"]
+            .get("inferenceConfig")
+            .is_none()
+    );
+
+    // Verify Request 4 (Backwards-compatible stream_turn)
+    assert_eq!(bodies[3]["inferenceConfig"]["maxTokens"], 4096);
+    assert_eq!(bodies[3]["inferenceConfig"]["temperature"], 0.9);
+    assert_eq!(bodies[3]["inferenceConfig"]["topP"], 0.95);
+    assert!(bodies[3]["inferenceConfig"].get("stopSequences").is_none());
+    assert!(bodies[3].get("serviceTier").is_none());
+    assert!(
+        bodies[3]["additionalModelRequestFields"]
+            .get("top_k")
+            .is_none()
+    );
+}
+
+#[test]
+fn retry_policy_config_serialization_and_provider_builder_preserve_bounds() {
+    let base_config = BedrockConfig::new(
+        "us-east-1",
+        CLAUDE_MODEL,
+        ProviderAccountAffinity::new("acct-serde").unwrap(),
+        BedrockAuthMode::BearerToken {
+            secret_handle: SecretHandleId::new("serde-handle").unwrap(),
+        },
+    );
+    assert_eq!(
+        base_config.effective_retry_policy(),
+        RetryPolicy::no_retry()
+    );
+
+    let legacy_retry_cfg = base_config
+        .clone()
+        .with_max_retries(2)
+        .with_retry_base_delay_ms(125);
+    assert_eq!(legacy_retry_cfg.effective_retry_policy().max_attempts(), 3);
+    assert_eq!(
+        legacy_retry_cfg.effective_retry_policy().base_delay(),
+        Duration::from_millis(125)
+    );
+
+    let explicit_policy = RetryPolicy::new(
+        99,
+        Duration::from_secs(99),
+        Duration::from_secs(999),
+        Duration::from_secs(999),
+        99,
+    );
+    let configured = base_config
+        .with_retry_policy(explicit_policy)
+        .with_service_tier(ServiceTier::Fast);
+    assert_eq!(configured.effective_retry_policy(), explicit_policy);
+    assert_eq!(configured.service_tier, Some(ServiceTier::Fast));
+
+    let serialized = serde_json::to_string(&configured).unwrap();
+    let roundtripped: BedrockConfig = serde_json::from_str(&serialized).unwrap();
+    assert_eq!(roundtripped, configured);
+    assert_eq!(roundtripped.effective_retry_policy(), explicit_policy);
+}
