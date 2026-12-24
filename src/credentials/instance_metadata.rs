@@ -12,6 +12,7 @@ use super::{
 };
 use crate::{
     error::{BedrockError, scrub_error_label, upstream_body_excerpt},
+    profile::is_ec2_metadata_disabled,
     sigv4::{AwsCredentials, encode_rfc3986},
 };
 
@@ -88,6 +89,10 @@ impl AwsCredentialChain {
     pub(super) async fn read_imds_credentials(
         &self,
     ) -> Result<Option<ResolvedAwsCredentials>, BedrockError> {
+        if is_ec2_metadata_disabled(self.env.as_ref()) {
+            return Ok(None);
+        }
+
         let base = if let Some(explicit) = self.env.get("AWS_EC2_METADATA_SERVICE_ENDPOINT") {
             explicit.trim_end_matches('/').to_owned()
         } else if matches!(

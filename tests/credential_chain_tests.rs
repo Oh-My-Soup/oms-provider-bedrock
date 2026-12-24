@@ -421,3 +421,114 @@ async fn errors_about_a_url_do_not_show_the_url() {
         assert!(!error.to_string().contains("hunter2"), "{error}");
     }
 }
+
+#[tokio::test]
+async fn disabled_ec2_metadata_blocks_profile_credential_source_and_fallback() {
+    let home = tempfile::tempdir().unwrap();
+    let config = b"[profile imds-role]\n\
+        role_arn = arn:aws:iam::123456789012:role/Test\n\
+        credential_source = Ec2InstanceMetadata\n\n\
+        [profile chained]\n\
+        role_arn = arn:aws:iam::123456789012:role/Chained\n\
+        source_profile = imds-role\n";
+    write_aws_files(home.path(), config, b"");
+
+    let respond = |req: &AwsHttpRequest| {
+        if req.url.ends_with("/latest/api/token") {
+            Ok(response(200, "imds-token"))
+        } else if req
+            .url
+            .ends_with("/latest/meta-data/iam/security-credentials/")
+        {
+            Ok(response(200, "InstanceRole\n"))
+        } else if req
+            .url
+            .ends_with("/latest/meta-data/iam/security-credentials/InstanceRole")
+        {
+            Ok(response(
+                200,
+                json!({
+                    "AccessKeyId": "ASIAIMDS000000000001",
+                    "SecretAccessKey": "imds-secret",
+                    "Token": "imds-session",
+                    "Expiration": "2030-01-01T00:00:00Z"
+                })
+                .to_string(),
+            ))
+        } else {
+            Ok(response(
+                200,
+                "<Credentials><AccessKeyId>ASIAROLE000000000001</AccessKeyId>\
+                 <SecretAccessKey>assumed-secret</SecretAccessKey><SessionToken>assumed-token</SessionToken>\
+                 <Expiration>2030-01-01T00:00:00Z</Expiration></Credentials>",
+            ))
+        }
+    };
+
+    for disabled_value in ["true", "TRUE"] {
+        let env = MapAwsEnv::new()
+            .with_home(home.path())
+            .with_var("AWS_EC2_METADATA_DISABLED", disabled_value);
+        assert!(!has_configured_aws_profile_with_env(
+            Some("imds-role"),
+            &env
+        ));
+        assert!(!has_configured_aws_profile_with_env(Some("chained"), &env));
+
+        let urls = Arc::new(Mutex::new(Vec::new()));
+        let server = Server {
+            urls: Arc::clone(&urls),
+            respond,
+        };
+        let chain = AwsCredentialChain::new(
+            Arc::new(env),
+            Arc::new(server),
+            Arc::new(FixedClock::new(NOW_MS)),
+            AwsCredentialChainOptions::default(),
+        );
+
+        for (profile, expected) in [
+            (Some("imds-role"), "AWS_EC2_METADATA_DISABLED"),
+            (Some("chained"), "AWS_EC2_METADATA_DISABLED"),
+            (None, "Unable to resolve"),
+        ] {
+            let error = chain.resolve(profile, Some("us-east-1")).await.unwrap_err();
+            assert!(
+                matches!(error, BedrockError::CredentialResolution(_)),
+                "{error}"
+            );
+            assert!(error.to_string().contains(expected), "{error}");
+        }
+        assert!(
+            urls.lock().unwrap().is_empty(),
+            "IMDS or STS was contacted despite AWS_EC2_METADATA_DISABLED={disabled_value}: {:?}",
+            urls.lock().unwrap()
+        );
+    }
+
+    // Without the kill-switch, the same profile uses IMDSv2 and assumes the role.
+    let enabled_env = MapAwsEnv::new()
+        .with_home(home.path())
+        .with_var("AWS_EC2_METADATA_DISABLED", "false");
+    assert!(has_configured_aws_profile_with_env(
+        Some("imds-role"),
+        &enabled_env
+    ));
+    let urls = Arc::new(Mutex::new(Vec::new()));
+    let server = Server {
+        urls: Arc::clone(&urls),
+        respond,
+    };
+    let enabled_chain = AwsCredentialChain::new(
+        Arc::new(enabled_env),
+        Arc::new(server),
+        Arc::new(FixedClock::new(NOW_MS)),
+        AwsCredentialChainOptions::default(),
+    );
+    let resolved = enabled_chain
+        .resolve(Some("imds-role"), Some("us-east-1"))
+        .await
+        .unwrap();
+    assert_eq!(resolved.credentials.secret_access_key, "assumed-secret");
+    assert_eq!(urls.lock().unwrap().len(), 4);
+}

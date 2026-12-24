@@ -21,8 +21,8 @@ use crate::{
     error::BedrockError,
     profile::{
         AwsEnv, AwsIniFile, ProcessAwsEnv, check_aws_files_are_readable, is_aws_profile_selected,
-        load_aws_profile_with_env, resolve_aws_profile_with_env, resolve_aws_region_with_env,
-        should_load_aws_shared_config_with_env,
+        is_ec2_metadata_disabled, load_aws_profile_with_env, resolve_aws_profile_with_env,
+        resolve_aws_region_with_env, should_load_aws_shared_config_with_env,
     },
     sigv4::AwsCredentials,
 };
@@ -324,18 +324,9 @@ impl AwsCredentialChain {
             return Ok(creds);
         }
 
-        // 5. EC2 IMDSv2.
-        if !matches!(
-            self.env
-                .get("AWS_EC2_METADATA_DISABLED")
-                .as_deref()
-                .map(str::to_ascii_lowercase)
-                .as_deref(),
-            Some("true")
-        ) {
-            if let Some(creds) = self.read_imds_credentials().await? {
-                return Ok(creds);
-            }
+        // 5. EC2 IMDSv2 (honors AWS_EC2_METADATA_DISABLED=true inside read_imds_credentials).
+        if let Some(creds) = self.read_imds_credentials().await? {
+            return Ok(creds);
         }
 
         Err(BedrockError::CredentialResolution(
@@ -500,6 +491,11 @@ impl AwsCredentialChain {
                             ))
                         })?,
                         "Ec2InstanceMetadata" => {
+                            if is_ec2_metadata_disabled(self.env.as_ref()) {
+                                return Err(BedrockError::CredentialResolution(format!(
+                                    "AWS profile `{profile}` specifies `credential_source = Ec2InstanceMetadata`, but EC2 instance metadata is disabled via AWS_EC2_METADATA_DISABLED"
+                                )));
+                            }
                             self.read_imds_credentials().await?.ok_or_else(|| {
                                 BedrockError::CredentialResolution(format!(
                                     "AWS profile `{profile}` specifies `credential_source = Ec2InstanceMetadata`, but IMDSv2 returned no role credentials"
