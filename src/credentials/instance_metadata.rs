@@ -28,14 +28,8 @@ impl AwsCredentialChain {
             };
             format!("http://169.254.170.2{normalized}")
         } else if let Some(full) = self.env.get("AWS_CONTAINER_CREDENTIALS_FULL_URI") {
-            let parsed = Url::parse(&full).map_err(|error| {
-                BedrockError::CredentialResolution(format!(
-                    "invalid AWS_CONTAINER_CREDENTIALS_FULL_URI: {error}"
-                ))
-            })?;
-            let allowed = parsed.scheme() == "https"
-                || (parsed.scheme() == "http" && is_allowed_ecs_http_host(&parsed));
-            if !allowed {
+            let parsed = validate_http_endpoint_url(&full, "AWS_CONTAINER_CREDENTIALS_FULL_URI")?;
+            if parsed.scheme() == "http" && !is_allowed_ecs_http_host(&parsed) {
                 return Err(BedrockError::CredentialResolution(
                     "refusing insecure cleartext AWS_CONTAINER_CREDENTIALS_FULL_URI (must use HTTPS, loopback, or AWS link-local metadata host)".to_owned(),
                 ));
@@ -94,6 +88,7 @@ impl AwsCredentialChain {
         }
 
         let base = if let Some(explicit) = self.env.get("AWS_EC2_METADATA_SERVICE_ENDPOINT") {
+            let _ = validate_http_endpoint_url(&explicit, "AWS_EC2_METADATA_SERVICE_ENDPOINT")?;
             explicit.trim_end_matches('/').to_owned()
         } else if matches!(
             self.env
@@ -193,6 +188,29 @@ impl AwsCredentialChain {
             parse_aws_metadata_json(&creds_resp.body, "EC2 IMDSv2", &format!("imds:{role_name}"))?;
         Ok(Some(creds))
     }
+}
+
+fn validate_http_endpoint_url(raw: &str, setting: &str) -> Result<Url, BedrockError> {
+    let parsed = Url::parse(raw).map_err(|error| {
+        BedrockError::CredentialResolution(format!("invalid {setting}: {error}"))
+    })?;
+    if !matches!(parsed.scheme(), "https" | "http") {
+        return Err(BedrockError::CredentialResolution(format!(
+            "unsupported {setting} scheme `{}`; expected http or https",
+            parsed.scheme()
+        )));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(BedrockError::CredentialResolution(format!(
+            "{setting} must not contain embedded userinfo"
+        )));
+    }
+    if parsed.host_str().is_none() {
+        return Err(BedrockError::CredentialResolution(format!(
+            "{setting} missing host"
+        )));
+    }
+    Ok(parsed)
 }
 
 fn is_allowed_ecs_http_host(url: &Url) -> bool {
