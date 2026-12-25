@@ -232,6 +232,47 @@ async fn too_much_output_of_a_credential_process_is_refused() {
     }
 }
 
+#[tokio::test]
+async fn the_error_output_of_a_failed_credential_process_is_shortened() {
+    let home = tempfile::tempdir().unwrap();
+    let output = home.path().join("stderr.txt");
+    std::fs::write(&output, "access denied ".repeat(10_000)).unwrap();
+    let (shell, script, content) = if cfg!(windows) {
+        (
+            "cmd.exe /d /c",
+            "fail.cmd",
+            "@type \"%~dp0stderr.txt\" 1>&2\r\n@exit /b 3\r\n",
+        )
+    } else {
+        (
+            "/bin/sh",
+            "fail.sh",
+            "cat \"$(dirname \"$0\")/stderr.txt\" >&2\nexit 3\n",
+        )
+    };
+    let script = home.path().join(script);
+    std::fs::write(&script, content).unwrap();
+    let config = format!(
+        "[profile process]\ncredential_process = {shell} \"{}\"\n",
+        script.display()
+    );
+    write_aws_files(home.path(), config.as_bytes(), b"");
+
+    let chain = AwsCredentialChain::new(
+        Arc::new(MapAwsEnv::new().with_home(home.path())),
+        Arc::new(ReqwestAwsTransport::new().unwrap()),
+        Arc::new(FixedClock::new(NOW_MS)),
+        AwsCredentialChainOptions::default().with_allow_credential_process(true),
+    );
+    let error = chain
+        .resolve(Some("process"), Some("us-east-1"))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("access denied"), "{error}");
+    assert!(error.len() < 1024, "{} bytes", error.len());
+}
+
 /// SSO server that holds back the answer to a token request.
 #[derive(Default)]
 struct SlowTokenServer {

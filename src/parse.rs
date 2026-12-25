@@ -3,33 +3,37 @@
 //!
 //! Decodes binary `application/vnd.amazon.eventstream` frames incrementally via
 //! [`EventStreamDecoder`], maps in-stream `:message-type = "exception"` / `"error"` frames
-//! using [`bedrock_stream_exception_status`], enforces RFC-0001 B4 `toolUseId` uniqueness
+//! using [`crate::bedrock_stream_exception_status`], enforces RFC-0001 B4 `toolUseId` uniqueness
 //! BEFORE emitting `ToolCallProposed` or `Completed`, tracks `contentBlockStop` so truncated
 //! `max_tokens` tool calls never fail with bogus JSON errors or fabricate empty `{}` proposals,
-//! returns no content for refusals and guardrail stops, defers `RequestAcknowledged` until the
-//! first committed frame so retries never duplicate acknowledgments, suppresses `__no_tools__` sentinel tool calls when injected, supports
-//! dual-form summary+redacted reasoning, parses `input_transformations`, tracks
-//! `cacheWriteInputTokens`, and persists verbatim signed `reasoningContent` into durable
-//! `ReplayAttachment`s.
+//! returns no content for refusals and guardrail stops, routes lifecycle events through the
+//! shared [`oms_provider_support::retry::EventGate`] so the first `RequestAcknowledged` arrives
+//! immediately while retries never duplicate acknowledgments or terminal events, suppresses
+//! `__no_tools__` sentinel tool calls when injected, supports dual-form summary+redacted
+//! reasoning, parses `input_transformations`, tracks `cacheWriteInputTokens`, and persists
+//! verbatim signed `reasoningContent` into durable `ReplayAttachment`s.
+
+mod helpers;
 
 use std::collections::{BTreeMap, HashMap};
 
-use base64::Engine as _;
 use oms_contracts::{
     ContentBlock, ContentDigest, ExecutionOwner, LogicalCallId, ModuleId,
     PROVIDER_ATTACHMENT_VERSION, ProviderCallId, ProviderEvent, ProviderFinishReason,
     ReplayAttachment, ReplayCompatibilityKey, ReplayMode, TokenUsage, ToolCallSpec, TurnId,
 };
+use oms_provider_support::retry::EventGate;
 use oms_sdk::SdkError;
 use serde_json::Value;
 use tokio::sync::mpsc;
 
+use self::helpers::{
+    extract_exception_message, join_redacted_base64_chunks, map_stop_reason, send_event,
+    stream_exception, to_block_index,
+};
 use crate::{
     config::{BEDROCK_NO_TOOLS_SENTINEL, LogicalCallIdAllocator, PROVIDER_MODULE_ID},
-    error::{
-        BedrockError, MalformedCorrelationKind, bedrock_stream_exception_status,
-        is_retryable_status, scrub_error_label, scrub_error_message,
-    },
+    error::{BedrockError, MalformedCorrelationKind, scrub_error_label, scrub_error_message},
     eventstream::{EventStreamDecoder, EventStreamMessage},
     replay::{
         BedrockCallCorrelation, BedrockCorrelationPayload, BedrockReasoningBlockKind,
@@ -167,16 +171,17 @@ where
 {
     let mut decoder = EventStreamDecoder::new();
     let mut state = ConverseStreamState::default();
+    let mut gate = EventGate::passthrough(event_tx);
     for chunk in chunks {
         for frame in decoder.push(chunk)? {
             state
-                .handle_frame(frame, ctx, event_tx, &str::to_owned)
+                .handle_frame(frame, ctx, &mut gate, &str::to_owned)
                 .await?;
         }
     }
     check_stream_end(&mut decoder)?;
     state
-        .finalize(ctx, options, call_ids, replay_store, event_tx)
+        .finalize(ctx, options, call_ids, replay_store, event_tx, &mut gate)
         .await
 }
 
@@ -192,32 +197,36 @@ pub async fn parse_converse_stream_receiver(
     event_tx: &mpsc::Sender<ProviderEvent>,
     emitted_any_observable: &mut bool,
 ) -> Result<ParseStreamOutcome, BedrockError> {
-    parse_converse_stream_receiver_scrubbed(
+    let mut gate = EventGate::passthrough(event_tx);
+    let outcome = parse_converse_stream_receiver_gated(
         chunks,
         ctx,
         options,
         call_ids,
         replay_store,
         event_tx,
-        emitted_any_observable,
+        &mut gate,
         &str::to_owned,
     )
-    .await
+    .await;
+    *emitted_any_observable = gate.emitted_any_delta();
+    outcome
 }
 
-/// [`parse_converse_stream_receiver`] that also passes in-stream error text through `scrub`.
+/// [`parse_converse_stream_receiver`] routed through a caller-supplied [`EventGate`] with
+/// upstream error scrubbing so pre-delta retries emit zero duplicate lifecycle events.
 #[expect(
     clippy::too_many_arguments,
-    reason = "the public signature of `parse_converse_stream_receiver` plus the scrubber"
+    reason = "the public signature of `parse_converse_stream_receiver` plus shared EventGate and scrubber hooks"
 )]
-pub(crate) async fn parse_converse_stream_receiver_scrubbed(
+pub(crate) async fn parse_converse_stream_receiver_gated(
     mut chunks: mpsc::Receiver<Result<Vec<u8>, SdkError>>,
     ctx: &ParseContext,
     options: &ParseOptions,
     call_ids: &LogicalCallIdAllocator,
     replay_store: Option<&dyn ReplayPayloadStore>,
     event_tx: &mpsc::Sender<ProviderEvent>,
-    emitted_any_observable: &mut bool,
+    gate: &mut EventGate<'_>,
     scrub: UpstreamScrub<'_>,
 ) -> Result<ParseStreamOutcome, BedrockError> {
     let mut decoder = EventStreamDecoder::new();
@@ -227,20 +236,14 @@ pub(crate) async fn parse_converse_stream_receiver_scrubbed(
         let chunk = chunk_res.map_err(BedrockError::Broker)?;
         let frames = decoder.push(&chunk)?;
         for frame in frames {
-            let res = state.handle_frame(frame, ctx, event_tx, scrub).await;
-            *emitted_any_observable = state.emitted_any_observable;
-            res?;
+            state.handle_frame(frame, ctx, gate, scrub).await?;
         }
     }
     check_stream_end(&mut decoder)?;
 
-    let outcome = state
-        .finalize(ctx, options, call_ids, replay_store, event_tx)
-        .await;
-    if let Ok(parsed) = &outcome {
-        *emitted_any_observable = parsed.emitted_any_delta;
-    }
-    outcome
+    state
+        .finalize(ctx, options, call_ids, replay_store, event_tx, gate)
+        .await
 }
 
 /// Report a stream that was cut off inside a frame like one that was cut off between two frames.
@@ -253,12 +256,8 @@ fn check_stream_end(decoder: &mut EventStreamDecoder) -> Result<(), BedrockError
 #[derive(Default)]
 struct ConverseStreamState {
     acknowledged: bool,
-    /// Buffered `RequestAcknowledged` held until the first committed content/usage/stop
-    /// event so a `messageStart` immediately followed by a retryable exception never emits
-    /// duplicate acknowledgments across retries.
-    pending_ack: Option<ProviderEvent>,
-    /// `true` once ANY externally observable [`ProviderEvent`] has been sent to `event_tx`.
-    emitted_any_observable: bool,
+    /// Buffered `UsageUpdate` held until output commits or non-empty finalization begins.
+    pending_usage: Option<TokenUsage>,
     saw_message_stop: bool,
     stop_reason: Option<String>,
     input_transformations: Option<Value>,
@@ -271,32 +270,11 @@ struct ConverseStreamState {
 }
 
 impl ConverseStreamState {
-    async fn flush_pending_ack(
-        &mut self,
-        event_tx: &mpsc::Sender<ProviderEvent>,
-    ) -> Result<(), BedrockError> {
-        if let Some(ack) = self.pending_ack.take() {
-            self.emitted_any_observable = true;
-            send_event(event_tx, ack).await?;
-        }
-        Ok(())
-    }
-
-    async fn emit_observable(
-        &mut self,
-        event_tx: &mpsc::Sender<ProviderEvent>,
-        event: ProviderEvent,
-    ) -> Result<(), BedrockError> {
-        self.flush_pending_ack(event_tx).await?;
-        self.emitted_any_observable = true;
-        send_event(event_tx, event).await
-    }
-
     async fn handle_frame(
         &mut self,
         frame: EventStreamMessage,
         ctx: &ParseContext,
-        event_tx: &mpsc::Sender<ProviderEvent>,
+        gate: &mut EventGate<'_>,
         scrub: UpstreamScrub<'_>,
     ) -> Result<(), BedrockError> {
         let message_type = frame.message_type().unwrap_or("");
@@ -349,10 +327,11 @@ impl ConverseStreamState {
                 }
                 if !self.acknowledged {
                     self.acknowledged = true;
-                    self.pending_ack = Some(ProviderEvent::RequestAcknowledged {
+                    gate.send(ProviderEvent::RequestAcknowledged {
                         response_id: ctx.response_id.clone(),
                         acknowledged_at_unix_ms: ctx.now_unix_ms,
-                    });
+                    })
+                    .await?;
                 }
             }
             "contentBlockStart" => {
@@ -416,12 +395,9 @@ impl ConverseStreamState {
                         buf.push_str(text);
                     }
                     if !text.is_empty() {
-                        self.emit_observable(
-                            event_tx,
-                            ProviderEvent::TextDelta {
-                                delta: text.to_owned(),
-                            },
-                        )
+                        gate.send(ProviderEvent::TextDelta {
+                            delta: text.to_owned(),
+                        })
                         .await?;
                     }
                 } else if let Some(tu) = delta.get("toolUse").and_then(Value::as_object) {
@@ -465,11 +441,8 @@ impl ConverseStreamState {
                         }
                     }
                     if let Some(delta_text) = reasoning_delta_to_emit {
-                        self.emit_observable(
-                            event_tx,
-                            ProviderEvent::ReasoningDelta { delta: delta_text },
-                        )
-                        .await?;
+                        gate.send(ProviderEvent::ReasoningDelta { delta: delta_text })
+                            .await?;
                     }
                 }
             }
@@ -495,8 +468,6 @@ impl ConverseStreamState {
                 {
                     self.input_transformations = Some(transforms.clone());
                 }
-                // Commit acknowledgment on messageStop for responses with no text/reasoning deltas.
-                self.flush_pending_ack(event_tx).await?;
             }
             "metadata" => {
                 if let Some(usage) = payload.get("usage").and_then(Value::as_object) {
@@ -518,8 +489,11 @@ impl ConverseStreamState {
                         .uncached_input_tokens
                         .saturating_add(self.usage.cached_input_tokens)
                         .saturating_add(self.cache_write_input_tokens);
-                    self.emit_observable(event_tx, ProviderEvent::UsageUpdate(self.usage))
-                        .await?;
+                    if gate.emitted_any_delta() {
+                        gate.send(ProviderEvent::UsageUpdate(self.usage)).await?;
+                    } else {
+                        self.pending_usage = Some(self.usage);
+                    }
                 }
                 if let Some(g_trace) = payload
                     .get("trace")
@@ -549,6 +523,7 @@ impl ConverseStreamState {
         call_ids: &LogicalCallIdAllocator,
         replay_store: Option<&dyn ReplayPayloadStore>,
         event_tx: &mpsc::Sender<ProviderEvent>,
+        gate: &mut EventGate<'_>,
     ) -> Result<ParseStreamOutcome, BedrockError> {
         if !self.saw_message_stop {
             return Err(BedrockError::IncompleteStream(
@@ -556,13 +531,14 @@ impl ConverseStreamState {
             ));
         }
 
-        self.flush_pending_ack(event_tx).await?;
-
         let finish_reason = map_stop_reason(self.stop_reason.as_deref());
         if matches!(
             finish_reason,
             ProviderFinishReason::ContentFilter | ProviderFinishReason::Refusal
         ) {
+            if let Some(usage) = self.pending_usage.take() {
+                gate.send(ProviderEvent::UsageUpdate(usage)).await?;
+            }
             let reason = self.stop_reason.as_deref().unwrap_or("content_filtered");
             let summary = if finish_reason == ProviderFinishReason::Refusal {
                 "The model refused to answer"
@@ -573,13 +549,10 @@ impl ConverseStreamState {
                 Some(note) => format!("{summary} ({reason}): {note}"),
                 None => format!("{summary} ({reason})"),
             };
-            self.emit_observable(
-                event_tx,
-                ProviderEvent::RefusalDiagnostic {
-                    message: detail,
-                    provider_code: Some(reason.to_owned()),
-                },
-            )
+            gate.send(ProviderEvent::RefusalDiagnostic {
+                message: detail,
+                provider_code: Some(reason.to_owned()),
+            })
             .await?;
 
             // Blocked or refused output never becomes an assistant turn, so it is not replayed
@@ -593,12 +566,12 @@ impl ConverseStreamState {
                 replay_attachments: Vec::new(),
                 continuation: None,
             };
-            send_event(event_tx, ProviderEvent::Completed(result.clone())).await?;
+            gate.send(ProviderEvent::Completed(result.clone())).await?;
             return Ok(ParseStreamOutcome {
                 turn_result: result,
                 cache_write_input_tokens: self.cache_write_input_tokens,
                 input_transformations: self.input_transformations,
-                emitted_any_delta: true,
+                emitted_any_delta: gate.emitted_any_delta(),
             });
         }
 
@@ -611,170 +584,50 @@ impl ConverseStreamState {
             ProviderFinishReason::ToolCalls | ProviderFinishReason::Stop
         );
 
-        let mut assistant_content: Vec<ContentBlock> = Vec::new();
-        let mut signed_reasoning_records: Vec<BedrockReasoningBlockRecord> = Vec::new();
-        let mut pending_tool_calls: Vec<(ToolCallSpec, String)> = Vec::new();
-        let mut seen_native_tool_ids: HashMap<String, LogicalCallId> = HashMap::new();
-        let mut suppressed_sentinel_tool = false;
-
         // Phase 1: Validate all blocks & enforce RFC-0001 B4 BEFORE emitting any ToolCallProposed!
-        for (block_idx, block) in self.blocks {
-            match block {
-                InProgressBlock::Text { text } => {
-                    if !text.is_empty() {
-                        assistant_content.push(ContentBlock::Text { text });
-                    }
+        // If Phase 1 rejects any block (invalid redacted base64, ID exhaustion, or malformed tool
+        // call), flush any pending UsageUpdate once before returning the error so billing usage
+        // still reaches the runtime while valid turns leave usage delivery to EventGate (`CS-85`).
+        let ValidatedTurnBlocks {
+            assistant_content,
+            signed_reasoning_records,
+            pending_tool_calls,
+            suppressed_sentinel_tool,
+        } = match validate_turn_blocks(
+            std::mem::take(&mut self.blocks),
+            options,
+            finish_reason,
+            allow_tool_proposals,
+            call_ids,
+        ) {
+            Ok(validated) => validated,
+            Err(err) => {
+                if let Some(usage) = self.pending_usage.take() {
+                    send_event(event_tx, ProviderEvent::UsageUpdate(usage)).await?;
                 }
-                InProgressBlock::Reasoning {
-                    text,
-                    signature,
-                    redacted_chunks,
-                } => {
-                    let has_redacted = !redacted_chunks.is_empty();
-                    if has_redacted {
-                        let joined_b64 = join_redacted_base64_chunks(&redacted_chunks)?;
-                        signed_reasoning_records.push(BedrockReasoningBlockRecord {
-                            block_index: block_idx,
-                            kind: BedrockReasoningBlockKind::Redacted {
-                                redacted_content: joined_b64.clone(),
-                            },
-                        });
-                        assistant_content.push(ContentBlock::Redacted {
-                            reason: "bedrock_redacted_reasoning".to_owned(),
-                            digest: Some(ContentDigest::sha256_of(joined_b64.as_bytes())),
-                        });
-                    }
-                    if !text.is_empty() || !signature.is_empty() {
-                        let sig_opt = if signature.is_empty() {
-                            None
-                        } else {
-                            if !has_redacted {
-                                signed_reasoning_records.push(BedrockReasoningBlockRecord {
-                                    block_index: block_idx,
-                                    kind: BedrockReasoningBlockKind::SignedText {
-                                        text: text.clone(),
-                                        signature: signature.clone(),
-                                    },
-                                });
-                            }
-                            Some(signature)
-                        };
-                        assistant_content.push(ContentBlock::Reasoning {
-                            text,
-                            signature: sig_opt,
-                        });
-                    }
-                }
-                InProgressBlock::ToolUse {
-                    tool_use_id,
-                    name,
-                    input_json_buf,
-                    stopped,
-                } => {
-                    // When the `__no_tools__` sentinel was injected on this turn, silently drop
-                    // any hallucinated `__no_tools__` toolUse without affecting real user tools.
-                    if options.sentinel_injected && name == BEDROCK_NO_TOOLS_SENTINEL {
-                        suppressed_sentinel_tool = true;
-                        continue;
-                    }
-
-                    // Truncated turn: discard incomplete/truncated tool calls cleanly so callers
-                    // receive truthful `Length` termination instead of malformed-JSON errors or
-                    // fabricated `{}` proposals.
-                    if !allow_tool_proposals {
-                        continue;
-                    }
-
-                    let logical_call_id = call_ids.allocate()?;
-
-                    if name.trim().is_empty() {
-                        return Err(BedrockError::MalformedNativeCorrelation {
-                            kind: MalformedCorrelationKind::MissingToolName,
-                            logical_call_ids: vec![logical_call_id],
-                            native_call_id: if tool_use_id.trim().is_empty() {
-                                None
-                            } else {
-                                Some(tool_use_id)
-                            },
-                            detail: format!(
-                                "Bedrock toolUse at contentBlockIndex {block_idx} omitted tool name"
-                            ),
-                        });
-                    }
-
-                    // RFC-0001 B4: Reject empty/whitespace toolUseId fail-closed.
-                    if tool_use_id.trim().is_empty() {
-                        return Err(BedrockError::MalformedNativeCorrelation {
-                            kind: MalformedCorrelationKind::MissingOrEmptyToolUseId,
-                            logical_call_ids: vec![logical_call_id],
-                            native_call_id: None,
-                            detail: format!(
-                                "Bedrock toolUse `{}` at contentBlockIndex {block_idx} has missing or empty toolUseId",
-                                scrub_error_label(&name)
-                            ),
-                        });
-                    }
-
-                    // RFC-0001 B4: Reject duplicate toolUseId within the batch fail-closed.
-                    if let Some(&first_logical_id) = seen_native_tool_ids.get(&tool_use_id) {
-                        return Err(BedrockError::MalformedNativeCorrelation {
-                            kind: MalformedCorrelationKind::DuplicateToolUseId,
-                            logical_call_ids: vec![first_logical_id, logical_call_id],
-                            native_call_id: Some(tool_use_id.clone()),
-                            detail: format!(
-                                "Bedrock toolUse batch contained duplicate toolUseId `{}`",
-                                scrub_error_label(&tool_use_id)
-                            ),
-                        });
-                    }
-                    seen_native_tool_ids.insert(tool_use_id.clone(), logical_call_id);
-
-                    let provider_call_id = ProviderCallId::new(tool_use_id)?;
-                    let (arguments_json, raw_args) = if input_json_buf.trim().is_empty() {
-                        if !stopped && finish_reason != ProviderFinishReason::ToolCalls {
-                            return Err(BedrockError::MalformedResponse(format!(
-                                "toolUse `{}` at contentBlockIndex {block_idx} did not complete before messageStop",
-                                scrub_error_label(&name)
-                            )));
-                        }
-                        (Value::Object(serde_json::Map::new()), "{}".to_owned())
-                    } else {
-                        let parsed: Value =
-                            serde_json::from_str(&input_json_buf).map_err(|error| {
-                                BedrockError::MalformedResponse(format!(
-                                    "invalid JSON toolUse.input for `{}`: {error}",
-                                    scrub_error_label(&name)
-                                ))
-                            })?;
-                        if !parsed.is_object() {
-                            return Err(BedrockError::MalformedResponse(format!(
-                                "toolUse.input for `{}` must decode to a JSON object",
-                                scrub_error_label(&name)
-                            )));
-                        }
-                        (parsed, input_json_buf)
-                    };
-
-                    let spec = ToolCallSpec {
-                        logical_call_id,
-                        provider_call_id: Some(provider_call_id),
-                        provider_item_id: None,
-                        execution_owner: ExecutionOwner::Host,
-                        tool_name: name,
-                        arguments_json,
-                    };
-                    assistant_content.push(ContentBlock::ToolCall(spec.clone()));
-                    pending_tool_calls.push((spec, raw_args));
-                }
+                return Err(err);
             }
+        };
+
+        let effective_finish = if suppressed_sentinel_tool
+            && pending_tool_calls.is_empty()
+            && finish_reason == ProviderFinishReason::ToolCalls
+        {
+            ProviderFinishReason::Stop
+        } else if finish_reason == ProviderFinishReason::Stop && !pending_tool_calls.is_empty() {
+            ProviderFinishReason::ToolCalls
+        } else {
+            finish_reason
+        };
+
+        if let Some(usage) = self.pending_usage.take() {
+            gate.send(ProviderEvent::UsageUpdate(usage)).await?;
         }
 
         // Phase 2: All B4 checks succeeded — emit ToolCallProposed + ToolCallArgumentsDelta.
         let mut tool_calls = Vec::with_capacity(pending_tool_calls.len());
         let mut correlations = Vec::with_capacity(pending_tool_calls.len());
-        let mut emitted_any_observable = self.emitted_any_observable;
         for (spec, raw_args) in pending_tool_calls {
-            emitted_any_observable = true;
             let logical_id = spec.logical_call_id;
             if let Some(ref pid) = spec.provider_call_id {
                 correlations.push(BedrockCallCorrelation {
@@ -784,14 +637,12 @@ impl ConverseStreamState {
                     tool_name: spec.tool_name.clone(),
                 });
             }
-            send_event(event_tx, ProviderEvent::ToolCallProposed(spec.clone())).await?;
-            send_event(
-                event_tx,
-                ProviderEvent::ToolCallArgumentsDelta {
-                    logical_call_id: logical_id,
-                    delta_json: raw_args,
-                },
-            )
+            gate.send(ProviderEvent::ToolCallProposed(spec.clone()))
+                .await?;
+            gate.send(ProviderEvent::ToolCallArgumentsDelta {
+                logical_call_id: logical_id,
+                delta_json: raw_args,
+            })
             .await?;
             tool_calls.push(spec);
         }
@@ -822,12 +673,8 @@ impl ConverseStreamState {
                 payload_ref,
                 replay_mode: ReplayMode::SignedBlock,
             };
-            emitted_any_observable = true;
-            send_event(
-                event_tx,
-                ProviderEvent::ReplayAttachmentProduced(attachment.clone()),
-            )
-            .await?;
+            gate.send(ProviderEvent::ReplayAttachmentProduced(attachment.clone()))
+                .await?;
             replay_attachments.push(attachment);
         }
 
@@ -851,25 +698,10 @@ impl ConverseStreamState {
                 payload_ref,
                 replay_mode: ReplayMode::CorrelationMetadata,
             };
-            emitted_any_observable = true;
-            send_event(
-                event_tx,
-                ProviderEvent::ReplayAttachmentProduced(attachment.clone()),
-            )
-            .await?;
+            gate.send(ProviderEvent::ReplayAttachmentProduced(attachment.clone()))
+                .await?;
             replay_attachments.push(attachment);
         }
-
-        let effective_finish = if suppressed_sentinel_tool
-            && tool_calls.is_empty()
-            && finish_reason == ProviderFinishReason::ToolCalls
-        {
-            ProviderFinishReason::Stop
-        } else if finish_reason == ProviderFinishReason::Stop && !tool_calls.is_empty() {
-            ProviderFinishReason::ToolCalls
-        } else {
-            finish_reason
-        };
 
         let result = oms_contracts::ProviderTurnResult {
             response_id: ctx.response_id.clone(),
@@ -881,76 +713,190 @@ impl ConverseStreamState {
             continuation: None,
         };
 
-        send_event(event_tx, ProviderEvent::Completed(result.clone())).await?;
+        gate.send(ProviderEvent::Completed(result.clone())).await?;
         Ok(ParseStreamOutcome {
             turn_result: result,
             cache_write_input_tokens: self.cache_write_input_tokens,
             input_transformations: self.input_transformations,
-            emitted_any_delta: emitted_any_observable,
+            emitted_any_delta: gate.emitted_any_delta(),
         })
     }
 }
 
-fn to_block_index(raw: u64) -> Result<usize, BedrockError> {
-    usize::try_from(raw).map_err(|_| {
-        BedrockError::MalformedResponse(format!("contentBlockIndex {raw} is out of range"))
-    })
+struct ValidatedTurnBlocks {
+    assistant_content: Vec<ContentBlock>,
+    signed_reasoning_records: Vec<BedrockReasoningBlockRecord>,
+    pending_tool_calls: Vec<(ToolCallSpec, String)>,
+    suppressed_sentinel_tool: bool,
 }
 
-fn map_stop_reason(reason: Option<&str>) -> ProviderFinishReason {
-    match reason {
-        Some("end_turn" | "stop_sequence") => ProviderFinishReason::Stop,
-        Some("tool_use") => ProviderFinishReason::ToolCalls,
-        Some("max_tokens" | "model_context_window_exceeded") => ProviderFinishReason::Length,
-        Some("guardrail_intervened" | "content_filtered") => ProviderFinishReason::ContentFilter,
-        Some("refusal") => ProviderFinishReason::Refusal,
-        _ => ProviderFinishReason::Error,
-    }
-}
+fn validate_turn_blocks(
+    blocks: BTreeMap<usize, InProgressBlock>,
+    options: &ParseOptions,
+    finish_reason: ProviderFinishReason,
+    allow_tool_proposals: bool,
+    call_ids: &LogicalCallIdAllocator,
+) -> Result<ValidatedTurnBlocks, BedrockError> {
+    let mut assistant_content: Vec<ContentBlock> = Vec::new();
+    let mut signed_reasoning_records: Vec<BedrockReasoningBlockRecord> = Vec::new();
+    let mut pending_tool_calls: Vec<(ToolCallSpec, String)> = Vec::new();
+    let mut seen_native_tool_ids: HashMap<String, LogicalCallId> = HashMap::new();
+    let mut suppressed_sentinel_tool = false;
 
-fn stream_exception(code: &str, message: &str, scrub: UpstreamScrub<'_>) -> BedrockError {
-    let status = bedrock_stream_exception_status(code);
-    BedrockError::StreamException {
-        code: scrub_error_label(&scrub(code)),
-        status,
-        message: scrub_error_message(&scrub(message)),
-        retryable: is_retryable_status(status),
-    }
-}
+    for (block_idx, block) in blocks {
+        match block {
+            InProgressBlock::Text { text } => {
+                if !text.is_empty() {
+                    assistant_content.push(ContentBlock::Text { text });
+                }
+            }
+            InProgressBlock::Reasoning {
+                text,
+                signature,
+                redacted_chunks,
+            } => {
+                let has_redacted = !redacted_chunks.is_empty();
+                if has_redacted {
+                    let joined_b64 = join_redacted_base64_chunks(&redacted_chunks)?;
+                    signed_reasoning_records.push(BedrockReasoningBlockRecord {
+                        block_index: block_idx,
+                        kind: BedrockReasoningBlockKind::Redacted {
+                            redacted_content: joined_b64.clone(),
+                        },
+                    });
+                    assistant_content.push(ContentBlock::Redacted {
+                        reason: "bedrock_redacted_reasoning".to_owned(),
+                        digest: Some(ContentDigest::sha256_of(joined_b64.as_bytes())),
+                    });
+                }
+                if !text.is_empty() || !signature.is_empty() {
+                    let sig_opt = if signature.is_empty() {
+                        None
+                    } else {
+                        if !has_redacted {
+                            signed_reasoning_records.push(BedrockReasoningBlockRecord {
+                                block_index: block_idx,
+                                kind: BedrockReasoningBlockKind::SignedText {
+                                    text: text.clone(),
+                                    signature: signature.clone(),
+                                },
+                            });
+                        }
+                        Some(signature)
+                    };
+                    assistant_content.push(ContentBlock::Reasoning {
+                        text,
+                        signature: sig_opt,
+                    });
+                }
+            }
+            InProgressBlock::ToolUse {
+                tool_use_id,
+                name,
+                input_json_buf,
+                stopped,
+            } => {
+                // When the `__no_tools__` sentinel was injected on this turn, silently drop
+                // any hallucinated `__no_tools__` toolUse without affecting real user tools.
+                if options.sentinel_injected && name == BEDROCK_NO_TOOLS_SENTINEL {
+                    suppressed_sentinel_tool = true;
+                    continue;
+                }
 
-fn extract_exception_message(payload: &[u8]) -> String {
-    if let Ok(val) = serde_json::from_slice::<Value>(payload) {
-        if let Some(msg) = val
-            .get("message")
-            .or_else(|| val.get("Message"))
-            .and_then(Value::as_str)
-        {
-            return msg.to_owned();
+                // Truncated turn: discard incomplete/truncated tool calls cleanly so callers
+                // receive truthful `Length` termination instead of malformed-JSON errors or
+                // fabricated `{}` proposals.
+                if !allow_tool_proposals {
+                    continue;
+                }
+
+                let logical_call_id = call_ids.allocate()?;
+
+                if name.trim().is_empty() {
+                    return Err(BedrockError::MalformedNativeCorrelation {
+                        kind: MalformedCorrelationKind::MissingToolName,
+                        logical_call_ids: vec![logical_call_id],
+                        native_call_id: if tool_use_id.trim().is_empty() {
+                            None
+                        } else {
+                            Some(tool_use_id)
+                        },
+                        detail: format!(
+                            "Bedrock toolUse at contentBlockIndex {block_idx} omitted tool name"
+                        ),
+                    });
+                }
+
+                // RFC-0001 B4: Reject empty/whitespace toolUseId fail-closed.
+                if tool_use_id.trim().is_empty() {
+                    return Err(BedrockError::MalformedNativeCorrelation {
+                        kind: MalformedCorrelationKind::MissingOrEmptyToolUseId,
+                        logical_call_ids: vec![logical_call_id],
+                        native_call_id: None,
+                        detail: format!(
+                            "Bedrock toolUse `{}` at contentBlockIndex {block_idx} has missing or empty toolUseId",
+                            scrub_error_label(&name)
+                        ),
+                    });
+                }
+
+                // RFC-0001 B4: Reject duplicate toolUseId within the batch fail-closed.
+                if let Some(&first_logical_id) = seen_native_tool_ids.get(&tool_use_id) {
+                    return Err(BedrockError::MalformedNativeCorrelation {
+                        kind: MalformedCorrelationKind::DuplicateToolUseId,
+                        logical_call_ids: vec![first_logical_id, logical_call_id],
+                        native_call_id: Some(tool_use_id.clone()),
+                        detail: format!(
+                            "Bedrock toolUse batch contained duplicate toolUseId `{}`",
+                            scrub_error_label(&tool_use_id)
+                        ),
+                    });
+                }
+                seen_native_tool_ids.insert(tool_use_id.clone(), logical_call_id);
+
+                let provider_call_id = ProviderCallId::new(tool_use_id)?;
+                let (arguments_json, raw_args) = if input_json_buf.trim().is_empty() {
+                    if !stopped && finish_reason != ProviderFinishReason::ToolCalls {
+                        return Err(BedrockError::MalformedResponse(format!(
+                            "toolUse `{}` at contentBlockIndex {block_idx} did not complete before messageStop",
+                            scrub_error_label(&name)
+                        )));
+                    }
+                    (Value::Object(serde_json::Map::new()), "{}".to_owned())
+                } else {
+                    let parsed: Value = serde_json::from_str(&input_json_buf).map_err(|error| {
+                        BedrockError::MalformedResponse(format!(
+                            "invalid JSON toolUse.input for `{}`: {error}",
+                            scrub_error_label(&name)
+                        ))
+                    })?;
+                    if !parsed.is_object() {
+                        return Err(BedrockError::MalformedResponse(format!(
+                            "toolUse.input for `{}` must decode to a JSON object",
+                            scrub_error_label(&name)
+                        )));
+                    }
+                    (parsed, input_json_buf)
+                };
+
+                let spec = ToolCallSpec {
+                    logical_call_id,
+                    provider_call_id: Some(provider_call_id),
+                    provider_item_id: None,
+                    execution_owner: ExecutionOwner::Host,
+                    tool_name: name,
+                    arguments_json,
+                };
+                assistant_content.push(ContentBlock::ToolCall(spec.clone()));
+                pending_tool_calls.push((spec, raw_args));
+            }
         }
     }
-    String::from_utf8_lossy(payload).trim().to_owned()
-}
 
-fn join_redacted_base64_chunks(chunks: &[String]) -> Result<String, BedrockError> {
-    let mut raw = Vec::new();
-    for chunk in chunks {
-        let decoded = base64::engine::general_purpose::STANDARD
-            .decode(chunk.trim())
-            .map_err(|error| {
-                BedrockError::MalformedResponse(format!(
-                    "invalid base64 in Bedrock redactedContent delta: {error}"
-                ))
-            })?;
-        raw.extend_from_slice(&decoded);
-    }
-    Ok(base64::engine::general_purpose::STANDARD.encode(&raw))
-}
-
-async fn send_event(
-    tx: &mpsc::Sender<ProviderEvent>,
-    event: ProviderEvent,
-) -> Result<(), BedrockError> {
-    tx.send(event)
-        .await
-        .map_err(|_| BedrockError::StreamReceiverClosed)
+    Ok(ValidatedTurnBlocks {
+        assistant_content,
+        signed_reasoning_records,
+        pending_tool_calls,
+        suppressed_sentinel_tool,
+    })
 }

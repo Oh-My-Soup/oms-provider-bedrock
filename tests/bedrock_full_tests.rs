@@ -37,9 +37,9 @@ use oms_contracts::{
 use oms_provider_bedrock::{
     AwsBrokerSecretEntry, AwsCredentialChain, AwsCredentialChainOptions, AwsCredentials,
     AwsHttpRequest, AwsHttpResponse, AwsHttpTransport, AwsSigningBroker, BEDROCK_NO_TOOLS_SENTINEL,
-    BedrockAdaptiveEffort, BedrockAuthMode, BedrockConfig, BedrockConverseProvider,
-    BedrockDiscoveryAuth, BedrockDiscoveryClient, BedrockError, BedrockGeoScope,
-    BedrockGuardrailConfig, BedrockGuardrailTrace, BedrockModelCapabilities,
+    BEDROCK_THINKING_BINDING_CONTROLS_BETA, BedrockAdaptiveEffort, BedrockAuthMode, BedrockConfig,
+    BedrockConverseProvider, BedrockDiscoveryAuth, BedrockDiscoveryClient, BedrockError,
+    BedrockGeoScope, BedrockGuardrailConfig, BedrockGuardrailTrace, BedrockModelCapabilities,
     BedrockPrefixMismatchBehavior, BedrockReasoningApiKind, BedrockReasoningBlockKind,
     BedrockReasoningBlockRecord, BedrockReasoningSummary, BedrockRegionResolveInput,
     BedrockSignedReasoningPayload, BedrockThinkingConfig, BedrockThinkingDisplay,
@@ -1283,22 +1283,22 @@ async fn test_encode_and_parse_full_converse_parity() {
         "drop_block"
     );
     assert_eq!(
+        encoded_pb.body["additionalModelRequestFields"]["anthropic_beta"],
+        json!([BEDROCK_THINKING_BINDING_CONTROLS_BETA])
+    );
+    assert_eq!(
         encoded_pb.body["additionalModelResponseFieldPaths"],
         json!(["/input_transformations"])
     );
 
     // Multimodal images + error toolResult hoisting + consecutive user merging + __no_tools__ sentinel + cache budget=1
     let mut img_resolver = InMemoryImageBlobResolver::new();
-    let img_ref_ok = BlobRef::new(
-        "blob:sha256:1111111111111111111111111111111111111111111111111111111111111111",
-    )
-    .unwrap();
-    let img_ref_err = BlobRef::new(
-        "blob:sha256:2222222222222222222222222222222222222222222222222222222222222222",
-    )
-    .unwrap();
-    img_resolver.insert(img_ref_ok.clone(), vec![0x89, b'P', b'N', b'G']);
-    img_resolver.insert(img_ref_err.clone(), vec![0xFF, 0xD8, 0xFF]);
+    let png_bytes = vec![0x89, b'P', b'N', b'G'];
+    let jpeg_bytes = vec![0xFF, 0xD8, 0xFF];
+    let img_ref_ok = BlobRef::from_sha256_digest(&ContentDigest::sha256_of(&png_bytes));
+    let img_ref_err = BlobRef::from_sha256_digest(&ContentDigest::sha256_of(&jpeg_bytes));
+    img_resolver.insert(img_ref_ok.clone(), png_bytes);
+    img_resolver.insert(img_ref_err.clone(), jpeg_bytes);
 
     let history_plan = mk_plan(
         2,
@@ -1705,6 +1705,7 @@ async fn test_upstream_error_text_is_scrubbed_and_bounded() {
                 body_excerpt: "key [REDACTED] token [REDACTED] other Bearer [REDACTED] end"
                     .to_owned(),
                 retryable: false,
+                retry_after: None,
             }
         );
     }
@@ -1778,6 +1779,10 @@ async fn test_upstream_error_text_is_scrubbed_and_bounded() {
             "bad ABSKQmVkcm9jaw==, bedrock-api-key-YmVkcm9jaw== or Bearer  spaced_tok"
         ),
         "bad [REDACTED], [REDACTED] or Bearer [REDACTED]"
+    );
+    assert_eq!(
+        scrub_aws_secrets_in_text(r#"{"x-amz-security-token": "FwoGZXIv123", "status": 403}"#),
+        r#"{"x-amz-security-token": "[REDACTED]", "status": 403}"#
     );
 }
 
@@ -2904,6 +2909,6 @@ async fn test_interleaved_reasoning_order_truncated_tool_live_stream_and_no_dup_
 
     assert_eq!(res.finish_reason, ProviderFinishReason::Stop);
     assert_eq!(deltas, vec!["live-1 ", "live-2"]);
-    // ONLY 1 RequestAcknowledged (from attempt 1), NEVER duplicated from retried attempt 0!
-    assert_eq!(ack_ids, vec![Some("req-attempt-1".to_owned())]);
+    // ONLY 1 RequestAcknowledged (emitted promptly on attempt 0; deduplicated on retried attempt 1)!
+    assert_eq!(ack_ids, vec![Some("req-attempt-0".to_owned())]);
 }

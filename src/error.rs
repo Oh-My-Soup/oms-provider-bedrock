@@ -1,12 +1,13 @@
 //! Error definitions and in-stream exception HTTP status mapping for
 //! `oms-provider-bedrock` (RFC-0001 v5 §4.4 Slot 1, R9–R11, R19, B4, B5).
 
-use std::{cmp::Reverse, fmt};
+use std::{cmp::Reverse, fmt, time::Duration};
 
 use oms_contracts::{ContractError, LogicalCallId};
 use oms_provider_support::{
-    LogicalCallIdsExhausted, REDACTED_CREDENTIAL, ReplayDigestMismatch, UnresolvedContribution,
-    WireCallIdConflict,
+    ImageEncodeError, LogicalCallIdsExhausted, REDACTED_CREDENTIAL, ReplayDigestMismatch,
+    UnresolvedContribution, WireCallIdConflict,
+    retry::{StreamReceiverClosed, is_retryable_http_status},
 };
 use oms_sdk::SdkError;
 use thiserror::Error;
@@ -56,9 +57,10 @@ pub fn bedrock_stream_exception_status(code: &str) -> u16 {
 }
 
 /// Returns `true` when an HTTP status code represents a transient / retryable
-/// Bedrock Runtime failure rather than a deterministic client rejection.
+/// Bedrock Runtime failure rather than a deterministic client rejection
+/// (`408`, `424`, `429`, `500`, `502`, `503`, `504`, `529`).
 pub const fn is_retryable_status(status: u16) -> bool {
-    matches!(status, 408 | 424 | 429 | 500 | 502 | 503 | 504)
+    is_retryable_http_status(status)
 }
 
 /// Typed errors produced by `oms-provider-bedrock` across AWS credential resolution,
@@ -104,6 +106,7 @@ pub enum BedrockError {
         provider_code: Option<String>,
         body_excerpt: String,
         retryable: bool,
+        retry_after: Option<Duration>,
     },
 
     /// AWS credential chain resolution failure (env, web identity, profile, SSO, STS, ECS, `IMDSv2`).
@@ -129,6 +132,10 @@ pub enum BedrockError {
     /// A prompt contribution of the plan has no text. The request was not sent.
     #[error(transparent)]
     UnresolvedContribution(#[from] UnresolvedContribution),
+
+    /// Inline multimodal `ImageRef` validation, digest verification, or payload resolution failed.
+    #[error("inline image encoding error: {0}")]
+    ImageEncode(#[from] ImageEncodeError),
 
     /// Checked non-wrapping identifier counter overflowed `u64::MAX`.
     #[error("checked identifier overflow: {0}")]
@@ -218,19 +225,115 @@ impl From<ReplayDigestMismatch> for BedrockError {
     }
 }
 
+impl From<StreamReceiverClosed> for BedrockError {
+    fn from(_: StreamReceiverClosed) -> Self {
+        Self::StreamReceiverClosed
+    }
+}
+
 impl From<BedrockError> for SdkError {
     fn from(err: BedrockError) -> Self {
         match err {
             BedrockError::Broker(sdk_err) => sdk_err,
             BedrockError::Contract(contract_err) => Self::Contract(contract_err),
             BedrockError::InvalidConfig(msg) => Self::InvalidArgument(msg),
+            BedrockError::HttpStatus {
+                status,
+                ref provider_code,
+                ref body_excerpt,
+                retryable,
+                retry_after,
+            } => {
+                let context_overflow =
+                    is_bedrock_context_overflow(status, provider_code.as_deref(), body_excerpt);
+                Self::ProviderRejected {
+                    status,
+                    retryable: retryable && !context_overflow,
+                    retry_after,
+                    context_overflow,
+                    message: err.to_string(),
+                }
+            }
+            BedrockError::StreamException {
+                ref code,
+                status,
+                ref message,
+                retryable,
+            } => {
+                let context_overflow =
+                    is_bedrock_context_overflow(status, Some(code.as_str()), message);
+                Self::ProviderRejected {
+                    status,
+                    retryable: retryable && !context_overflow,
+                    retry_after: None,
+                    context_overflow,
+                    message: err.to_string(),
+                }
+            }
+            BedrockError::ImageEncode(err) => Self::InvalidArgument(err.to_string()),
             BedrockError::CredentialResolution(msg) => Self::CapabilityDenied(msg),
             BedrockError::StreamReceiverClosed => {
                 Self::Cancelled("provider event receiver dropped".to_owned())
             }
-            other => Self::Internal(other.to_string()),
+            BedrockError::MalformedNativeCorrelation { .. }
+            | BedrockError::EventStreamFrame(_)
+            | BedrockError::IncompleteStream(_)
+            | BedrockError::SigV4(_)
+            | BedrockError::MalformedResponse(_)
+            | BedrockError::ReplayIntegrityError(_)
+            | BedrockError::UnresolvedContribution(_)
+            | BedrockError::IdOverflow(_)
+            | BedrockError::Json(_) => Self::Internal(err.to_string()),
         }
     }
+}
+
+/// Detect Amazon Bedrock context-window overflow rejections without misclassifying throttling or
+/// rate-limit errors.
+pub(crate) fn is_bedrock_context_overflow(status: u16, code: Option<&str>, message: &str) -> bool {
+    if status == 429
+        || code.is_some_and(|raw| {
+            raw.eq_ignore_ascii_case("throttlingexception")
+                || raw.eq_ignore_ascii_case("modelnotreadyexception")
+        })
+    {
+        return false;
+    }
+    if !matches!(status, 400 | 413 | 424)
+        && !code.is_some_and(|raw| {
+            raw.eq_ignore_ascii_case("validationexception")
+                || raw.eq_ignore_ascii_case("modelstreamerrorexception")
+                || raw.eq_ignore_ascii_case("modelerrorexception")
+        })
+    {
+        return false;
+    }
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("per min")
+        || lower.contains("per-min")
+        || lower.contains("per sec")
+        || lower.contains("per-sec")
+        || lower.contains("rate limit")
+        || lower.contains("too many requests")
+        || lower.contains("throttl")
+    {
+        return false;
+    }
+    lower.contains("input is too long")
+        || lower.contains("prompt is too long")
+        || lower.contains("too many tokens")
+        || lower.contains("too many input tokens")
+        || lower.contains("input tokens exceeded")
+        || lower.contains("input tokens exceed")
+        || lower.contains("exceed model maximum")
+        || lower.contains("exceeds model maximum")
+        || lower.contains("maximum context length")
+        || lower.contains("exceeds the maximum number of tokens")
+        || lower.contains("exceeds context")
+        || lower.contains("exceed context")
+        || lower.contains("context length exceeded")
+        || lower.contains("context_length_exceeded")
+        || lower.contains("context window")
 }
 
 /// Replace every complete copy of `secrets` in `text`, longest first so that a secret

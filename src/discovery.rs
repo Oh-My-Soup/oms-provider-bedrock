@@ -212,6 +212,7 @@ impl BedrockDiscoveryClient {
                 provider_code: None,
                 body_excerpt: upstream_body_excerpt(&resp.body, &secrets),
                 retryable: is_retryable_status(resp.status),
+                retry_after: None,
             });
         }
 

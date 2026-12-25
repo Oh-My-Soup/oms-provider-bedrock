@@ -2,12 +2,12 @@
 //! request metadata sanitization, tool choice and thinking modes for
 //! `oms-provider-bedrock` (RFC-0001 v5 §4.3, §4.4 Slot 1, R19, B5).
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, time::Duration};
 
 use oms_contracts::{
-    ProviderAccountAffinity, RedirectPolicy, ReplayCompatibilityKey, SecretHandleId,
+    ProviderAccountAffinity, RedirectPolicy, ReplayCompatibilityKey, SecretHandleId, ServiceTier,
 };
-pub use oms_provider_support::LogicalCallIdAllocator;
+pub use oms_provider_support::{LogicalCallIdAllocator, retry::RetryPolicy};
 pub use oms_sdk::{
     AtomicEpochProvider, Clock, EpochProvider, EpochSnapshot, FixedClock, StaticEpochProvider,
     SystemClock,
@@ -52,6 +52,9 @@ pub const DEFAULT_RETRY_BASE_DELAY_MS: u64 = 250;
 /// Anthropic beta token for interleaved extended thinking on Bedrock.
 pub const BEDROCK_INTERLEAVED_THINKING_BETA: &str = "interleaved-thinking-2025-05-14";
 
+/// Anthropic beta token required whenever `thinking.block_binding` is sent on Bedrock.
+pub const BEDROCK_THINKING_BINDING_CONTROLS_BETA: &str = "thinking-binding-controls-2026-08-01";
+
 /// Placeholder tool name injected ONLY when history contains `toolUse`/`toolResult`
 /// blocks and the current turn has zero active tools (or `toolChoice == None`).
 pub const BEDROCK_NO_TOOLS_SENTINEL: &str = "__no_tools__";
@@ -75,12 +78,32 @@ fn is_aws_regional_bedrock_host(host: &str) -> bool {
     is_region_name(region)
 }
 
+/// Whether a query parameter with this name can hold a credential.
+///
+/// The end of the name decides, because gateways choose their own prefix. This covers `api_key`,
+/// `access_token` and the `X-Amz-*` parameters of a presigned URL.
+fn is_credential_query_param(name: &str) -> bool {
+    let name = name.trim().to_ascii_lowercase();
+    [
+        "key",
+        "token",
+        "signature",
+        "credential",
+        "secret",
+        "password",
+        "authorization",
+    ]
+    .iter()
+    .any(|suffix| name.ends_with(suffix))
+}
+
 /// Build the Amazon Bedrock Converse Stream endpoint URL:
 /// - Default: `https://bedrock-runtime.{region}.amazonaws.com/model/{url_encoded_model_id}/converse-stream`
 ///   (using `.amazonaws.com.cn` for `cn-*` partitions)
 /// - Custom `base_url`: preserved verbatim (origin, path prefix, and query for VPC endpoints
 ///   or gateways), except AWS's own regional `bedrock-runtime.<region>.amazonaws.com` host
-///   which is re-pointed to `region` so signing and routing agree.
+///   which is re-pointed to `region` so signing and routing agree. Userinfo and credentials in the
+///   query are errors, because the endpoint is stored in [`ReplayCompatibilityKey`].
 pub fn resolve_bedrock_converse_endpoint(
     region: &str,
     model_id: &str,
@@ -125,6 +148,15 @@ pub fn resolve_bedrock_converse_endpoint(
     if !base.username().is_empty() || base.password().is_some() {
         return Err(BedrockError::InvalidConfig(
             "Bedrock base_url must not contain embedded userinfo".to_owned(),
+        ));
+    }
+    if base
+        .query_pairs()
+        .any(|(name, _)| is_credential_query_param(&name))
+    {
+        return Err(BedrockError::InvalidConfig(
+            "Bedrock base_url must not contain credentials in the query; use a secret handle"
+                .to_owned(),
         ));
     }
 
@@ -377,7 +409,9 @@ impl BedrockAdaptiveEffort {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum BedrockThinkingConfig {
-    /// Explicitly disable Anthropic thinking (`{"thinking":{"type":"disabled"},"output_config":{"effort":"low"}}`).
+    /// Disable Anthropic thinking (`{"thinking":{"type":"disabled"}}`, plus
+    /// `"output_config":{"effort":"low"}` when supported; on models that reject `"disabled"`,
+    /// emits only `{"output_config":{"effort":"low"}}`).
     Disabled,
     /// Fixed-budget Anthropic extended thinking (`{"thinking":{"type":"enabled","budget_tokens":N}}`),
     /// optionally enabling the `interleaved-thinking-2025-05-14` beta header.
@@ -507,6 +541,9 @@ pub struct BedrockConfig {
     /// Per-request HTTP timeout in milliseconds.
     #[serde(default = "default_timeout_ms")]
     pub timeout_ms: u64,
+    /// Optional default Amazon Bedrock Converse `serviceTier` (`priority`, `flex`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<ServiceTier>,
     /// Maximum number of pre-delta transport retries for retryable HTTP/stream failures.
     /// Defaults to `0` so coordinator-managed attempts stay deterministic unless opted in.
     #[serde(default)]
@@ -514,6 +551,10 @@ pub struct BedrockConfig {
     /// Initial exponential backoff delay (ms) between retries when `Retry-After` is absent.
     #[serde(default = "default_retry_base_delay_ms")]
     pub retry_base_delay_ms: u64,
+    /// Optional bounded pre-delta [`RetryPolicy`] (overrides `max_retries` and
+    /// `retry_base_delay_ms` when set, and also configures empty-completion retries).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_policy: Option<RetryPolicy>,
 }
 
 const fn default_timeout_ms() -> u64 {
@@ -568,8 +609,10 @@ impl BedrockConfig {
             custom_headers: BTreeMap::new(),
             redirect_policy: RedirectPolicy::DenyAll,
             timeout_ms: DEFAULT_TIMEOUT_MS,
+            service_tier: None,
             max_retries: 0,
             retry_base_delay_ms: DEFAULT_RETRY_BASE_DELAY_MS,
+            retry_policy: None,
         }
     }
 
@@ -716,14 +759,55 @@ impl BedrockConfig {
         self
     }
 
+    pub fn with_service_tier(mut self, service_tier: ServiceTier) -> Self {
+        self.service_tier = Some(service_tier);
+        self
+    }
+
     pub fn with_max_retries(mut self, max_retries: u32) -> Self {
         self.max_retries = max_retries;
+        if let Some(policy) = self.retry_policy {
+            self.retry_policy = Some(policy.with_max_attempts(max_retries.saturating_add(1)));
+        }
         self
     }
 
     pub fn with_retry_base_delay_ms(mut self, delay_ms: u64) -> Self {
         self.retry_base_delay_ms = delay_ms;
+        if let Some(policy) = self.retry_policy {
+            self.retry_policy = Some(policy.with_base_delay(Duration::from_millis(delay_ms)));
+        }
         self
+    }
+
+    /// Configure a bounded pre-delta [`RetryPolicy`] (transient HTTP/stream retries,
+    /// `Retry-After` clamping, total wait budget, and benign empty-completion retries).
+    pub fn with_retry_policy(mut self, retry_policy: RetryPolicy) -> Self {
+        self.max_retries = retry_policy.max_attempts().saturating_sub(1);
+        self.retry_base_delay_ms =
+            u64::try_from(retry_policy.base_delay().as_millis()).unwrap_or(u64::MAX);
+        self.retry_policy = Some(retry_policy);
+        self
+    }
+
+    /// Resolve the effective bounded [`RetryPolicy`] for this configuration.
+    ///
+    /// Returns [`Self::retry_policy`] when explicitly configured; otherwise derives a bounded
+    /// policy from [`Self::max_retries`] and [`Self::retry_base_delay_ms`] (defaulting to
+    /// [`RetryPolicy::no_retry`] when `max_retries == 0` so coordinator-managed attempts remain
+    /// deterministic unless opted in).
+    pub fn effective_retry_policy(&self) -> RetryPolicy {
+        if let Some(policy) = self.retry_policy {
+            return policy;
+        }
+        if self.max_retries == 0 {
+            RetryPolicy::no_retry()
+        } else {
+            RetryPolicy::default()
+                .with_max_attempts(self.max_retries.saturating_add(1))
+                .with_base_delay(Duration::from_millis(self.retry_base_delay_ms))
+                .with_empty_completion_retries(0)
+        }
     }
 
     /// Resolve the effective Converse Stream endpoint URL for `model_id`.

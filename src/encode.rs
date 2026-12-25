@@ -15,16 +15,17 @@
 //!   sentinel injection when history contains tools but the current turn disables tools
 //! - `guardrailConfig`: optional Amazon Bedrock Guardrails (`guardrailIdentifier`, `guardrailVersion`, `trace`)
 //! - `requestMetadata`: AWS-sanitized key-value metadata (max 16 entries, <=256 chars)
-//! - `inferenceConfig`: `maxTokens`, `temperature`, `topP`
+//! - `inferenceConfig`: `maxTokens`, `temperature`, `topP`, `stopSequences`
+//! - `serviceTier`: optional priority/flex serving lane (`{"type": "priority" | "flex"}`)
 //! - `additionalModelRequestFields` & `additionalModelResponseFieldPaths`: Anthropic adaptive /
-//!   fixed-budget / prefix-binding thinking, interleaved beta, and OpenAI/Ergo `reasoning.effort`.
+//!   fixed-budget / prefix-binding thinking, interleaved beta, model-specific `top_k`, and
+//!   OpenAI/Ergo `reasoning.effort`.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
-use base64::Engine as _;
 use oms_contracts::{
-    BlobRef, ContentBlock, ContentDigest, ExecutionOwner, MessageRole, ProviderRequestPlan,
-    ReplayCompatibilityKey, ReplayMode, ToolDescriptor, TurnId,
+    ContentBlock, ContentDigest, ExecutionOwner, MessageRole, ModelRequestOptions,
+    ProviderRequestPlan, ReplayCompatibilityKey, ReplayMode, ToolDescriptor, TurnId,
 };
 use oms_provider_support::{full_history_call_ids, resolve_request_contributions};
 pub use oms_sdk::{ContributionResolver, InMemoryContributionResolver};
@@ -32,48 +33,36 @@ use serde_json::{Map, Value, json};
 
 use crate::{
     config::{
-        BEDROCK_INTERLEAVED_THINKING_BETA, BEDROCK_NO_TOOLS_SENTINEL, BedrockConfig,
-        BedrockPrefixMismatchBehavior, BedrockPromptCacheTtl, BedrockThinkingConfig,
-        BedrockToolChoice, PROVIDER_MODULE_ID, sanitize_request_metadata,
+        BEDROCK_INTERLEAVED_THINKING_BETA, BEDROCK_NO_TOOLS_SENTINEL,
+        BEDROCK_THINKING_BINDING_CONTROLS_BETA, BedrockConfig, BedrockPrefixMismatchBehavior,
+        BedrockPromptCacheTtl, BedrockThinkingConfig, BedrockToolChoice, PROVIDER_MODULE_ID,
+        sanitize_request_metadata,
     },
     error::BedrockError,
+    profiles::BedrockModelCapabilities,
     replay::{
         BedrockReasoningBlockKind, BedrockSignedReasoningPayload, ReplayPayloadStore,
         load_verified_payload,
     },
 };
 
+mod media;
+mod request_options;
 mod tool_results;
 
-pub use tool_results::encode_tool_outcome;
+use media::{ActiveImageResolver, ImageSlotKey, ResolvedImages};
+pub use media::{
+    BEDROCK_MAX_INLINE_IMAGE_BYTES, BEDROCK_MAX_REQUEST_IMAGE_BASE64_BYTES,
+    BEDROCK_MAX_REQUEST_IMAGES, EncodedImageBlock, ImageBlobResolver, ImageDetail,
+    ImageEncodeError, ImagePayloadLookup, ImagePayloadResolver, InMemoryImageBlobResolver,
+    InMemoryImagePayloadResolver, MAX_INLINE_IMAGE_BYTES, bedrock_image_format,
+};
+pub use request_options::bedrock_service_tier_wire;
+use request_options::{
+    apply_service_tier, apply_top_k_field, build_inference_config, is_thinking_active,
+    resolve_cache_settings,
+};
 use tool_results::{collect_tool_results_from_msg, require_tool_use_id};
-
-/// Optional resolver loading raw image bytes for [`ContentBlock::ImageRef`] attachments.
-pub trait ImageBlobResolver: Send + Sync {
-    fn resolve_image(&self, blob_ref: &BlobRef, media_type: &str) -> Option<Vec<u8>>;
-}
-
-/// Simple in-memory [`ImageBlobResolver`] keyed by [`BlobRef`].
-#[derive(Debug, Default, Clone)]
-pub struct InMemoryImageBlobResolver {
-    blobs: BTreeMap<BlobRef, Vec<u8>>,
-}
-
-impl InMemoryImageBlobResolver {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn insert(&mut self, blob_ref: BlobRef, bytes: Vec<u8>) {
-        self.blobs.insert(blob_ref, bytes);
-    }
-}
-
-impl ImageBlobResolver for InMemoryImageBlobResolver {
-    fn resolve_image(&self, blob_ref: &BlobRef, _media_type: &str) -> Option<Vec<u8>> {
-        self.blobs.get(blob_ref).cloned()
-    }
-}
 
 /// Options controlling Bedrock Converse request encoding.
 #[derive(Default)]
@@ -81,6 +70,8 @@ pub struct EncodeOptions<'a> {
     pub contribution_resolver: Option<&'a dyn ContributionResolver>,
     pub replay_store: Option<&'a dyn ReplayPayloadStore>,
     pub image_resolver: Option<&'a dyn ImageBlobResolver>,
+    pub image_payload_resolver: Option<&'a dyn ImagePayloadResolver>,
+    pub request_options: Option<&'a ModelRequestOptions>,
 }
 
 impl<'a> EncodeOptions<'a> {
@@ -89,6 +80,8 @@ impl<'a> EncodeOptions<'a> {
             contribution_resolver: None,
             replay_store: None,
             image_resolver: None,
+            image_payload_resolver: None,
+            request_options: None,
         }
     }
 
@@ -108,6 +101,29 @@ impl<'a> EncodeOptions<'a> {
     pub const fn with_image_resolver(mut self, resolver: &'a dyn ImageBlobResolver) -> Self {
         self.image_resolver = Some(resolver);
         self
+    }
+
+    pub const fn with_image_payload_resolver(
+        mut self,
+        resolver: &'a dyn ImagePayloadResolver,
+    ) -> Self {
+        self.image_payload_resolver = Some(resolver);
+        self
+    }
+
+    pub const fn with_request_options(mut self, options: &'a ModelRequestOptions) -> Self {
+        self.request_options = Some(options);
+        self
+    }
+
+    fn active_image_resolver(&self) -> ActiveImageResolver<'a> {
+        if let Some(resolver) = self.image_payload_resolver {
+            ActiveImageResolver::Payload(resolver)
+        } else if let Some(resolver) = self.image_resolver {
+            ActiveImageResolver::Legacy(resolver)
+        } else {
+            ActiveImageResolver::None
+        }
     }
 }
 
@@ -144,44 +160,6 @@ pub fn effective_model<'a>(config: &'a BedrockConfig, plan: &'a ProviderRequestP
     } else {
         trimmed
     }
-}
-
-/// Map a MIME media type to a Bedrock Converse `image.format` string.
-pub fn bedrock_image_format(media_type: &str) -> Option<&'static str> {
-    let normalized = media_type
-        .split(';')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    match normalized.as_str() {
-        "image/jpeg" | "image/jpg" => Some("jpeg"),
-        "image/png" => Some("png"),
-        "image/gif" => Some("gif"),
-        "image/webp" => Some("webp"),
-        _ => None,
-    }
-}
-
-fn encode_image_block(
-    blob_ref: &BlobRef,
-    media_type: &str,
-    resolver: Option<&dyn ImageBlobResolver>,
-) -> Option<Value> {
-    let format = bedrock_image_format(media_type)?;
-    let bytes = resolver?.resolve_image(blob_ref, media_type)?;
-    if bytes.is_empty() {
-        return None;
-    }
-    let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
-    Some(json!({
-        "image": {
-            "format": format,
-            "source": {
-                "bytes": encoded
-            }
-        }
-    }))
 }
 
 /// Compute a deterministic projection digest covering canonical messages and tools.
@@ -267,6 +245,7 @@ fn build_additional_model_request_fields(
     thinking: Option<&BedrockThinkingConfig>,
     prefix_mismatch: Option<BedrockPrefixMismatchBehavior>,
     supports_output_config_effort: bool,
+    model_caps: &BedrockModelCapabilities,
 ) -> (Option<Value>, bool) {
     let Some(thinking) = thinking else {
         return (None, false);
@@ -274,11 +253,17 @@ fn build_additional_model_request_fields(
     match thinking {
         BedrockThinkingConfig::Disabled => {
             let mut fields = Map::new();
-            fields.insert("thinking".to_owned(), json!({ "type": "disabled" }));
-            if supports_output_config_effort {
+            if model_caps.supports_thinking_disabled {
+                fields.insert("thinking".to_owned(), json!({ "type": "disabled" }));
+                if supports_output_config_effort {
+                    fields.insert("output_config".to_owned(), json!({ "effort": "low" }));
+                }
+            } else if supports_output_config_effort || model_caps.supports_output_config_effort {
+                // Models that reject `thinking.type = "disabled"` (Claude Opus/Sonnet 5.5+,
+                // Fable, Mythos) stay adaptive-on and accept only `output_config.effort`.
                 fields.insert("output_config".to_owned(), json!({ "effort": "low" }));
             }
-            (Some(Value::Object(fields)), false)
+            ((!fields.is_empty()).then_some(Value::Object(fields)), false)
         }
         BedrockThinkingConfig::Enabled {
             budget_tokens,
@@ -305,11 +290,15 @@ fn build_additional_model_request_fields(
             };
             let mut fields = Map::new();
             fields.insert("thinking".to_owned(), Value::Object(thinking_obj));
+            let mut betas = Vec::new();
             if *interleaved {
-                fields.insert(
-                    "anthropic_beta".to_owned(),
-                    json!([BEDROCK_INTERLEAVED_THINKING_BETA]),
-                );
+                betas.push(BEDROCK_INTERLEAVED_THINKING_BETA);
+            }
+            if prefix_binding {
+                betas.push(BEDROCK_THINKING_BINDING_CONTROLS_BETA);
+            }
+            if !betas.is_empty() {
+                fields.insert("anthropic_beta".to_owned(), json!(betas));
             }
             (Some(Value::Object(fields)), prefix_binding)
         }
@@ -331,13 +320,19 @@ fn build_additional_model_request_fields(
             } else {
                 false
             };
-            (
-                Some(json!({
-                    "thinking": Value::Object(thinking_obj),
-                    "output_config": { "effort": effort.as_str() }
-                })),
-                prefix_binding,
-            )
+            let mut fields = Map::new();
+            fields.insert("thinking".to_owned(), Value::Object(thinking_obj));
+            fields.insert(
+                "output_config".to_owned(),
+                json!({ "effort": effort.as_str() }),
+            );
+            if prefix_binding {
+                fields.insert(
+                    "anthropic_beta".to_owned(),
+                    json!([BEDROCK_THINKING_BINDING_CONTROLS_BETA]),
+                );
+            }
+            (Some(Value::Object(fields)), prefix_binding)
         }
         BedrockThinkingConfig::ReasoningEffort { effort, summary } => {
             let mut reasoning = Map::new();
@@ -416,7 +411,13 @@ pub fn encode_converse_request_with_options(
     opts: &EncodeOptions<'_>,
 ) -> Result<EncodedConverseRequest, BedrockError> {
     config.validate()?;
+    if let Some(req_opts) = opts.request_options {
+        req_opts.validate()?;
+    }
+    let mut resolved_images =
+        ResolvedImages::resolve(&plan.messages, opts.active_image_resolver())?;
     let model = effective_model(config, plan).to_owned();
+    let model_caps = BedrockModelCapabilities::for_model(&model);
     let endpoint_url = config.endpoint_url_for_model(&model)?;
     let compat_key = config.compatibility_key_for_model(&model);
 
@@ -503,7 +504,7 @@ pub fn encode_converse_request_with_options(
             }
             MessageRole::User => {
                 let mut content = Vec::new();
-                for block in &msg.content {
+                for (block_idx, block) in msg.content.iter().enumerate() {
                     match block {
                         ContentBlock::Text { text } if !text.trim().is_empty() => {
                             content.push(json!({ "text": text }));
@@ -512,9 +513,12 @@ pub fn encode_converse_request_with_options(
                             blob_ref,
                             media_type,
                         } => {
-                            if let Some(img) =
-                                encode_image_block(blob_ref, media_type, opts.image_resolver)
-                            {
+                            let image = resolved_images.take(ImageSlotKey {
+                                message: idx,
+                                block: block_idx,
+                                tool_result_part: None,
+                            });
+                            if let Some(img) = image {
                                 content.push(img);
                             } else {
                                 content.push(json!({
@@ -679,9 +683,10 @@ pub fn encode_converse_request_with_options(
                 let mut tool_results: Vec<(String, Value)> = Vec::new();
                 let mut hoisted_images: Vec<Value> = Vec::new();
                 collect_tool_results_from_msg(
+                    idx,
                     msg,
                     &call_id_by_logical,
-                    opts.image_resolver,
+                    &mut resolved_images,
                     config.requires_tool_result_image_hoisting,
                     &mut tool_results,
                     &mut hoisted_images,
@@ -694,9 +699,10 @@ pub fn encode_converse_request_with_options(
                 {
                     covered_entries.push(tool_msg.entry_id);
                     collect_tool_results_from_msg(
+                        next,
                         tool_msg,
                         &call_id_by_logical,
-                        opts.image_resolver,
+                        &mut resolved_images,
                         config.requires_tool_result_image_hoisting,
                         &mut tool_results,
                         &mut hoisted_images,
@@ -730,17 +736,13 @@ pub fn encode_converse_request_with_options(
 
     // Apply prompt cache checkpoints, capped by budget: the final user message, the end of the
     // history that the next turn repeats, then system.
-    let caching_enabled = config.enable_prompt_caching || config.force_prompt_caching;
-    let mut cache_budget = if config.force_prompt_caching && config.max_cache_checkpoints == 0 {
-        2
-    } else {
-        config.max_cache_checkpoints
-    };
-    if caching_enabled && cache_budget > 0 {
+    let cache = resolve_cache_settings(config, &model_caps, opts.request_options);
+    let mut cache_budget = cache.budget;
+    if cache.enabled && cache_budget > 0 {
         if let Some(last_msg) = wire_messages.last_mut() {
             if last_msg.get("role").and_then(Value::as_str) == Some("user") {
                 if let Some(arr) = last_msg.get_mut("content").and_then(Value::as_array_mut) {
-                    arr.push(cache_point_block(config.cache_ttl));
+                    arr.push(cache_point_block(cache.ttl));
                     cache_budget = cache_budget.saturating_sub(1);
                 }
             }
@@ -752,13 +754,13 @@ pub fn encode_converse_request_with_options(
                     .and_then(|msg| msg.get_mut("content"))
                     .and_then(Value::as_array_mut)
                 {
-                    blocks.insert(block_idx, cache_point_block(config.cache_ttl));
+                    blocks.insert(block_idx, cache_point_block(cache.ttl));
                     cache_budget = cache_budget.saturating_sub(1);
                 }
             }
         }
         if cache_budget > 0 && !system_blocks.is_empty() {
-            system_blocks.push(cache_point_block(config.cache_ttl));
+            system_blocks.push(cache_point_block(cache.ttl));
         }
     }
 
@@ -795,14 +797,7 @@ pub fn encode_converse_request_with_options(
             .as_ref()
             .is_some_and(BedrockToolChoice::is_forced)
         {
-            let thinking_active = matches!(
-                effective_thinking,
-                Some(
-                    BedrockThinkingConfig::Enabled { .. }
-                        | BedrockThinkingConfig::Adaptive { .. }
-                        | BedrockThinkingConfig::ReasoningEffort { .. }
-                )
-            );
+            let thinking_active = is_thinking_active(&model_caps, effective_thinking.as_ref());
             let prefix_binding_configured = config.prefix_mismatch_behavior.is_some();
             if !config.supports_forced_tool_choice || (thinking_active && prefix_binding_configured)
             {
@@ -827,19 +822,17 @@ pub fn encode_converse_request_with_options(
         root.insert("system".to_owned(), Value::Array(system_blocks));
     }
 
-    let mut inference = Map::new();
-    if let Some(max_tokens) = config.max_tokens {
-        inference.insert("maxTokens".to_owned(), json!(max_tokens));
+    if let Some(inference) = build_inference_config(
+        config,
+        &model_caps,
+        effective_thinking.as_ref(),
+        !tools_disabled_for_turn,
+        opts.request_options,
+    )? {
+        root.insert("inferenceConfig".to_owned(), inference);
     }
-    if let Some(temp) = config.temperature {
-        inference.insert("temperature".to_owned(), json!(temp));
-    }
-    if let Some(top_p) = config.top_p {
-        inference.insert("topP".to_owned(), json!(top_p));
-    }
-    if !inference.is_empty() {
-        root.insert("inferenceConfig".to_owned(), Value::Object(inference));
-    }
+
+    apply_service_tier(config, &model_caps, opts.request_options, &mut root);
 
     if let Some(tc) = tool_config_val {
         root.insert("toolConfig".to_owned(), tc);
@@ -870,10 +863,17 @@ pub fn encode_converse_request_with_options(
         root.insert("requestMetadata".to_owned(), Value::Object(meta_obj));
     }
 
-    let (extra_fields, thinking_prefix_binding_active) = build_additional_model_request_fields(
+    let (mut extra_fields, thinking_prefix_binding_active) = build_additional_model_request_fields(
         effective_thinking.as_ref(),
         config.prefix_mismatch_behavior,
         config.supports_output_config_effort,
+        &model_caps,
+    );
+    apply_top_k_field(
+        &model_caps,
+        effective_thinking.as_ref(),
+        opts.request_options,
+        &mut extra_fields,
     );
     if let Some(extra) = extra_fields {
         root.insert("additionalModelRequestFields".to_owned(), extra);
