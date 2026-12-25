@@ -490,18 +490,16 @@ impl AwsCredentialChain {
                                 "AWS profile `{profile}` specifies `credential_source = EcsContainer`, but ECS container credential env vars are not set"
                             ))
                         })?,
-                        "Ec2InstanceMetadata" => {
-                            if is_ec2_metadata_disabled(self.env.as_ref()) {
-                                return Err(BedrockError::CredentialResolution(format!(
-                                    "AWS profile `{profile}` specifies `credential_source = Ec2InstanceMetadata`, but EC2 instance metadata is disabled via AWS_EC2_METADATA_DISABLED"
-                                )));
-                            }
-                            self.read_imds_credentials().await?.ok_or_else(|| {
-                                BedrockError::CredentialResolution(format!(
-                                    "AWS profile `{profile}` specifies `credential_source = Ec2InstanceMetadata`, but IMDSv2 returned no role credentials"
-                                ))
-                            })?
+                        "Ec2InstanceMetadata" if is_ec2_metadata_disabled(self.env.as_ref()) => {
+                            return Err(BedrockError::CredentialResolution(format!(
+                                "AWS profile `{profile}` specifies `credential_source = Ec2InstanceMetadata`, but EC2 instance metadata is disabled via AWS_EC2_METADATA_DISABLED"
+                            )));
                         }
+                        "Ec2InstanceMetadata" => self.read_imds_credentials().await?.ok_or_else(|| {
+                            BedrockError::CredentialResolution(format!(
+                                "AWS profile `{profile}` specifies `credential_source = Ec2InstanceMetadata`, but IMDSv2 returned no role credentials"
+                            ))
+                        })?,
                         other => {
                             return Err(BedrockError::CredentialResolution(format!(
                                 "AWS profile `{profile}` has unsupported `credential_source = {other}`"
