@@ -160,9 +160,28 @@ impl BedrockDiscoveryClient {
 
     fn control_plane_origin(&self, region: &str) -> Result<String, BedrockError> {
         if let Some(ref ov) = self.base_url_override {
-            let trimmed = ov.trim().trim_end_matches('/');
+            let trimmed = ov.trim();
             if !trimmed.is_empty() {
-                return Ok(trimmed.to_owned());
+                let parsed = Url::parse(trimmed).map_err(|error| {
+                    BedrockError::InvalidConfig(format!("invalid Bedrock discovery URL: {error}"))
+                })?;
+                if !matches!(parsed.scheme(), "https" | "http") {
+                    return Err(BedrockError::InvalidConfig(format!(
+                        "unsupported Bedrock discovery URL scheme `{}`; expected http or https",
+                        parsed.scheme()
+                    )));
+                }
+                if !parsed.username().is_empty() || parsed.password().is_some() {
+                    return Err(BedrockError::InvalidConfig(
+                        "Bedrock discovery URL must not contain embedded userinfo".to_owned(),
+                    ));
+                }
+                if parsed.host_str().is_none() {
+                    return Err(BedrockError::InvalidConfig(
+                        "Bedrock discovery URL missing host".to_owned(),
+                    ));
+                }
+                return Ok(trimmed.trim_end_matches('/').to_owned());
             }
         }
         Ok(format!("https://{}", regional_host("bedrock", region)?))

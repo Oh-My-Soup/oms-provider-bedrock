@@ -11,12 +11,17 @@ use std::{
 use async_trait::async_trait;
 use oms_provider_bedrock::{
     AwsCredentialChain, AwsCredentialChainOptions, AwsHttpRequest, AwsHttpResponse,
-    AwsHttpTransport, BedrockError, FixedClock, MapAwsEnv, ReqwestAwsTransport, canonical_query,
-    has_configured_aws_profile_with_env, resolve_bedrock_converse_endpoint,
+    AwsHttpTransport, BedrockDiscoveryAuth, BedrockDiscoveryClient, BedrockError, FixedClock,
+    MapAwsEnv, ReqwestAwsTransport, canonical_query, has_configured_aws_profile_with_env,
+    resolve_bedrock_converse_endpoint,
 };
 use serde_json::json;
 use sha1::{Digest as _, Sha1};
-use tokio::{io::AsyncWriteExt as _, net::TcpListener, sync::Notify};
+use tokio::{
+    io::{AsyncReadExt as _, AsyncWriteExt as _},
+    net::TcpListener,
+    sync::Notify,
+};
 
 const NOW_MS: u64 = 1_781_000_000_000;
 
@@ -420,4 +425,359 @@ async fn errors_about_a_url_do_not_show_the_url() {
     for error in errors {
         assert!(!error.to_string().contains("hunter2"), "{error}");
     }
+}
+
+#[tokio::test]
+async fn disabled_ec2_metadata_blocks_profile_credential_source_and_fallback() {
+    let home = tempfile::tempdir().unwrap();
+    let config = b"[profile imds-role]\n\
+        role_arn = arn:aws:iam::123456789012:role/Test\n\
+        credential_source = Ec2InstanceMetadata\n\n\
+        [profile chained]\n\
+        role_arn = arn:aws:iam::123456789012:role/Chained\n\
+        source_profile = imds-role\n";
+    write_aws_files(home.path(), config, b"");
+
+    let respond = |req: &AwsHttpRequest| {
+        if req.url.ends_with("/latest/api/token") {
+            Ok(response(200, "imds-token"))
+        } else if req
+            .url
+            .ends_with("/latest/meta-data/iam/security-credentials/")
+        {
+            Ok(response(200, "InstanceRole\n"))
+        } else if req
+            .url
+            .ends_with("/latest/meta-data/iam/security-credentials/InstanceRole")
+        {
+            Ok(response(
+                200,
+                json!({
+                    "AccessKeyId": "ASIAIMDS000000000001",
+                    "SecretAccessKey": "imds-secret",
+                    "Token": "imds-session",
+                    "Expiration": "2030-01-01T00:00:00Z"
+                })
+                .to_string(),
+            ))
+        } else {
+            Ok(response(
+                200,
+                "<Credentials><AccessKeyId>ASIAROLE000000000001</AccessKeyId>\
+                 <SecretAccessKey>assumed-secret</SecretAccessKey><SessionToken>assumed-token</SessionToken>\
+                 <Expiration>2030-01-01T00:00:00Z</Expiration></Credentials>",
+            ))
+        }
+    };
+
+    for disabled_value in ["true", "TRUE"] {
+        let env = MapAwsEnv::new()
+            .with_home(home.path())
+            .with_var("AWS_EC2_METADATA_DISABLED", disabled_value);
+        assert!(!has_configured_aws_profile_with_env(
+            Some("imds-role"),
+            &env
+        ));
+        assert!(!has_configured_aws_profile_with_env(Some("chained"), &env));
+
+        let urls = Arc::new(Mutex::new(Vec::new()));
+        let server = Server {
+            urls: Arc::clone(&urls),
+            respond,
+        };
+        let chain = AwsCredentialChain::new(
+            Arc::new(env),
+            Arc::new(server),
+            Arc::new(FixedClock::new(NOW_MS)),
+            AwsCredentialChainOptions::default(),
+        );
+
+        for (profile, expected) in [
+            (Some("imds-role"), "AWS_EC2_METADATA_DISABLED"),
+            (Some("chained"), "AWS_EC2_METADATA_DISABLED"),
+            (None, "Unable to resolve"),
+        ] {
+            let error = chain.resolve(profile, Some("us-east-1")).await.unwrap_err();
+            assert!(
+                matches!(error, BedrockError::CredentialResolution(_)),
+                "{error}"
+            );
+            assert!(error.to_string().contains(expected), "{error}");
+        }
+        assert!(
+            urls.lock().unwrap().is_empty(),
+            "IMDS or STS was contacted despite AWS_EC2_METADATA_DISABLED={disabled_value}: {:?}",
+            urls.lock().unwrap()
+        );
+    }
+
+    // Without the kill-switch, the same profile uses IMDSv2 and assumes the role.
+    let enabled_env = MapAwsEnv::new()
+        .with_home(home.path())
+        .with_var("AWS_EC2_METADATA_DISABLED", "false");
+    assert!(has_configured_aws_profile_with_env(
+        Some("imds-role"),
+        &enabled_env
+    ));
+    let urls = Arc::new(Mutex::new(Vec::new()));
+    let server = Server {
+        urls: Arc::clone(&urls),
+        respond,
+    };
+    let enabled_chain = AwsCredentialChain::new(
+        Arc::new(enabled_env),
+        Arc::new(server),
+        Arc::new(FixedClock::new(NOW_MS)),
+        AwsCredentialChainOptions::default(),
+    );
+    let resolved = enabled_chain
+        .resolve(Some("imds-role"), Some("us-east-1"))
+        .await
+        .unwrap();
+    assert_eq!(resolved.credentials.secret_access_key, "assumed-secret");
+    assert_eq!(urls.lock().unwrap().len(), 4);
+}
+
+#[tokio::test]
+async fn transport_errors_do_not_leak_url_secrets_on_send_or_body_read() {
+    // Bind and drop a loopback socket to obtain a port that refuses connections deterministically.
+    let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed_port = closed_listener.local_addr().unwrap().port();
+    drop(closed_listener);
+
+    let transport = Arc::new(ReqwestAwsTransport::new().unwrap());
+    let closed_url =
+        format!("https://127.0.0.1:{closed_port}/creds?api_key=hunter2&token=secret_query_tok");
+
+    // 1. Direct ReqwestAwsTransport::send connection failure.
+    let direct_err = transport
+        .send(AwsHttpRequest {
+            method: "GET".to_owned(),
+            url: closed_url.clone(),
+            headers: BTreeMap::new(),
+            body: Vec::new(),
+            timeout_ms: 1_000,
+        })
+        .await
+        .unwrap_err();
+
+    // 2. ECS container credentials endpoint connection failure via AwsCredentialChain.
+    let ecs_chain = AwsCredentialChain::new(
+        Arc::new(
+            MapAwsEnv::new()
+                .with_var("AWS_CONTAINER_CREDENTIALS_FULL_URI", &closed_url)
+                .with_var("AWS_EC2_METADATA_DISABLED", "true"),
+        ),
+        Arc::clone(&transport) as _,
+        Arc::new(FixedClock::new(NOW_MS)),
+        AwsCredentialChainOptions::default(),
+    );
+    let ecs_err = ecs_chain
+        .resolve(None, Some("us-east-1"))
+        .await
+        .unwrap_err();
+
+    // 3. BedrockDiscoveryClient::list_foundation_models connection failure.
+    let discovery_client = BedrockDiscoveryClient::new(
+        BedrockDiscoveryAuth::BearerToken("discovery-bearer-token".to_owned()),
+        Arc::clone(&transport) as _,
+        Arc::new(FixedClock::new(NOW_MS)),
+    )
+    .with_base_url_override(format!(
+        "https://127.0.0.1:{closed_port}/prefix?api_key=hunter2&token=secret_query_tok"
+    ));
+    let discovery_err = discovery_client
+        .list_foundation_models("us-east-1")
+        .await
+        .unwrap_err();
+
+    // 4. Premature EOF during resp.chunk().await with secrets in the request URL.
+    let trunc_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let trunc_port = trunc_listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = trunc_listener.accept().await.unwrap();
+        let mut req_buf = [0u8; 1024];
+        assert!(socket.read(&mut req_buf).await.unwrap() > 0);
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4096\r\n\r\npartial")
+            .await
+            .unwrap();
+        socket.shutdown().await.unwrap();
+    });
+    let chunk_err = transport
+        .send(AwsHttpRequest {
+            method: "GET".to_owned(),
+            url: format!(
+                "http://127.0.0.1:{trunc_port}/creds?api_key=hunter2&token=secret_query_tok"
+            ),
+            headers: BTreeMap::new(),
+            body: Vec::new(),
+            timeout_ms: 5_000,
+        })
+        .await
+        .unwrap_err();
+    server.await.unwrap();
+    assert!(
+        chunk_err
+            .to_string()
+            .contains("failed reading AWS HTTP response body"),
+        "{chunk_err}"
+    );
+
+    for error in [direct_err, ecs_err, discovery_err, chunk_err] {
+        let rendered = error.to_string();
+        assert!(!rendered.contains("hunter2"), "{rendered}");
+        assert!(!rendered.contains("secret_query_tok"), "{rendered}");
+    }
+}
+
+#[tokio::test]
+async fn endpoints_reject_embedded_userinfo_and_unsupported_schemes() {
+    let userinfo_urls = [
+        "https://user:hunter2@127.0.0.1:1/creds",
+        "https://:hunter2@127.0.0.1:1/creds",
+        "https://hunter2@127.0.0.1:1/creds",
+        "http://user:hunter2@127.0.0.1:1/creds",
+    ];
+    let bad_scheme_urls = ["ftp://127.0.0.1:1/creds", "file:///etc/passwd"];
+
+    // 1. ECS AWS_CONTAINER_CREDENTIALS_FULL_URI
+    for url in userinfo_urls.iter().chain(bad_scheme_urls.iter()) {
+        let env = MapAwsEnv::new().with_var("AWS_CONTAINER_CREDENTIALS_FULL_URI", *url);
+        let (chain, urls) = chain(env, |req| panic!("unexpected request to {}", req.url));
+        let error = chain.resolve(None, Some("us-east-1")).await.unwrap_err();
+        assert!(urls.lock().unwrap().is_empty());
+        assert!(!error.to_string().contains("hunter2"), "{error}");
+    }
+
+    // 2. EC2 AWS_EC2_METADATA_SERVICE_ENDPOINT (without AWS_EC2_METADATA_DISABLED)
+    for url in userinfo_urls
+        .iter()
+        .chain(bad_scheme_urls.iter())
+        .chain(["https://user:hunter2/x@127.0.0.1:1"].iter())
+    {
+        let urls = Arc::new(Mutex::new(Vec::new()));
+        let server = Server {
+            urls: Arc::clone(&urls),
+            respond: |req: &AwsHttpRequest| panic!("unexpected request to {}", req.url),
+        };
+        let imds_chain = AwsCredentialChain::new(
+            Arc::new(MapAwsEnv::new().with_var("AWS_EC2_METADATA_SERVICE_ENDPOINT", *url)),
+            Arc::new(server),
+            Arc::new(FixedClock::new(NOW_MS)),
+            AwsCredentialChainOptions::default(),
+        );
+        let error = imds_chain
+            .resolve(None, Some("us-east-1"))
+            .await
+            .unwrap_err();
+        assert!(urls.lock().unwrap().is_empty());
+        let rendered = error.to_string();
+        assert!(!rendered.contains("hunter2"), "{rendered}");
+        assert!(
+            rendered.contains("AWS_EC2_METADATA_SERVICE_ENDPOINT"),
+            "expected explicit endpoint validation error, got: {rendered}"
+        );
+    }
+
+    // 3. BedrockDiscoveryClient::with_base_url_override
+    for url in userinfo_urls.iter().chain(bad_scheme_urls.iter()) {
+        let urls = Arc::new(Mutex::new(Vec::new()));
+        let server = Server {
+            urls: Arc::clone(&urls),
+            respond: |req: &AwsHttpRequest| panic!("unexpected request to {}", req.url),
+        };
+        let client = BedrockDiscoveryClient::new(
+            BedrockDiscoveryAuth::BearerToken("tok".to_owned()),
+            Arc::new(server),
+            Arc::new(FixedClock::new(NOW_MS)),
+        )
+        .with_base_url_override(*url);
+        let error = client
+            .list_foundation_models("us-east-1")
+            .await
+            .unwrap_err();
+        assert!(urls.lock().unwrap().is_empty());
+        assert!(matches!(error, BedrockError::InvalidConfig(_)), "{error}");
+        assert!(!error.to_string().contains("hunter2"), "{error}");
+    }
+
+    // 4. ReqwestAwsTransport::send directly
+    let transport = ReqwestAwsTransport::new().unwrap();
+    for url in userinfo_urls.iter().chain(bad_scheme_urls.iter()) {
+        let error = transport
+            .send(AwsHttpRequest {
+                method: "GET".to_owned(),
+                url: (*url).to_owned(),
+                headers: BTreeMap::new(),
+                body: Vec::new(),
+                timeout_ms: 1_000,
+            })
+            .await
+            .unwrap_err();
+        assert!(!error.to_string().contains("hunter2"), "{error}");
+    }
+
+    // 5. Valid http:// overrides without userinfo remain accepted.
+    let imds_urls = Arc::new(Mutex::new(Vec::new()));
+    let imds_server = Server {
+        urls: Arc::clone(&imds_urls),
+        respond: |req: &AwsHttpRequest| {
+            if req.url.ends_with("/latest/api/token") {
+                Ok(response(200, "imds-token"))
+            } else if req
+                .url
+                .ends_with("/latest/meta-data/iam/security-credentials/")
+            {
+                Ok(response(200, "CustomRole\n"))
+            } else {
+                Ok(response(
+                    200,
+                    json!({
+                        "AccessKeyId": "ASIAIMDS000000000002",
+                        "SecretAccessKey": "imds-secret",
+                        "Token": "imds-session",
+                        "Expiration": "2030-01-01T00:00:00Z"
+                    })
+                    .to_string(),
+                ))
+            }
+        },
+    };
+    let valid_imds = AwsCredentialChain::new(
+        Arc::new(MapAwsEnv::new().with_var(
+            "AWS_EC2_METADATA_SERVICE_ENDPOINT",
+            "http://127.0.0.1:1338/",
+        )),
+        Arc::new(imds_server),
+        Arc::new(FixedClock::new(NOW_MS)),
+        AwsCredentialChainOptions::default(),
+    );
+    let resolved = valid_imds.resolve(None, Some("us-east-1")).await.unwrap();
+    assert_eq!(resolved.credentials.access_key_id, "ASIAIMDS000000000002");
+    assert_eq!(
+        imds_urls.lock().unwrap()[0],
+        "http://127.0.0.1:1338/latest/api/token"
+    );
+
+    let disc_urls = Arc::new(Mutex::new(Vec::new()));
+    let disc_server = Server {
+        urls: Arc::clone(&disc_urls),
+        respond: |_req: &AwsHttpRequest| Ok(response(200, r#"{"modelSummaries":[]}"#)),
+    };
+    let valid_disc = BedrockDiscoveryClient::new(
+        BedrockDiscoveryAuth::BearerToken("tok".to_owned()),
+        Arc::new(disc_server),
+        Arc::new(FixedClock::new(NOW_MS)),
+    )
+    .with_base_url_override("http://127.0.0.1:8080/");
+    let models = valid_disc
+        .list_foundation_models("us-east-1")
+        .await
+        .unwrap();
+    assert_eq!(models, Vec::new());
+    assert_eq!(
+        disc_urls.lock().unwrap()[0],
+        "http://127.0.0.1:8080/foundation-models"
+    );
 }

@@ -233,6 +233,12 @@ pub fn resolve_aws_profile(explicit: Option<&str>) -> String {
     resolve_aws_profile_with_env(explicit, &ProcessAwsEnv)
 }
 
+/// Whether `AWS_EC2_METADATA_DISABLED` disables EC2 instance metadata (`IMDSv2`) access.
+pub(crate) fn is_ec2_metadata_disabled(env: &dyn AwsEnv) -> bool {
+    env.get("AWS_EC2_METADATA_DISABLED")
+        .is_some_and(|value| value.eq_ignore_ascii_case("true"))
+}
+
 /// Whether the user named a profile, in the configuration or with `AWS_PROFILE` or
 /// `AWS_DEFAULT_PROFILE`.
 pub(crate) fn is_aws_profile_selected(explicit: Option<&str>, env: &dyn AwsEnv) -> bool {
@@ -501,13 +507,7 @@ fn profile_has_credential_source(
                     env.get("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI").is_some()
                         || env.get("AWS_CONTAINER_CREDENTIALS_FULL_URI").is_some()
                 }
-                "Ec2InstanceMetadata" => !matches!(
-                    env.get("AWS_EC2_METADATA_DISABLED")
-                        .as_deref()
-                        .map(str::to_ascii_lowercase)
-                        .as_deref(),
-                    Some("true")
-                ),
+                "Ec2InstanceMetadata" => !is_ec2_metadata_disabled(env),
                 _ => false,
             };
         }

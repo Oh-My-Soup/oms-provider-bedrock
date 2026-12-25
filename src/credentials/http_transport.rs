@@ -5,7 +5,7 @@ use std::{collections::BTreeMap, fmt, net::IpAddr, time::Duration};
 use async_trait::async_trait;
 use url::Url;
 
-use crate::{error::BedrockError, sigv4::scrub_aws_secrets_in_text};
+use crate::error::{BedrockError, scrub_error_message};
 
 /// Longest response body that is read. The largest ones list the models of a region.
 const MAX_AWS_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
@@ -114,6 +114,17 @@ impl AwsHttpTransport for ReqwestAwsTransport {
         let parsed = Url::parse(&req.url).map_err(|error| {
             BedrockError::CredentialResolution(format!("invalid AWS HTTP URL: {error}"))
         })?;
+        if !matches!(parsed.scheme(), "https" | "http") {
+            return Err(BedrockError::CredentialResolution(format!(
+                "unsupported AWS HTTP URL scheme `{}`; expected http or https",
+                parsed.scheme()
+            )));
+        }
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err(BedrockError::CredentialResolution(
+                "AWS HTTP URL must not contain embedded userinfo".to_owned(),
+            ));
+        }
         let client = if is_local_or_metadata_host(&parsed) {
             &self.local_client
         } else {
@@ -138,7 +149,8 @@ impl AwsHttpTransport for ReqwestAwsTransport {
         }
 
         let mut resp = builder.send().await.map_err(|error| {
-            BedrockError::CredentialResolution(scrub_aws_secrets_in_text(&format!(
+            let error = error.without_url();
+            BedrockError::CredentialResolution(scrub_error_message(&format!(
                 "AWS HTTP request failed: {error}"
             )))
         })?;
@@ -151,9 +163,10 @@ impl AwsHttpTransport for ReqwestAwsTransport {
         }
         let mut body = Vec::new();
         while let Some(chunk) = resp.chunk().await.map_err(|error| {
-            BedrockError::CredentialResolution(format!(
+            let error = error.without_url();
+            BedrockError::CredentialResolution(scrub_error_message(&format!(
                 "failed reading AWS HTTP response body: {error}"
-            ))
+            )))
         })? {
             if body.len().saturating_add(chunk.len()) > MAX_AWS_RESPONSE_BYTES {
                 return Err(BedrockError::CredentialResolution(format!(
