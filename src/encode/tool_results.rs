@@ -7,7 +7,7 @@ use oms_contracts::{
 };
 use serde_json::{Value, json};
 
-use super::media::{ActiveImageResolver, encode_image_ref_block};
+use super::media::{ImageSlotKey, ResolvedImages};
 use crate::error::{BedrockError, MalformedCorrelationKind, scrub_error_label};
 
 fn finalize_completed_tool_text(
@@ -75,24 +75,28 @@ fn format_unknown_outcome(reason: &str, last_observed_state: &impl std::fmt::Deb
     }
 }
 
+/// Text, images and error flag of the outcome of the tool result at `slot`.
 fn encode_tool_outcome_multimodal(
     outcome: &ToolOutcome,
-    image_resolver: ActiveImageResolver<'_>,
-) -> Result<(String, Vec<Value>, bool), BedrockError> {
+    slot: ImageSlotKey,
+    resolved_images: &mut ResolvedImages,
+) -> (String, Vec<Value>, bool) {
     match outcome {
         ToolOutcome::Completed { output } => {
             let mut parts = Vec::new();
             let mut images = Vec::new();
-            for block in &output.content_blocks {
+            for (part, block) in output.content_blocks.iter().enumerate() {
                 match block {
                     ContentBlock::Text { text } if !text.is_empty() => parts.push(text.clone()),
                     ContentBlock::ImageRef {
                         blob_ref,
                         media_type,
                     } => {
-                        if let Some(img) =
-                            encode_image_ref_block(blob_ref, media_type, image_resolver)?
-                        {
+                        let image = resolved_images.take(ImageSlotKey {
+                            tool_result_part: Some(part),
+                            ..slot
+                        });
+                        if let Some(img) = image {
                             images.push(img);
                         } else {
                             parts.push(format!("[image: {media_type} ({blob_ref})]"));
@@ -114,41 +118,41 @@ fn encode_tool_outcome_multimodal(
             }
             let (text, is_error) =
                 finalize_completed_tool_text(&parts, !images.is_empty(), output.is_error);
-            Ok((text, images, is_error))
+            (text, images, is_error)
         }
         ToolOutcome::Failed {
             error_code,
             message,
             retryable,
-        } => Ok((
+        } => (
             format_failed_outcome(error_code, message, *retryable),
             Vec::new(),
             true,
-        )),
+        ),
         ToolOutcome::Denied {
             reason,
             hard_denial,
-        } => Ok((
+        } => (
             format_denied_outcome(reason, *hard_denial),
             Vec::new(),
             true,
-        )),
+        ),
         ToolOutcome::Cancelled {
             reason,
             non_execution_proven,
-        } => Ok((
+        } => (
             format_cancelled_outcome(reason, *non_execution_proven),
             Vec::new(),
             true,
-        )),
+        ),
         ToolOutcome::OutcomeUnknown {
             reason,
             last_observed_state,
-        } => Ok((
+        } => (
             format_unknown_outcome(reason, last_observed_state),
             Vec::new(),
             true,
-        )),
+        ),
     }
 }
 
@@ -172,15 +176,17 @@ pub(super) fn require_tool_use_id<'a>(
         })
 }
 
+/// Encode the tool results of `msg`, which is at `message_idx` in the plan.
 pub(super) fn collect_tool_results_from_msg(
+    message_idx: usize,
     msg: &CanonicalMessage,
     call_id_by_logical: &HashMap<LogicalCallId, ProviderCallId>,
-    image_resolver: ActiveImageResolver<'_>,
+    resolved_images: &mut ResolvedImages,
     force_hoist_images: bool,
     out: &mut Vec<(String, Value)>,
     hoisted_images: &mut Vec<Value>,
 ) -> Result<(), BedrockError> {
-    for block in &msg.content {
+    for (block_idx, block) in msg.content.iter().enumerate() {
         if let ContentBlock::ToolResult(ToolResultBlock {
             logical_call_id,
             provider_call_id,
@@ -197,7 +203,13 @@ pub(super) fn collect_tool_results_from_msg(
                 *logical_call_id,
             )?
             .to_owned();
-            let (text, images, is_error) = encode_tool_outcome_multimodal(outcome, image_resolver)?;
+            let slot = ImageSlotKey {
+                message: message_idx,
+                block: block_idx,
+                tool_result_part: None,
+            };
+            let (text, images, is_error) =
+                encode_tool_outcome_multimodal(outcome, slot, resolved_images);
             let status = if is_error { "error" } else { "success" };
 
             let mut content_blocks = vec![json!({ "text": text })];

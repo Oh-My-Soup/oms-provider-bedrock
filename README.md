@@ -43,6 +43,8 @@ Here, only `--profile` puts a profile ahead of environment keys. `AWS_PROFILE` d
 - Signed reasoning is sent back only to the account, endpoint and model family that produced it. Otherwise it is left out.
 - A reply that the model refuses or that a guardrail stops adds no text and no tool calls to the session. The reason is shown.
 - A tool call from a provider that has no call IDs is sent with an ID derived for that request, so a session can switch to Bedrock. A reply from Bedrock without a call ID, and a tool result without a call, are errors.
+- One request has at most 20 images, 3.75 MB for each and 16 MiB for all of them after base64 encoding. The newest images are sent first. For the others, the model gets a line of text that names the image.
+- If a request asks for a temperature, `top_p` or `top_k` that the model does not accept, it is not sent and the error names the option. Defaults in `BedrockConfig` that the model does not accept are left out.
 
 ## Permissions
 

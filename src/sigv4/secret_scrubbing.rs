@@ -76,21 +76,19 @@ pub fn scrub_aws_secrets_in_text(text: &str) -> String {
             continue;
         }
 
-        // 5. x-amz-security-token: <val> or x-amz-security-token=<val>
+        // 5. x-amz-security-token: <val>, x-amz-security-token=<val> or the same as a JSON field
         if let Some((name, after)) = split_prefix_ignore_ascii_case(rest, "x-amz-security-token") {
-            if let Some((sep, value)) = after.split_at_checked(1) {
-                if sep == ":" || sep == "=" {
-                    out.push_str(name);
-                    out.push_str(sep);
-                    let unpadded = value.trim_start_matches(' ');
-                    out.extend(value.chars().take_while(|next| *next == ' '));
-                    out.push_str("[REDACTED]");
-                    rest = unpadded.trim_start_matches(|next: char| {
-                        !(next.is_ascii_whitespace()
-                            || matches!(next, '"' | '\'' | ',' | '&' | '}'))
-                    });
-                    continue;
-                }
+            let is_filler = |next: char| matches!(next, ' ' | '"' | '\'' | '\\');
+            if let Some(value) = after.trim_start_matches(is_filler).strip_prefix([':', '=']) {
+                let value = value.trim_start_matches(is_filler);
+                out.push_str(name);
+                out.push_str(after.strip_suffix(value).unwrap_or_default());
+                out.push_str("[REDACTED]");
+                rest = value.trim_start_matches(|next: char| {
+                    !(next.is_ascii_whitespace()
+                        || matches!(next, '"' | '\'' | '\\' | ',' | '&' | '}'))
+                });
+                continue;
             }
         }
 

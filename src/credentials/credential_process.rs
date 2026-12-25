@@ -10,8 +10,8 @@ use super::{
     iso8601::parse_iso8601_utc_ms,
 };
 use crate::{
-    error::BedrockError,
-    sigv4::{AwsCredentials, scrub_aws_secrets_in_text},
+    error::{BedrockError, scrub_error_message},
+    sigv4::AwsCredentials,
 };
 
 /// Most output that is read from each pipe of a `credential_process`.
@@ -88,11 +88,11 @@ impl AwsCredentialChain {
         };
 
         if !output.status.success() {
-            let stderr = scrub_aws_secrets_in_text(&String::from_utf8_lossy(&output.stderr));
+            let stderr = String::from_utf8_lossy(&output.stderr);
             return Err(BedrockError::CredentialResolution(format!(
                 "credential_process exited with {} for profile `{profile}`: {}",
                 output.status,
-                stderr.trim()
+                scrub_error_message(stderr.trim())
             )));
         }
 

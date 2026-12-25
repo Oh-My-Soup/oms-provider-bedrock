@@ -4,12 +4,12 @@
 #![forbid(unsafe_code)]
 
 use oms_contracts::{
-    ArtifactDigest, AttemptId, AuthorizationDomain, BlobRef, BranchId, CanonicalMessage,
-    ContentBlock, ContentDigest, DeliveryState, ExecutionContextScope, ExecutionOwner,
-    InjectionReceipt, LogicalCallId, MessageRole, ModuleId, PromptRegion, ProviderAccountAffinity,
-    ProviderCallId, ProviderEvent, ProviderFinishReason, ProviderRequestPlan, ReplayAttachment,
-    ReplayMode, RunId, SecretHandleId, SessionId, ToolCallSpec, ToolOutcome, ToolOutput,
-    ToolResultBlock, TurnId,
+    ArtifactDigest, AttemptId, AuthorizationDomain, BlobRef, BranchId, CacheRetention,
+    CanonicalMessage, ContentBlock, ContentDigest, DeliveryState, ExecutionContextScope,
+    ExecutionOwner, InjectionReceipt, LogicalCallId, MessageRole, ModelRequestOptions, ModuleId,
+    PromptRegion, ProviderAccountAffinity, ProviderCallId, ProviderEvent, ProviderFinishReason,
+    ProviderRequestPlan, ReplayAttachment, ReplayMode, RunId, SecretHandleId, SessionId,
+    ToolCallSpec, ToolOutcome, ToolOutput, ToolResultBlock, TurnId,
 };
 use oms_provider_bedrock::{
     BedrockAuthMode, BedrockConfig, BedrockError, BedrockReasoningBlockKind,
@@ -182,6 +182,36 @@ fn a_new_recall_leaves_the_history_before_it_unchanged_and_cached() {
         after[2]["content"],
         json!([{ "text": "second" }, cache_point, { "text": "recall-2" }, cache_point])
     );
+}
+
+#[test]
+fn requested_caching_stays_within_the_limits_of_the_config_and_the_model() {
+    let nova = "amazon.nova-pro-v1:0";
+    let mut request = plan(vec![message(1, MessageRole::User, vec![text("question")])]);
+    request.model = nova.to_owned();
+    let recall = receipt("recall", PromptRegion::TurnLocalRecall, "a");
+    let mut resolver = InMemoryContributionResolver::new();
+    resolver.insert(recall.rendered_content_ref.clone(), &recall.injection_id);
+    request.rendered_contributions = vec![recall];
+
+    let request_options =
+        ModelRequestOptions::new().with_cache_retention(CacheRetention::Persistent);
+    let options = EncodeOptions::new()
+        .with_contribution_resolver(&resolver)
+        .with_request_options(&request_options);
+    let cache_points = |config: BedrockConfig| {
+        encode_converse_request_with_options(&config, &request, &options)
+            .unwrap()
+            .body
+            .to_string()
+            .matches("cachePoint")
+            .count()
+    };
+
+    // There are three places for a checkpoint, and Nova has a limit of two.
+    let config = config("account", nova).with_system_override("rules");
+    assert_eq!(cache_points(config.clone()), 2);
+    assert_eq!(cache_points(config.with_max_cache_checkpoints(0)), 0);
 }
 
 #[test]

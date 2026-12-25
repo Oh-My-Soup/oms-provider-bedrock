@@ -435,19 +435,7 @@ impl BedrockConverseProvider {
             let mut http_stream = match self.execute_encoded_stream(&current_encoded, epochs).await
             {
                 Ok(stream) => stream,
-                Err(sdk_err) => {
-                    let retryable = is_retryable_sdk_error(&sdk_err);
-                    let err = BedrockError::Broker(sdk_err);
-                    return if retryable {
-                        PreDeltaAttemptOutcome::RetryableError {
-                            error: err,
-                            emitted_any_delta: false,
-                            retry_after: None,
-                        }
-                    } else {
-                        PreDeltaAttemptOutcome::FatalError(err)
-                    };
-                }
+                Err(sdk_err) => return classify_broker_error(sdk_err),
             };
 
             if !(200..300).contains(&http_stream.status) {
@@ -663,6 +651,24 @@ fn estimate_input_tokens(plan: &ProviderRequestPlan) -> u64 {
         }
     }
     ((chars / 4) as u64).max(1)
+}
+
+fn classify_broker_error(
+    sdk_err: SdkError,
+) -> PreDeltaAttemptOutcome<PendingTurnCommit, BedrockError> {
+    if !is_retryable_sdk_error(&sdk_err) {
+        return PreDeltaAttemptOutcome::FatalError(BedrockError::Broker(sdk_err));
+    }
+
+    let retry_after = match &sdk_err {
+        SdkError::ProviderRejected { retry_after, .. } => *retry_after,
+        _ => None,
+    };
+    PreDeltaAttemptOutcome::RetryableError {
+        error: BedrockError::Broker(sdk_err),
+        emitted_any_delta: false,
+        retry_after,
+    }
 }
 
 fn parse_http_error_excerpt(body: &[u8], scrub: UpstreamScrub<'_>) -> (Option<String>, String) {

@@ -66,9 +66,15 @@ pub(super) fn resolve_cache_settings(
                 }
                 _ => Some(BedrockPromptCacheTtl::Default5m),
             };
+            // A request can turn caching on, but not raise the limit of the config or the model.
+            let budget = if config.force_prompt_caching {
+                fallback_budget
+            } else {
+                config.max_cache_checkpoints.min(caps.max_cache_checkpoints)
+            };
             EffectiveCacheSettings {
                 enabled: true,
-                budget: fallback_budget,
+                budget,
                 ttl,
             }
         }
@@ -93,6 +99,62 @@ pub(super) fn is_thinking_active(
     }
 }
 
+const FLOAT_EPSILON: f64 = 1e-6;
+
+fn is_close(value: f64, expected: f64) -> bool {
+    (value - expected).abs() <= FLOAT_EPSILON
+}
+
+/// Refuse sampling values of a request that would not reach the model or that it rejects (`CS-34`).
+///
+/// Without this, the turn would run with other settings than the caller asked for. Values in
+/// [`BedrockConfig`] are defaults for every model and are left out instead. The only value that a
+/// model accepts is allowed, even where it is not sent, because the model uses it anyway.
+fn reject_unsupported_sampling(
+    caps: &BedrockModelCapabilities,
+    effective_thinking: Option<&BedrockThinkingConfig>,
+    sampling: &SamplingParams,
+) -> Result<(), BedrockError> {
+    let thinking_active = is_thinking_active(caps, effective_thinking);
+    let accepts_temperature = |value: f64| match caps.sampling {
+        // Converse itself has a maximum of 1.0 for all models.
+        BedrockSamplingCapabilities::Unrestricted { .. } => value <= 1.0,
+        BedrockSamplingCapabilities::ClaudeStandard if !thinking_active => value <= 1.0,
+        BedrockSamplingCapabilities::ClaudeStandard | BedrockSamplingCapabilities::ClaudeFixed => {
+            is_close(value, 1.0)
+        }
+    };
+    let accepts_top_p = |value: f64| match caps.sampling {
+        BedrockSamplingCapabilities::Unrestricted { .. } => true,
+        BedrockSamplingCapabilities::ClaudeStandard => {
+            !thinking_active && sampling.temperature().is_none()
+        }
+        BedrockSamplingCapabilities::ClaudeFixed => is_close(value, 0.99),
+    };
+
+    let mut refused = Vec::new();
+    if sampling
+        .temperature()
+        .is_some_and(|value| !accepts_temperature(value))
+    {
+        refused.push("sampling.temperature");
+    }
+    if sampling.top_p().is_some_and(|value| !accepts_top_p(value)) {
+        refused.push("sampling.top_p");
+    }
+    if sampling.top_k().is_some() && top_k_wire(caps, effective_thinking) == BedrockTopKWire::None {
+        refused.push("sampling.top_k");
+    }
+
+    if refused.is_empty() {
+        return Ok(());
+    }
+    Err(BedrockError::InvalidConfig(format!(
+        "the model does not accept these sampling options with the requested values and thinking mode: {}",
+        refused.join(", ")
+    )))
+}
+
 pub(super) fn build_inference_config(
     config: &BedrockConfig,
     caps: &BedrockModelCapabilities,
@@ -100,9 +162,11 @@ pub(super) fn build_inference_config(
     plan_has_tools: bool,
     request_options: Option<&ModelRequestOptions>,
 ) -> Result<Option<Value>, BedrockError> {
-    const FLOAT_EPSILON: f64 = 1e-6;
-
     let sampling = request_options.and_then(|opts| opts.sampling.as_ref());
+    if let Some(sampling) = sampling {
+        reject_unsupported_sampling(caps, effective_thinking, sampling)?;
+    }
+
     let max_tokens = sampling
         .and_then(SamplingParams::max_output_tokens)
         .or(config.max_tokens);
@@ -155,8 +219,8 @@ pub(super) fn build_inference_config(
                 temperature = None;
                 top_p = None;
             } else {
-                temperature = temperature.filter(|&temp| (temp - 1.0).abs() <= FLOAT_EPSILON);
-                top_p = top_p.filter(|&nucleus| (nucleus - 0.99).abs() <= FLOAT_EPSILON);
+                temperature = temperature.filter(|&temp| is_close(temp, 1.0));
+                top_p = top_p.filter(|&nucleus| is_close(nucleus, 0.99));
                 if temperature.is_some() && top_p.is_some() {
                     if req_top_p.is_some() && req_temperature.is_none() {
                         temperature = None;
@@ -203,8 +267,27 @@ pub(super) fn apply_service_tier(
     }
 }
 
-/// Apply `SamplingParams::top_k` into `additionalModelRequestFields` when supported by `caps`
-/// and permitted under the active thinking configuration.
+/// Where `top_k` goes in the request, or [`BedrockTopKWire::None`] when the model does not accept it
+/// under the active thinking configuration.
+fn top_k_wire(
+    caps: &BedrockModelCapabilities,
+    effective_thinking: Option<&BedrockThinkingConfig>,
+) -> BedrockTopKWire {
+    match caps.sampling {
+        BedrockSamplingCapabilities::Unrestricted { top_k } => top_k,
+        BedrockSamplingCapabilities::ClaudeStandard
+            if !is_thinking_active(caps, effective_thinking) =>
+        {
+            BedrockTopKWire::AnthropicTopK
+        }
+        BedrockSamplingCapabilities::ClaudeStandard | BedrockSamplingCapabilities::ClaudeFixed => {
+            BedrockTopKWire::None
+        }
+    }
+}
+
+/// Apply `SamplingParams::top_k` into `additionalModelRequestFields`. [`build_inference_config`]
+/// has already refused it for models that do not accept it.
 pub(super) fn apply_top_k_field(
     caps: &BedrockModelCapabilities,
     effective_thinking: Option<&BedrockThinkingConfig>,
@@ -217,19 +300,8 @@ pub(super) fn apply_top_k_field(
     else {
         return;
     };
-    let top_k_wire = match caps.sampling {
-        BedrockSamplingCapabilities::Unrestricted { top_k } => top_k,
-        BedrockSamplingCapabilities::ClaudeStandard => {
-            if is_thinking_active(caps, effective_thinking) {
-                BedrockTopKWire::None
-            } else {
-                BedrockTopKWire::AnthropicTopK
-            }
-        }
-        BedrockSamplingCapabilities::ClaudeFixed => BedrockTopKWire::None,
-    };
 
-    match top_k_wire {
+    match top_k_wire(caps, effective_thinking) {
         BedrockTopKWire::None => {}
         BedrockTopKWire::AnthropicTopK => {
             let fields = additional_fields.get_or_insert_with(|| Value::Object(Map::new()));

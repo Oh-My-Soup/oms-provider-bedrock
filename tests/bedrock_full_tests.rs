@@ -1780,6 +1780,10 @@ async fn test_upstream_error_text_is_scrubbed_and_bounded() {
         ),
         "bad [REDACTED], [REDACTED] or Bearer [REDACTED]"
     );
+    assert_eq!(
+        scrub_aws_secrets_in_text(r#"{"x-amz-security-token": "FwoGZXIv123", "status": 403}"#),
+        r#"{"x-amz-security-token": "[REDACTED]", "status": 403}"#
+    );
 }
 
 #[tokio::test]

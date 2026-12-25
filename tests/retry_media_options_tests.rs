@@ -23,26 +23,30 @@ use std::{
     time::{Duration, Instant},
 };
 
+use async_trait::async_trait;
 use base64::Engine as _;
 use oms_contracts::{
-    AttemptId, AuthorizationDomain, BlobRef, BranchId, CacheRetention, CanonicalMessage,
-    ContentBlock, ContentDigest, ExecutionOwner, LogicalCallId, MessageRole, ModelRequestOptions,
+    ApprovalSeverity, AttemptId, AuthorizationDomain, BlobRef, BranchId, CacheRetention,
+    CanonicalMessage, ContentBlock, ContentDigest, ExecutionOwner, HttpBrokerRequest,
+    HttpBrokerResponse, LogicalCallId, MessageRole, ModelRequestOptions, MountMode,
     ProviderAccountAffinity, ProviderCallId, ProviderEvent, ProviderFinishReason,
-    ProviderRequestPlan, RedirectPolicy, RunId, SamplingParams, SecretHandleId, ServiceTier,
-    SessionId, ToolCallSpec, ToolOutcome, ToolOutput, ToolResultBlock, TurnId,
+    ProviderRequestPlan, RedirectPolicy, RunId, SamplingParams, SchedulingClass, SecretHandleId,
+    ServiceTier, SessionId, SpeculationClass, ToolCallSpec, ToolDescriptor, ToolOutcome,
+    ToolOutput, ToolResultBlock, TurnId,
 };
 use oms_provider_bedrock::{
     AwsBrokerSecretEntry, AwsCredentials, BEDROCK_INTERLEAVED_THINKING_BETA,
-    BEDROCK_MAX_INLINE_IMAGE_BYTES, BEDROCK_THINKING_BINDING_CONTROLS_BETA, BedrockAdaptiveEffort,
-    BedrockAuthMode, BedrockConfig, BedrockConverseProvider, BedrockError,
-    BedrockModelCapabilities, BedrockPrefixMismatchBehavior, BedrockPromptCacheTtl,
-    BedrockReasoningApiKind, BedrockSamplingCapabilities, BedrockThinkingConfig, EncodeOptions,
-    FixedClock, ImageEncodeError, ImagePayloadLookup, ImagePayloadResolver,
-    InMemoryImagePayloadResolver, RetryPolicy, ScopedAwsCredentialBroker, bedrock_image_format,
-    bedrock_service_tier_wire, encode_converse_request_with_options, encode_eventstream_exception,
+    BEDROCK_MAX_INLINE_IMAGE_BYTES, BEDROCK_MAX_REQUEST_IMAGES,
+    BEDROCK_THINKING_BINDING_CONTROLS_BETA, BedrockAdaptiveEffort, BedrockAuthMode, BedrockConfig,
+    BedrockConverseProvider, BedrockError, BedrockModelCapabilities, BedrockPrefixMismatchBehavior,
+    BedrockPromptCacheTtl, BedrockReasoningApiKind, BedrockSamplingCapabilities,
+    BedrockThinkingConfig, BedrockToolChoice, EncodeOptions, FixedClock, ImageEncodeError,
+    ImagePayloadLookup, ImagePayloadResolver, InMemoryImagePayloadResolver, RetryPolicy,
+    ScopedAwsCredentialBroker, bedrock_image_format, bedrock_service_tier_wire,
+    encode_converse_request_with_options, encode_eventstream_exception,
     encode_eventstream_json_event, is_retryable_status, resolve_bedrock_converse_endpoint,
 };
-use oms_sdk::{Provider, SdkError};
+use oms_sdk::{HttpCredentialBroker, Provider, SdkError};
 use oms_security_runtime::{
     BrokerSecretEntry, LiveEpochFence, ScopedHttpCredentialBroker, canonical_origin,
 };
@@ -729,6 +733,11 @@ async fn multimodal_image_ref_encodes_native_bedrock_blocks_over_wire_and_hoists
     assert_eq!(bedrock_image_format("image/gif"), Some("gif"));
     assert_eq!(bedrock_image_format("image/svg+xml"), None);
     assert_eq!(bedrock_image_format("image/jpg"), Some("jpeg"));
+    assert_eq!(
+        bedrock_image_format("image/jpg; charset=binary"),
+        Some("jpeg")
+    );
+    assert_eq!(bedrock_image_format("image/jpg\r\nX-Inject: 1"), None);
 
     let png_bytes = b"\x89PNG\r\n\x1a\npayload".to_vec();
     let jpeg_bytes = b"\xff\xd8\xff\xe0jpeg".to_vec();
@@ -1186,6 +1195,167 @@ async fn multimodal_image_ref_degrades_unresolvable_images_to_placeholder_and_fa
     assert!(matches!(sdk_err, SdkError::InvalidArgument(_)));
 }
 
+fn image_block(blob_ref: &BlobRef) -> ContentBlock {
+    ContentBlock::ImageRef {
+        blob_ref: blob_ref.clone(),
+        media_type: "image/png".to_owned(),
+    }
+}
+
+fn image_limit_config() -> BedrockConfig {
+    BedrockConfig::new(
+        "us-east-1",
+        CLAUDE_MODEL,
+        ProviderAccountAffinity::new("acct-image-limits").unwrap(),
+        BedrockAuthMode::BearerToken {
+            secret_handle: SecretHandleId::new("image-limits-handle").unwrap(),
+        },
+    )
+}
+
+#[test]
+fn only_the_newest_images_of_a_long_session_are_sent() {
+    let bytes = b"\x89PNG\r\n\x1a\nscreenshot".to_vec();
+    let blob_ref = BlobRef::from_sha256_digest(&ContentDigest::sha256_of(&bytes));
+    let mut resolver = InMemoryImagePayloadResolver::new();
+    resolver.insert(blob_ref.clone(), bytes);
+
+    let call_id = LogicalCallId::new(1);
+    let native_id = ProviderCallId::new("tu_images").unwrap();
+    let call = CanonicalMessage {
+        role: MessageRole::Assistant,
+        ..user_message(
+            2,
+            1,
+            vec![ContentBlock::ToolCall(ToolCallSpec {
+                logical_call_id: call_id,
+                provider_call_id: Some(native_id.clone()),
+                provider_item_id: None,
+                execution_owner: ExecutionOwner::Host,
+                tool_name: "capture".to_owned(),
+                arguments_json: json!({}),
+            })],
+        )
+    };
+    let result = CanonicalMessage {
+        role: MessageRole::Tool,
+        ..user_message(
+            3,
+            1,
+            vec![ContentBlock::ToolResult(ToolResultBlock {
+                logical_call_id: call_id,
+                provider_call_id: Some(native_id),
+                provider_item_id: None,
+                tool_name: "capture".to_owned(),
+                outcome: ToolOutcome::Completed {
+                    output: ToolOutput {
+                        content_blocks: vec![image_block(&blob_ref); 10],
+                        is_error: false,
+                        details_json: Value::Null,
+                        artifacts: Vec::new(),
+                    },
+                },
+            })],
+        )
+    };
+    let messages = vec![
+        user_message(1, 1, vec![image_block(&blob_ref); 5]),
+        call,
+        result,
+        user_message(4, 2, vec![image_block(&blob_ref); 10]),
+    ];
+    let body = encode_converse_request_with_options(
+        &image_limit_config(),
+        &build_plan(CLAUDE_MODEL, messages),
+        &EncodeOptions::new().with_image_payload_resolver(&resolver),
+    )
+    .unwrap()
+    .body;
+
+    let sent = body.to_string().matches("\"image\":{").count();
+    assert_eq!(sent, BEDROCK_MAX_REQUEST_IMAGES);
+    let placeholder = json!({ "text": format!("[image: image/png ({blob_ref})]") });
+    let oldest = body["messages"][0]["content"].as_array().unwrap();
+    assert_eq!(
+        oldest.iter().filter(|block| **block == placeholder).count(),
+        5
+    );
+}
+
+#[test]
+fn large_images_stay_within_the_request_size_and_leave_room_for_small_ones() {
+    let small = b"\x89PNG\r\n\x1a\nsmall".to_vec();
+    let large = vec![0x89u8; BEDROCK_MAX_INLINE_IMAGE_BYTES];
+    let small_ref = BlobRef::from_sha256_digest(&ContentDigest::sha256_of(&small));
+    let large_ref = BlobRef::from_sha256_digest(&ContentDigest::sha256_of(&large));
+    let mut resolver = InMemoryImagePayloadResolver::new();
+    resolver.insert(small_ref.clone(), small);
+    resolver.insert(large_ref.clone(), large);
+
+    let mut blocks = vec![image_block(&small_ref)];
+    blocks.extend(vec![image_block(&large_ref); 5]);
+    let encoded = encode_converse_request_with_options(
+        &image_limit_config(),
+        &build_plan(CLAUDE_MODEL, vec![user_message(1, 1, blocks)]),
+        &EncodeOptions::new().with_image_payload_resolver(&resolver),
+    )
+    .unwrap();
+
+    assert!(encoded.body_bytes.len() < 20_000_000);
+    let content = encoded.body["messages"][0]["content"].as_array().unwrap();
+    let is_image: Vec<bool> = content
+        .iter()
+        .map(|block| block.get("image").is_some())
+        .collect();
+    assert_eq!(is_image, [true, false, false, true, true, true]);
+}
+
+/// Broker that refuses every request and asks for a delay above the limit of the retry policy.
+#[derive(Default)]
+struct RefusingBroker {
+    requests: AtomicUsize,
+}
+
+#[async_trait]
+impl HttpCredentialBroker for RefusingBroker {
+    async fn execute_http(&self, _req: HttpBrokerRequest) -> Result<HttpBrokerResponse, SdkError> {
+        self.requests.fetch_add(1, Ordering::SeqCst);
+        Err(SdkError::ProviderRejected {
+            status: 429,
+            retryable: true,
+            retry_after: Some(Duration::from_secs(120)),
+            context_overflow: false,
+            message: "slow down".to_owned(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_broker_rejection_is_not_repeated_before_its_retry_delay() {
+    let broker = Arc::new(RefusingBroker::default());
+    let policy = RetryPolicy::default()
+        .with_max_attempts(3)
+        .with_base_delay(Duration::from_millis(1));
+    let provider = BedrockConverseProvider::new_with_bearer(
+        image_limit_config().with_retry_policy(policy),
+        Arc::clone(&broker) as Arc<dyn HttpCredentialBroker>,
+    )
+    .unwrap();
+    let text = ContentBlock::Text {
+        text: "hello".to_owned(),
+    };
+    let (tx, _rx) = mpsc::channel(4);
+    provider
+        .stream_turn_typed(
+            build_plan(CLAUDE_MODEL, vec![user_message(1, 1, vec![text])]),
+            tx,
+        )
+        .await
+        .unwrap_err();
+
+    assert_eq!(broker.requests.load(Ordering::SeqCst), 1);
+}
+
 #[tokio::test]
 async fn stream_turn_with_options_maps_sampling_service_tier_and_cache_retention_over_wire() {
     assert_eq!(bedrock_service_tier_wire(ServiceTier::Default), None);
@@ -1273,20 +1443,14 @@ async fn stream_turn_with_options_maps_sampling_service_tier_and_cache_retention
         }],
     )];
 
-    // 1. Claude turn with adaptive thinking: sampling overrides and unsupported serviceTier
-    //    (Claude has no Priority/Flex tier on Bedrock) are omitted, while maxTokens,
-    //    stopSequences, and Persistent 1h cache are applied.
+    // 1. Claude turn with adaptive thinking: the sampling defaults of the config and the
+    //    unsupported serviceTier (Claude has no Priority/Flex tier on Bedrock) are omitted, while
+    //    maxTokens, stopSequences, and Persistent 1h cache are applied.
     let claude_options = ModelRequestOptions::new()
         .with_service_tier(ServiceTier::Fast)
         .with_cache_retention(CacheRetention::Persistent)
         .with_sampling(
             SamplingParams::new()
-                .with_temperature(0.35)
-                .unwrap()
-                .with_top_p(0.85)
-                .unwrap()
-                .with_top_k(40)
-                .unwrap()
                 .with_max_output_tokens(1024)
                 .unwrap()
                 .with_stop_sequences(vec!["END".to_owned(), "STOP".to_owned()])
@@ -1317,11 +1481,8 @@ async fn stream_turn_with_options_maps_sampling_service_tier_and_cache_retention
         .await
         .unwrap();
 
-    // 3. OpenAI gpt-oss on Bedrock turn: supports Priority & Flex, omits unsupported top_k.
-    let openai_options = ModelRequestOptions::new()
-        .with_service_tier(ServiceTier::UltraFast)
-        .with_sampling(SamplingParams::new().with_top_k(50).unwrap())
-        .unwrap();
+    // 3. OpenAI gpt-oss on Bedrock turn: supports Priority & Flex.
+    let openai_options = ModelRequestOptions::new().with_service_tier(ServiceTier::UltraFast);
     let (tx_openai, _rx_openai) = mpsc::channel(16);
     Provider::stream_turn_with_options(
         &provider,
@@ -1387,18 +1548,8 @@ async fn stream_turn_with_options_maps_sampling_service_tier_and_cache_retention
         json!({ "cachePoint": { "type": "default" } })
     );
 
-    // Verify Request 3 (OpenAI gpt-oss on Bedrock: UltraFast -> priority, top_k omitted)
+    // Verify Request 3 (OpenAI gpt-oss on Bedrock: UltraFast -> priority)
     assert_eq!(bodies[2]["serviceTier"], json!({ "type": "priority" }));
-    assert!(
-        bodies[2]["additionalModelRequestFields"]
-            .get("top_k")
-            .is_none()
-    );
-    assert!(
-        bodies[2]["additionalModelRequestFields"]
-            .get("inferenceConfig")
-            .is_none()
-    );
 
     // Verify Request 4 (Backwards-compatible stream_turn with adaptive thinking)
     assert_eq!(bodies[3]["inferenceConfig"]["maxTokens"], 4096);
@@ -1414,7 +1565,7 @@ async fn stream_turn_with_options_maps_sampling_service_tier_and_cache_retention
 }
 
 #[test]
-fn capability_aware_options_omit_unsupported_sampling_cache_and_service_tiers_and_reject_invalid_budget()
+fn capability_aware_options_omit_unsupported_defaults_cache_and_service_tiers_and_reject_invalid_budget()
  {
     let base_config = BedrockConfig::new(
         "us-east-1",
@@ -1433,23 +1584,16 @@ fn capability_aware_options_omit_unsupported_sampling_cache_and_service_tiers_an
         }],
     )];
 
-    // 1. Claude Sonnet 4.5 without thinking: setting both temperature and top_p keeps only
+    // 1. Claude Sonnet 4.5 without thinking: defaults for both temperature and top_p keep only
     //    temperature so Bedrock does not reject the pair, while allowing top_k.
-    let both_sampling = ModelRequestOptions::new()
-        .with_sampling(
-            SamplingParams::new()
-                .with_temperature(0.4)
-                .unwrap()
-                .with_top_p(0.85)
-                .unwrap()
-                .with_top_k(32)
-                .unwrap(),
-        )
+    let sampling_defaults = base_config.clone().with_temperature(0.4).with_top_p(0.85);
+    let top_k_only = ModelRequestOptions::new()
+        .with_sampling(SamplingParams::new().with_top_k(32).unwrap())
         .unwrap();
     let claude_no_think = encode_converse_request_with_options(
-        &base_config,
+        &sampling_defaults,
         &build_plan(CLAUDE_MODEL, plan_messages.clone()),
-        &EncodeOptions::new().with_request_options(&both_sampling),
+        &EncodeOptions::new().with_request_options(&top_k_only),
     )
     .unwrap();
     assert_eq!(claude_no_think.body["inferenceConfig"]["temperature"], 0.4);
@@ -1467,17 +1611,7 @@ fn capability_aware_options_omit_unsupported_sampling_cache_and_service_tiers_an
     //    to adaptive thinking, prompt caching, fixed-only sampling, and no service tiers.
     let fixed_claude_opts = ModelRequestOptions::new()
         .with_service_tier(ServiceTier::Fast)
-        .with_cache_retention(CacheRetention::Persistent)
-        .with_sampling(
-            SamplingParams::new()
-                .with_temperature(0.4)
-                .unwrap()
-                .with_top_p(0.85)
-                .unwrap()
-                .with_top_k(20)
-                .unwrap(),
-        )
-        .unwrap();
+        .with_cache_retention(CacheRetention::Persistent);
     for newer_claude in [
         "us.anthropic.claude-opus-4-8-v1:0",
         "us.anthropic.claude-haiku-5-5-v1:0",
@@ -1496,7 +1630,7 @@ fn capability_aware_options_omit_unsupported_sampling_cache_and_service_tiers_an
         assert!(!caps.service_tiers.supports_flex);
 
         let encoded = encode_converse_request_with_options(
-            &base_config,
+            &sampling_defaults,
             &build_plan(newer_claude, plan_messages.clone()),
             &EncodeOptions::new().with_request_options(&fixed_claude_opts),
         )
@@ -1628,6 +1762,168 @@ fn capability_aware_options_omit_unsupported_sampling_cache_and_service_tiers_an
     )
     .unwrap_err();
     assert!(matches!(budget_err, BedrockError::InvalidConfig(_)));
+}
+
+#[test]
+fn requested_sampling_that_the_model_does_not_accept_is_refused() {
+    let adaptive = BedrockThinkingConfig::Adaptive {
+        effort: BedrockAdaptiveEffort::Medium,
+        display: None,
+    };
+    let fixed_model = "us.anthropic.claude-opus-4-8-v1:0";
+    let openai_model = "openai.gpt-oss-120b-1:0";
+    let encode = |model: &str, thinking: Option<&BedrockThinkingConfig>, sampling: Value| {
+        let mut config = BedrockConfig::new(
+            "us-east-1",
+            model,
+            ProviderAccountAffinity::new("acct-sampling").unwrap(),
+            BedrockAuthMode::BearerToken {
+                secret_handle: SecretHandleId::new("sampling-handle").unwrap(),
+            },
+        );
+        if let Some(thinking) = thinking {
+            config = config.with_thinking(thinking.clone());
+        }
+        let options = ModelRequestOptions::new()
+            .with_sampling(serde_json::from_value(sampling).unwrap())
+            .unwrap();
+        let text = ContentBlock::Text {
+            text: "hello".to_owned(),
+        };
+        encode_converse_request_with_options(
+            &config,
+            &build_plan(model, vec![user_message(1, 1, vec![text])]),
+            &EncodeOptions::new().with_request_options(&options),
+        )
+    };
+
+    let thinking = Some(&adaptive);
+    for (model, thinking, sampling, refused) in [
+        (
+            CLAUDE_MODEL,
+            thinking,
+            json!({ "temperature": 0.0, "top_p": 0.9, "top_k": 5 }),
+            "sampling.temperature, sampling.top_p, sampling.top_k",
+        ),
+        (
+            CLAUDE_MODEL,
+            None,
+            json!({ "temperature": 0.4, "top_p": 0.9 }),
+            "sampling.top_p",
+        ),
+        (
+            CLAUDE_MODEL,
+            None,
+            json!({ "temperature": 1.5 }),
+            "sampling.temperature",
+        ),
+        (
+            fixed_model,
+            None,
+            json!({ "temperature": 0.0, "top_p": 0.9, "top_k": 5 }),
+            "sampling.temperature, sampling.top_p, sampling.top_k",
+        ),
+        (
+            openai_model,
+            None,
+            json!({ "temperature": 1.5, "top_p": 0.9, "top_k": 5 }),
+            "sampling.temperature, sampling.top_k",
+        ),
+    ] {
+        let error = SdkError::from(encode(model, thinking, sampling).unwrap_err());
+        assert!(matches!(error, SdkError::InvalidArgument(_)), "{error:?}");
+        assert!(
+            error.to_string().ends_with(&format!(": {refused}")),
+            "{model}: {error}"
+        );
+    }
+
+    for (model, thinking, sampling, inference) in [
+        (
+            CLAUDE_MODEL,
+            None,
+            json!({ "temperature": 0.0 }),
+            json!({ "temperature": 0.0 }),
+        ),
+        (
+            CLAUDE_MODEL,
+            None,
+            json!({ "top_p": 0.9 }),
+            json!({ "topP": 0.9 }),
+        ),
+        // The model uses 1.0 anyway, and it must not be sent while thinking is active.
+        (
+            CLAUDE_MODEL,
+            thinking,
+            json!({ "temperature": 1.0 }),
+            Value::Null,
+        ),
+        (
+            fixed_model,
+            None,
+            json!({ "top_p": 0.99 }),
+            json!({ "topP": 0.99 }),
+        ),
+        (
+            openai_model,
+            None,
+            json!({ "temperature": 0.2, "top_p": 0.9 }),
+            json!({ "temperature": 0.2, "topP": 0.9 }),
+        ),
+    ] {
+        let mut expected = inference;
+        let body = encode(model, thinking, sampling).unwrap().body;
+        let mut actual = body["inferenceConfig"].clone();
+        for config in [&mut expected, &mut actual] {
+            if let Some(map) = config.as_object_mut() {
+                map.remove("maxTokens");
+            }
+        }
+        if actual == json!({}) {
+            actual = Value::Null;
+        }
+        assert_eq!(actual, expected, "{model}");
+    }
+}
+
+#[test]
+fn interleaved_thinking_without_usable_tools_needs_max_tokens_above_the_budget() {
+    let config = BedrockConfig::new(
+        "us-east-1",
+        CLAUDE_MODEL,
+        ProviderAccountAffinity::new("acct-interleaved").unwrap(),
+        BedrockAuthMode::BearerToken {
+            secret_handle: SecretHandleId::new("interleaved-handle").unwrap(),
+        },
+    )
+    .with_max_tokens(1024)
+    .with_thinking(BedrockThinkingConfig::Enabled {
+        budget_tokens: 8_192,
+        interleaved: true,
+        display: None,
+    });
+    let text = ContentBlock::Text {
+        text: "hello".to_owned(),
+    };
+    let mut plan = build_plan(CLAUDE_MODEL, vec![user_message(1, 1, vec![text])]);
+    plan.tools.push(ToolDescriptor {
+        tool_id: "read_file".to_owned(),
+        description: "Read a file".to_owned(),
+        input_schema_json: json!({ "type": "object", "properties": {} }),
+        scheduling_class: SchedulingClass::Read,
+        conflict_footprint: None,
+        approval_severity: ApprovalSeverity::Low,
+        speculation_class: SpeculationClass::None,
+        mount_mode: MountMode::TopLevel,
+        required_capabilities: Vec::new(),
+    });
+
+    let options = EncodeOptions::new();
+    encode_converse_request_with_options(&config, &plan, &options).unwrap();
+
+    let without_tools = config.with_tool_choice(BedrockToolChoice::None);
+    let error = encode_converse_request_with_options(&without_tools, &plan, &options).unwrap_err();
+    assert!(matches!(error, BedrockError::InvalidConfig(_)), "{error:?}");
 }
 
 #[tokio::test]

@@ -50,9 +50,10 @@ mod media;
 mod request_options;
 mod tool_results;
 
-use media::{ActiveImageResolver, encode_image_ref_block};
+use media::{ActiveImageResolver, ImageSlotKey, ResolvedImages};
 pub use media::{
-    BEDROCK_MAX_INLINE_IMAGE_BYTES, EncodedImageBlock, ImageBlobResolver, ImageDetail,
+    BEDROCK_MAX_INLINE_IMAGE_BYTES, BEDROCK_MAX_REQUEST_IMAGE_BASE64_BYTES,
+    BEDROCK_MAX_REQUEST_IMAGES, EncodedImageBlock, ImageBlobResolver, ImageDetail,
     ImageEncodeError, ImagePayloadLookup, ImagePayloadResolver, InMemoryImageBlobResolver,
     InMemoryImagePayloadResolver, MAX_INLINE_IMAGE_BYTES, bedrock_image_format,
 };
@@ -413,7 +414,8 @@ pub fn encode_converse_request_with_options(
     if let Some(req_opts) = opts.request_options {
         req_opts.validate()?;
     }
-    let active_image_resolver = opts.active_image_resolver();
+    let mut resolved_images =
+        ResolvedImages::resolve(&plan.messages, opts.active_image_resolver())?;
     let model = effective_model(config, plan).to_owned();
     let model_caps = BedrockModelCapabilities::for_model(&model);
     let endpoint_url = config.endpoint_url_for_model(&model)?;
@@ -502,7 +504,7 @@ pub fn encode_converse_request_with_options(
             }
             MessageRole::User => {
                 let mut content = Vec::new();
-                for block in &msg.content {
+                for (block_idx, block) in msg.content.iter().enumerate() {
                     match block {
                         ContentBlock::Text { text } if !text.trim().is_empty() => {
                             content.push(json!({ "text": text }));
@@ -511,9 +513,12 @@ pub fn encode_converse_request_with_options(
                             blob_ref,
                             media_type,
                         } => {
-                            if let Some(img) =
-                                encode_image_ref_block(blob_ref, media_type, active_image_resolver)?
-                            {
+                            let image = resolved_images.take(ImageSlotKey {
+                                message: idx,
+                                block: block_idx,
+                                tool_result_part: None,
+                            });
+                            if let Some(img) = image {
                                 content.push(img);
                             } else {
                                 content.push(json!({
@@ -678,9 +683,10 @@ pub fn encode_converse_request_with_options(
                 let mut tool_results: Vec<(String, Value)> = Vec::new();
                 let mut hoisted_images: Vec<Value> = Vec::new();
                 collect_tool_results_from_msg(
+                    idx,
                     msg,
                     &call_id_by_logical,
-                    active_image_resolver,
+                    &mut resolved_images,
                     config.requires_tool_result_image_hoisting,
                     &mut tool_results,
                     &mut hoisted_images,
@@ -693,9 +699,10 @@ pub fn encode_converse_request_with_options(
                 {
                     covered_entries.push(tool_msg.entry_id);
                     collect_tool_results_from_msg(
+                        next,
                         tool_msg,
                         &call_id_by_logical,
-                        active_image_resolver,
+                        &mut resolved_images,
                         config.requires_tool_result_image_hoisting,
                         &mut tool_results,
                         &mut hoisted_images,
@@ -819,7 +826,7 @@ pub fn encode_converse_request_with_options(
         config,
         &model_caps,
         effective_thinking.as_ref(),
-        !plan.tools.is_empty(),
+        !tools_disabled_for_turn,
         opts.request_options,
     )? {
         root.insert("inferenceConfig".to_owned(), inference);
