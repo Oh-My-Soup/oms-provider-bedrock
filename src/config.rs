@@ -52,6 +52,9 @@ pub const DEFAULT_RETRY_BASE_DELAY_MS: u64 = 250;
 /// Anthropic beta token for interleaved extended thinking on Bedrock.
 pub const BEDROCK_INTERLEAVED_THINKING_BETA: &str = "interleaved-thinking-2025-05-14";
 
+/// Anthropic beta token required whenever `thinking.block_binding` is sent on Bedrock.
+pub const BEDROCK_THINKING_BINDING_CONTROLS_BETA: &str = "thinking-binding-controls-2026-08-01";
+
 /// Placeholder tool name injected ONLY when history contains `toolUse`/`toolResult`
 /// blocks and the current turn has zero active tools (or `toolChoice == None`).
 pub const BEDROCK_NO_TOOLS_SENTINEL: &str = "__no_tools__";
@@ -377,7 +380,9 @@ impl BedrockAdaptiveEffort {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum BedrockThinkingConfig {
-    /// Explicitly disable Anthropic thinking (`{"thinking":{"type":"disabled"},"output_config":{"effort":"low"}}`).
+    /// Disable Anthropic thinking (`{"thinking":{"type":"disabled"}}`, plus
+    /// `"output_config":{"effort":"low"}` when supported; on models that reject `"disabled"`,
+    /// emits only `{"output_config":{"effort":"low"}}`).
     Disabled,
     /// Fixed-budget Anthropic extended thinking (`{"thinking":{"type":"enabled","budget_tokens":N}}`),
     /// optionally enabling the `interleaved-thinking-2025-05-14` beta header.

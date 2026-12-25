@@ -32,13 +32,14 @@ use oms_contracts::{
     SessionId, ToolCallSpec, ToolOutcome, ToolOutput, ToolResultBlock, TurnId,
 };
 use oms_provider_bedrock::{
-    AwsBrokerSecretEntry, AwsCredentials, BEDROCK_MAX_INLINE_IMAGE_BYTES, BedrockAdaptiveEffort,
+    AwsBrokerSecretEntry, AwsCredentials, BEDROCK_INTERLEAVED_THINKING_BETA,
+    BEDROCK_MAX_INLINE_IMAGE_BYTES, BEDROCK_THINKING_BINDING_CONTROLS_BETA, BedrockAdaptiveEffort,
     BedrockAuthMode, BedrockConfig, BedrockConverseProvider, BedrockError,
-    BedrockModelCapabilities, BedrockPromptCacheTtl, BedrockReasoningApiKind,
-    BedrockSamplingCapabilities, BedrockThinkingConfig, EncodeOptions, FixedClock,
-    ImageEncodeError, ImagePayloadLookup, ImagePayloadResolver, InMemoryImagePayloadResolver,
-    RetryPolicy, ScopedAwsCredentialBroker, bedrock_image_format, bedrock_service_tier_wire,
-    encode_converse_request_with_options, encode_eventstream_exception,
+    BedrockModelCapabilities, BedrockPrefixMismatchBehavior, BedrockPromptCacheTtl,
+    BedrockReasoningApiKind, BedrockSamplingCapabilities, BedrockThinkingConfig, EncodeOptions,
+    FixedClock, ImageEncodeError, ImagePayloadLookup, ImagePayloadResolver,
+    InMemoryImagePayloadResolver, RetryPolicy, ScopedAwsCredentialBroker, bedrock_image_format,
+    bedrock_service_tier_wire, encode_converse_request_with_options, encode_eventstream_exception,
     encode_eventstream_json_event, is_retryable_status, resolve_bedrock_converse_endpoint,
 };
 use oms_sdk::{Provider, SdkError};
@@ -1547,6 +1548,7 @@ fn capability_aware_options_omit_unsupported_sampling_cache_and_service_tiers_an
         ("deepseek.r1-v1:0", false, false),
         ("mistral.mistral-large-3-675b-instruct", true, true),
         ("qwen.qwen3-32b-v1:0", true, true),
+        ("qwen.qwen3-coder-next", false, false),
         ("meta.llama3-3-70b-instruct-v1:0", false, false),
         ("custom.unknown-model-v1:0", false, false),
     ] {
@@ -1703,10 +1705,36 @@ async fn malformed_tool_call_response_still_delivers_request_acknowledged_and_us
         .unwrap(),
     );
 
+    let mut bad_redacted_wire = Vec::new();
+    bad_redacted_wire.extend(
+        encode_eventstream_json_event("messageStart", &json!({ "role": "assistant" })).unwrap(),
+    );
+    bad_redacted_wire.extend(
+        encode_eventstream_json_event(
+            "contentBlockDelta",
+            &json!({
+                "contentBlockIndex": 0,
+                "delta": { "reasoningContent": { "redactedContent": "%%%not-valid-base64%%%" } }
+            }),
+        )
+        .unwrap(),
+    );
+    bad_redacted_wire.extend(
+        encode_eventstream_json_event("messageStop", &json!({ "stopReason": "end_turn" })).unwrap(),
+    );
+    bad_redacted_wire.extend(
+        encode_eventstream_json_event(
+            "metadata",
+            &json!({ "usage": { "inputTokens": 15, "outputTokens": 4 } }),
+        )
+        .unwrap(),
+    );
+
     let server = tokio::spawn(async move {
         for (req_id, payload) in [
             ("req-dup-tool", dup_tool_wire),
             ("req-bad-json", bad_json_wire),
+            ("req-bad-redacted", bad_redacted_wire),
         ] {
             let (mut socket, _) = listener.accept().await.unwrap();
             let _ = read_http_request(&mut socket).await;
@@ -1768,7 +1796,10 @@ async fn malformed_tool_call_response_still_delivers_request_acknowledged_and_us
 
     // Case 2: Malformed JSON tool arguments fails AFTER delivering RequestAcknowledged and UsageUpdate.
     let (tx_bad, rx_bad) = mpsc::channel(16);
-    let err_bad = provider.stream_turn_typed(plan, tx_bad).await.unwrap_err();
+    let err_bad = provider
+        .stream_turn_typed(plan.clone(), tx_bad)
+        .await
+        .unwrap_err();
     let events_bad = drain_events(rx_bad).await;
     assert!(matches!(err_bad, BedrockError::MalformedResponse(_)));
     assert!(events_bad.iter().any(|event| matches!(
@@ -1783,6 +1814,29 @@ async fn malformed_tool_call_response_still_delivers_request_acknowledged_and_us
         event,
         ProviderEvent::ToolCallProposed(_) | ProviderEvent::Completed(_)
     )));
+
+    // Case 3: Malformed redacted reasoning base64 also flushes RequestAcknowledged and UsageUpdate.
+    let (tx_redacted, rx_redacted) = mpsc::channel(16);
+    let err_redacted = provider
+        .stream_turn_typed(plan, tx_redacted)
+        .await
+        .unwrap_err();
+    let events_redacted = drain_events(rx_redacted).await;
+    assert!(matches!(err_redacted, BedrockError::MalformedResponse(_)));
+    assert!(events_redacted.iter().any(|event| matches!(
+        event,
+        ProviderEvent::RequestAcknowledged { response_id: Some(id), .. }
+            if id == "req-bad-redacted"
+    )));
+    assert!(events_redacted.iter().any(|event| matches!(
+        event,
+        ProviderEvent::UsageUpdate(usage) if usage.input_tokens == 15 && usage.output_tokens == 4
+    )));
+    assert!(
+        !events_redacted
+            .iter()
+            .any(|event| matches!(event, ProviderEvent::Completed(_)))
+    );
 
     server.await.unwrap();
 }
@@ -2063,4 +2117,344 @@ async fn pre_delta_incomplete_stream_retries_consistently_with_is_retryable() {
             .count(),
         1
     );
+}
+
+#[test]
+fn block_binding_sends_binding_beta_and_preserves_interleaved_beta() {
+    let plan_messages = vec![user_message(
+        1,
+        1,
+        vec![ContentBlock::Text {
+            text: "check anthropic_beta".to_owned(),
+        }],
+    )];
+
+    // 1. Models with `supports_prefix_binding` send `thinking-binding-controls-2026-08-01`
+    //    whenever `apply_model_capabilities` + adaptive thinking produces `thinking.block_binding`.
+    for model_id in [
+        "us.anthropic.claude-sonnet-4-6-v1:0",
+        "us.anthropic.claude-opus-4-7-v1:0",
+        "us.anthropic.claude-haiku-5-5-v1:0",
+        "us.anthropic.claude-mythos-5-2-v1:0",
+    ] {
+        let caps = BedrockModelCapabilities::for_model(model_id);
+        let cfg = BedrockConfig::new(
+            "us-east-1",
+            model_id,
+            ProviderAccountAffinity::new("acct-beta").unwrap(),
+            BedrockAuthMode::BearerToken {
+                secret_handle: SecretHandleId::new("beta-handle").unwrap(),
+            },
+        )
+        .apply_model_capabilities(&caps)
+        .with_thinking(caps.thinking_config_for_effort("high").unwrap());
+        let encoded = encode_converse_request_with_options(
+            &cfg,
+            &build_plan(model_id, plan_messages.clone()),
+            &EncodeOptions::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            encoded.body["additionalModelRequestFields"]["thinking"]["block_binding"]["prefix_mismatch_behavior"],
+            "drop_block",
+            "{model_id}"
+        );
+        assert_eq!(
+            encoded.body["additionalModelRequestFields"]["anthropic_beta"],
+            json!([BEDROCK_THINKING_BINDING_CONTROLS_BETA]),
+            "{model_id}"
+        );
+    }
+
+    // 2. Fixed-budget thinking with BOTH interleaved thinking and block_binding preserves both betas.
+    let interleaved_cfg = BedrockConfig::new(
+        "us-east-1",
+        CLAUDE_MODEL,
+        ProviderAccountAffinity::new("acct-beta-both").unwrap(),
+        BedrockAuthMode::BearerToken {
+            secret_handle: SecretHandleId::new("beta-both-handle").unwrap(),
+        },
+    )
+    .with_thinking(BedrockThinkingConfig::Enabled {
+        budget_tokens: 4_096,
+        display: None,
+        interleaved: true,
+    })
+    .with_prefix_mismatch_behavior(BedrockPrefixMismatchBehavior::DropBlock);
+    let encoded_both = encode_converse_request_with_options(
+        &interleaved_cfg,
+        &build_plan(CLAUDE_MODEL, plan_messages.clone()),
+        &EncodeOptions::new(),
+    )
+    .unwrap();
+    assert_eq!(
+        encoded_both.body["additionalModelRequestFields"]["anthropic_beta"],
+        json!([
+            BEDROCK_INTERLEAVED_THINKING_BETA,
+            BEDROCK_THINKING_BINDING_CONTROLS_BETA
+        ])
+    );
+
+    // 3. Adaptive thinking without `block_binding` does not emit `anthropic_beta`.
+    let no_binding_cfg = BedrockConfig::new(
+        "us-east-1",
+        "us.anthropic.claude-opus-4-7-v1:0",
+        ProviderAccountAffinity::new("acct-no-beta").unwrap(),
+        BedrockAuthMode::BearerToken {
+            secret_handle: SecretHandleId::new("no-beta-handle").unwrap(),
+        },
+    )
+    .with_thinking(BedrockThinkingConfig::Adaptive {
+        effort: BedrockAdaptiveEffort::High,
+        display: None,
+    });
+    let encoded_none = encode_converse_request_with_options(
+        &no_binding_cfg,
+        &build_plan("us.anthropic.claude-opus-4-7-v1:0", plan_messages),
+        &EncodeOptions::new(),
+    )
+    .unwrap();
+    assert!(
+        encoded_none.body["additionalModelRequestFields"]
+            .get("anthropic_beta")
+            .is_none()
+    );
+}
+
+#[test]
+fn thinking_off_sends_disabled_only_for_supporting_claude_models_and_effort_low_for_newer_families()
+{
+    let plan_messages = vec![user_message(
+        1,
+        1,
+        vec![ContentBlock::Text {
+            text: "check effort off".to_owned(),
+        }],
+    )];
+
+    for model_id in [
+        "us.anthropic.claude-sonnet-4-6-v1:0",
+        "us.anthropic.claude-opus-4-7-v1:0",
+        "us.anthropic.claude-opus-4-8-20260501-v1:0",
+        "us.anthropic.claude-opus-5-20260601-v1:0",
+        "us.anthropic.claude-sonnet-5-v1:0",
+        "us.anthropic.claude-haiku-5-5-v1:0",
+    ] {
+        let caps = BedrockModelCapabilities::for_model(model_id);
+        assert!(caps.supports_thinking_disabled, "{model_id}");
+        let cfg = BedrockConfig::new(
+            "us-east-1",
+            model_id,
+            ProviderAccountAffinity::new("acct-off-ok").unwrap(),
+            BedrockAuthMode::BearerToken {
+                secret_handle: SecretHandleId::new("off-ok-handle").unwrap(),
+            },
+        )
+        .apply_model_capabilities(&caps)
+        .with_thinking(caps.thinking_config_for_effort("off").unwrap());
+        let encoded = encode_converse_request_with_options(
+            &cfg,
+            &build_plan(model_id, plan_messages.clone()),
+            &EncodeOptions::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            encoded.body["additionalModelRequestFields"],
+            json!({
+                "thinking": { "type": "disabled" },
+                "output_config": { "effort": "low" }
+            }),
+            "{model_id}"
+        );
+    }
+
+    for model_id in [
+        "us.anthropic.claude-opus-5-5-v1:0",
+        "us.anthropic.claude-opus-5-6-v1:0",
+        "us.anthropic.claude-sonnet-5-5-v1:0",
+        "us.anthropic.claude-sonnet-5-6-v1:0",
+        "us.anthropic.claude-fable-5-2-v1:0",
+        "us.anthropic.claude-mythos-5-2-v1:0",
+        "us.anthropic.claude-opus-6-v1:0",
+    ] {
+        let caps = BedrockModelCapabilities::for_model(model_id);
+        assert!(!caps.supports_thinking_disabled, "{model_id}");
+        let cfg = BedrockConfig::new(
+            "us-east-1",
+            model_id,
+            ProviderAccountAffinity::new("acct-off-low").unwrap(),
+            BedrockAuthMode::BearerToken {
+                secret_handle: SecretHandleId::new("off-low-handle").unwrap(),
+            },
+        )
+        .apply_model_capabilities(&caps)
+        .with_thinking(caps.thinking_config_for_effort("off").unwrap());
+        let opts = ModelRequestOptions::new()
+            .with_sampling(SamplingParams::new().with_temperature(1.0).unwrap())
+            .unwrap();
+        let encoded = encode_converse_request_with_options(
+            &cfg,
+            &build_plan(model_id, plan_messages.clone()),
+            &EncodeOptions::new().with_request_options(&opts),
+        )
+        .unwrap();
+        assert_eq!(
+            encoded.body["additionalModelRequestFields"],
+            json!({ "output_config": { "effort": "low" } }),
+            "{model_id}"
+        );
+        assert!(
+            encoded
+                .body
+                .get("inferenceConfig")
+                .and_then(|inf| inf.get("temperature"))
+                .is_none(),
+            "{model_id}: adaptive-always-on model must omit temperature even at effort=off"
+        );
+    }
+}
+
+#[tokio::test]
+async fn nova_in_stream_overflow_and_other_bedrock_overflow_messages_map_to_non_retryable_context_overflow()
+ {
+    const NOVA_OVERFLOW_MSG: &str = "Input Tokens Exceeded: Number of input tokens exceeds maximum length. Please update the input to try again.";
+
+    // 1. Live mock server verifying Nova's in-stream exception (both `modelStreamErrorException`
+    //    (424) and `validationException` (400)) never retries even with max_retries=2 and surfaces
+    //    `SdkError::ProviderRejected { context_overflow: true, retryable: false, .. }`.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&hits);
+
+    let nova_model_stream_err =
+        encode_eventstream_exception("modelStreamErrorException", NOVA_OVERFLOW_MSG).unwrap();
+    let nova_validation_err =
+        encode_eventstream_exception("validationException", NOVA_OVERFLOW_MSG).unwrap();
+
+    let server = tokio::spawn(async move {
+        for frame in [nova_model_stream_err, nova_validation_err] {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            hits_srv.fetch_add(1, Ordering::SeqCst);
+            let _ = read_http_request(&mut socket).await;
+            let reply = [
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.amazon.eventstream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    frame.len()
+                )
+                .into_bytes(),
+                frame,
+            ]
+            .concat();
+            socket.write_all(&reply).await.unwrap();
+            let _ = socket.shutdown().await;
+        }
+    });
+
+    let (broker, config) = bearer_broker_and_config(
+        &base_url,
+        "amazon.nova-pro-v1:0",
+        "bedrock-nova-overflow-bearer",
+        "secret-nova-overflow-tok",
+    );
+    let provider = BedrockConverseProvider::new_with_bearer(
+        config.with_max_retries(2).with_retry_base_delay_ms(5),
+        broker,
+    )
+    .unwrap();
+    let plan = build_plan(
+        "amazon.nova-pro-v1:0",
+        vec![user_message(
+            1,
+            1,
+            vec![ContentBlock::Text {
+                text: "very long conversation".to_owned(),
+            }],
+        )],
+    );
+
+    for expected_status in [424u16, 400u16] {
+        let (tx, _rx) = mpsc::channel(8);
+        match Provider::stream_turn(&provider, plan.clone(), tx)
+            .await
+            .unwrap_err()
+        {
+            SdkError::ProviderRejected {
+                status,
+                retryable,
+                context_overflow,
+                ..
+            } => {
+                assert_eq!(status, expected_status);
+                assert!(!retryable);
+                assert!(context_overflow);
+            }
+            other => panic!("expected ProviderRejected ({expected_status}), got {other:?}"),
+        }
+    }
+    server.await.unwrap();
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        2,
+        "in-stream context overflow must not be retried"
+    );
+
+    // 2. Cover all additional Bedrock family overflow texts + negative rate-limit checks.
+    for (status, code, msg) in [
+        (400u16, "ValidationException", NOVA_OVERFLOW_MSG),
+        (
+            400,
+            "ValidationException",
+            "prompt tokens (450236) exceed model maximum (262144)",
+        ),
+        (
+            400,
+            "ValidationException",
+            "Input tokens exceed the configured limit of 272000 tokens.",
+        ),
+        (400, "ValidationException", "Too many input tokens."),
+        (
+            400,
+            "ValidationException",
+            "prompt would exceed context limit for this model",
+        ),
+    ] {
+        let sdk_err: SdkError = BedrockError::HttpStatus {
+            status,
+            provider_code: Some(code.to_owned()),
+            body_excerpt: msg.to_owned(),
+            retryable: false,
+            retry_after: None,
+        }
+        .into();
+        assert!(
+            matches!(
+                sdk_err,
+                SdkError::ProviderRejected {
+                    context_overflow: true,
+                    retryable: false,
+                    ..
+                }
+            ),
+            "expected context_overflow=true for `{msg}`, got {sdk_err:?}"
+        );
+    }
+
+    let rate_limit_err: SdkError = BedrockError::HttpStatus {
+        status: 429,
+        provider_code: Some("ThrottlingException".to_owned()),
+        body_excerpt: "Too many input tokens per minute; rate limit exceeded.".to_owned(),
+        retryable: true,
+        retry_after: None,
+    }
+    .into();
+    assert!(matches!(
+        rate_limit_err,
+        SdkError::ProviderRejected {
+            status: 429,
+            retryable: true,
+            context_overflow: false,
+            ..
+        }
+    ));
 }

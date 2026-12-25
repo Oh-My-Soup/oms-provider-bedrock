@@ -467,11 +467,17 @@ impl BedrockConverseProvider {
                     &http_stream.headers,
                     self.clock.now_unix_ms(),
                 );
+                let context_overflow = crate::error::is_bedrock_context_overflow(
+                    http_stream.status,
+                    provider_code.as_deref(),
+                    &body_excerpt,
+                );
+                let retryable = http_outcome.is_retryable() && !context_overflow;
                 let err = BedrockError::HttpStatus {
                     status: http_stream.status,
                     provider_code,
                     body_excerpt,
-                    retryable: http_outcome.is_retryable(),
+                    retryable,
                     retry_after: http_outcome.retry_after(),
                 };
 
@@ -528,6 +534,9 @@ impl BedrockConverseProvider {
                 }
 
                 // 3. Classify transient HTTP failure for shared pre-delta retry executor.
+                if !retryable {
+                    return PreDeltaAttemptOutcome::FatalError(err);
+                }
                 return match http_outcome {
                     RetryableHttpOutcome::Retryable { retry_after, .. } => {
                         PreDeltaAttemptOutcome::RetryableError {

@@ -33,11 +33,13 @@ use serde_json::{Map, Value, json};
 
 use crate::{
     config::{
-        BEDROCK_INTERLEAVED_THINKING_BETA, BEDROCK_NO_TOOLS_SENTINEL, BedrockConfig,
-        BedrockPrefixMismatchBehavior, BedrockPromptCacheTtl, BedrockThinkingConfig,
-        BedrockToolChoice, PROVIDER_MODULE_ID, sanitize_request_metadata,
+        BEDROCK_INTERLEAVED_THINKING_BETA, BEDROCK_NO_TOOLS_SENTINEL,
+        BEDROCK_THINKING_BINDING_CONTROLS_BETA, BedrockConfig, BedrockPrefixMismatchBehavior,
+        BedrockPromptCacheTtl, BedrockThinkingConfig, BedrockToolChoice, PROVIDER_MODULE_ID,
+        sanitize_request_metadata,
     },
     error::BedrockError,
+    profiles::BedrockModelCapabilities,
     replay::{
         BedrockReasoningBlockKind, BedrockSignedReasoningPayload, ReplayPayloadStore,
         load_verified_payload,
@@ -56,9 +58,9 @@ pub use media::{
 };
 pub use request_options::bedrock_service_tier_wire;
 use request_options::{
-    apply_service_tier, apply_top_k_field, build_inference_config, resolve_cache_settings,
+    apply_service_tier, apply_top_k_field, build_inference_config, is_thinking_active,
+    resolve_cache_settings,
 };
-pub use tool_results::encode_tool_outcome;
 use tool_results::{collect_tool_results_from_msg, require_tool_use_id};
 
 /// Options controlling Bedrock Converse request encoding.
@@ -242,6 +244,7 @@ fn build_additional_model_request_fields(
     thinking: Option<&BedrockThinkingConfig>,
     prefix_mismatch: Option<BedrockPrefixMismatchBehavior>,
     supports_output_config_effort: bool,
+    model_caps: &BedrockModelCapabilities,
 ) -> (Option<Value>, bool) {
     let Some(thinking) = thinking else {
         return (None, false);
@@ -249,11 +252,17 @@ fn build_additional_model_request_fields(
     match thinking {
         BedrockThinkingConfig::Disabled => {
             let mut fields = Map::new();
-            fields.insert("thinking".to_owned(), json!({ "type": "disabled" }));
-            if supports_output_config_effort {
+            if model_caps.supports_thinking_disabled {
+                fields.insert("thinking".to_owned(), json!({ "type": "disabled" }));
+                if supports_output_config_effort {
+                    fields.insert("output_config".to_owned(), json!({ "effort": "low" }));
+                }
+            } else if supports_output_config_effort || model_caps.supports_output_config_effort {
+                // Models that reject `thinking.type = "disabled"` (Claude Opus/Sonnet 5.5+,
+                // Fable, Mythos) stay adaptive-on and accept only `output_config.effort`.
                 fields.insert("output_config".to_owned(), json!({ "effort": "low" }));
             }
-            (Some(Value::Object(fields)), false)
+            ((!fields.is_empty()).then_some(Value::Object(fields)), false)
         }
         BedrockThinkingConfig::Enabled {
             budget_tokens,
@@ -280,11 +289,15 @@ fn build_additional_model_request_fields(
             };
             let mut fields = Map::new();
             fields.insert("thinking".to_owned(), Value::Object(thinking_obj));
+            let mut betas = Vec::new();
             if *interleaved {
-                fields.insert(
-                    "anthropic_beta".to_owned(),
-                    json!([BEDROCK_INTERLEAVED_THINKING_BETA]),
-                );
+                betas.push(BEDROCK_INTERLEAVED_THINKING_BETA);
+            }
+            if prefix_binding {
+                betas.push(BEDROCK_THINKING_BINDING_CONTROLS_BETA);
+            }
+            if !betas.is_empty() {
+                fields.insert("anthropic_beta".to_owned(), json!(betas));
             }
             (Some(Value::Object(fields)), prefix_binding)
         }
@@ -306,13 +319,19 @@ fn build_additional_model_request_fields(
             } else {
                 false
             };
-            (
-                Some(json!({
-                    "thinking": Value::Object(thinking_obj),
-                    "output_config": { "effort": effort.as_str() }
-                })),
-                prefix_binding,
-            )
+            let mut fields = Map::new();
+            fields.insert("thinking".to_owned(), Value::Object(thinking_obj));
+            fields.insert(
+                "output_config".to_owned(),
+                json!({ "effort": effort.as_str() }),
+            );
+            if prefix_binding {
+                fields.insert(
+                    "anthropic_beta".to_owned(),
+                    json!([BEDROCK_THINKING_BINDING_CONTROLS_BETA]),
+                );
+            }
+            (Some(Value::Object(fields)), prefix_binding)
         }
         BedrockThinkingConfig::ReasoningEffort { effort, summary } => {
             let mut reasoning = Map::new();
@@ -396,7 +415,7 @@ pub fn encode_converse_request_with_options(
     }
     let active_image_resolver = opts.active_image_resolver();
     let model = effective_model(config, plan).to_owned();
-    let model_caps = crate::profiles::BedrockModelCapabilities::for_model(&model);
+    let model_caps = BedrockModelCapabilities::for_model(&model);
     let endpoint_url = config.endpoint_url_for_model(&model)?;
     let compat_key = config.compatibility_key_for_model(&model);
 
@@ -771,14 +790,7 @@ pub fn encode_converse_request_with_options(
             .as_ref()
             .is_some_and(BedrockToolChoice::is_forced)
         {
-            let thinking_active = matches!(
-                effective_thinking,
-                Some(
-                    BedrockThinkingConfig::Enabled { .. }
-                        | BedrockThinkingConfig::Adaptive { .. }
-                        | BedrockThinkingConfig::ReasoningEffort { .. }
-                )
-            );
+            let thinking_active = is_thinking_active(&model_caps, effective_thinking.as_ref());
             let prefix_binding_configured = config.prefix_mismatch_behavior.is_some();
             if !config.supports_forced_tool_choice || (thinking_active && prefix_binding_configured)
             {
@@ -848,6 +860,7 @@ pub fn encode_converse_request_with_options(
         effective_thinking.as_ref(),
         config.prefix_mismatch_behavior,
         config.supports_output_config_effort,
+        &model_caps,
     );
     apply_top_k_field(
         &model_caps,

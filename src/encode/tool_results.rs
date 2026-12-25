@@ -10,60 +10,6 @@ use serde_json::{Value, json};
 use super::media::{ActiveImageResolver, encode_image_ref_block};
 use crate::error::{BedrockError, MalformedCorrelationKind, scrub_error_label};
 
-/// Encode a canonical [`ToolOutcome`] into `(content_text, is_error)` enforcing the
-/// non-empty text invariant whenever `status == "error"`.
-pub fn encode_tool_outcome(outcome: &ToolOutcome) -> (String, bool) {
-    match outcome {
-        ToolOutcome::Completed { output } => {
-            let mut parts = Vec::new();
-            for block in &output.content_blocks {
-                match block {
-                    ContentBlock::Text { text } if !text.is_empty() => parts.push(text.clone()),
-                    ContentBlock::ImageRef {
-                        blob_ref,
-                        media_type,
-                    } => {
-                        parts.push(format!("[image: {media_type} ({blob_ref})]"));
-                    }
-                    ContentBlock::ArtifactRef {
-                        blob_ref,
-                        media_type,
-                        label,
-                    } => {
-                        let lbl = label.as_deref().unwrap_or("artifact");
-                        parts.push(format!("[{lbl}: {media_type} ({blob_ref})]"));
-                    }
-                    ContentBlock::Redacted { reason, .. } => {
-                        parts.push(format!("[redacted: {reason}]"));
-                    }
-                    _ => {}
-                }
-            }
-            finalize_completed_tool_text(&parts, false, output.is_error)
-        }
-        ToolOutcome::Failed {
-            error_code,
-            message,
-            retryable,
-        } => (format_failed_outcome(error_code, message, *retryable), true),
-        ToolOutcome::Denied {
-            reason,
-            hard_denial,
-        } => (format_denied_outcome(reason, *hard_denial), true),
-        ToolOutcome::Cancelled {
-            reason,
-            non_execution_proven,
-        } => (
-            format_cancelled_outcome(reason, *non_execution_proven),
-            true,
-        ),
-        ToolOutcome::OutcomeUnknown {
-            reason,
-            last_observed_state,
-        } => (format_unknown_outcome(reason, last_observed_state), true),
-    }
-}
-
 fn finalize_completed_tool_text(
     parts: &[String],
     has_images: bool,

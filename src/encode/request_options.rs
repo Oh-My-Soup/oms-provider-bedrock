@@ -8,7 +8,10 @@ use serde_json::{Map, Value, json};
 use crate::{
     config::{BedrockConfig, BedrockPromptCacheTtl, BedrockThinkingConfig},
     error::BedrockError,
-    profiles::{BedrockModelCapabilities, BedrockSamplingCapabilities, BedrockTopKWire},
+    profiles::{
+        BedrockModelCapabilities, BedrockReasoningApiKind, BedrockSamplingCapabilities,
+        BedrockTopKWire,
+    },
 };
 
 /// Map a canonical [`ServiceTier`] to the Amazon Bedrock Converse `serviceTier.type` wire token.
@@ -72,15 +75,22 @@ pub(super) fn resolve_cache_settings(
     }
 }
 
-pub(super) fn is_thinking_active(thinking: Option<&BedrockThinkingConfig>) -> bool {
-    matches!(
-        thinking,
+pub(super) fn is_thinking_active(
+    caps: &BedrockModelCapabilities,
+    thinking: Option<&BedrockThinkingConfig>,
+) -> bool {
+    match thinking {
         Some(
             BedrockThinkingConfig::Enabled { .. }
-                | BedrockThinkingConfig::Adaptive { .. }
-                | BedrockThinkingConfig::ReasoningEffort { .. }
-        )
-    )
+            | BedrockThinkingConfig::Adaptive { .. }
+            | BedrockThinkingConfig::ReasoningEffort { .. },
+        ) => true,
+        Some(BedrockThinkingConfig::Disabled) => {
+            caps.reasoning_api == BedrockReasoningApiKind::AnthropicAdaptive
+                && !caps.supports_thinking_disabled
+        }
+        None => false,
+    }
 }
 
 pub(super) fn build_inference_config(
@@ -122,7 +132,7 @@ pub(super) fn build_inference_config(
     let mut top_p = req_top_p.or(config.top_p);
     let stop_sequences: &[String] = sampling.map_or(&[], SamplingParams::stop_sequences);
 
-    let thinking_active = is_thinking_active(effective_thinking);
+    let thinking_active = is_thinking_active(caps, effective_thinking);
     match caps.sampling {
         BedrockSamplingCapabilities::Unrestricted { .. } => {}
         BedrockSamplingCapabilities::ClaudeStandard => {
@@ -210,7 +220,7 @@ pub(super) fn apply_top_k_field(
     let top_k_wire = match caps.sampling {
         BedrockSamplingCapabilities::Unrestricted { top_k } => top_k,
         BedrockSamplingCapabilities::ClaudeStandard => {
-            if is_thinking_active(effective_thinking) {
+            if is_thinking_active(caps, effective_thinking) {
                 BedrockTopKWire::None
             } else {
                 BedrockTopKWire::AnthropicTopK

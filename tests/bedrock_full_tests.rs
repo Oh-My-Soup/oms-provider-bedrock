@@ -37,9 +37,9 @@ use oms_contracts::{
 use oms_provider_bedrock::{
     AwsBrokerSecretEntry, AwsCredentialChain, AwsCredentialChainOptions, AwsCredentials,
     AwsHttpRequest, AwsHttpResponse, AwsHttpTransport, AwsSigningBroker, BEDROCK_NO_TOOLS_SENTINEL,
-    BedrockAdaptiveEffort, BedrockAuthMode, BedrockConfig, BedrockConverseProvider,
-    BedrockDiscoveryAuth, BedrockDiscoveryClient, BedrockError, BedrockGeoScope,
-    BedrockGuardrailConfig, BedrockGuardrailTrace, BedrockModelCapabilities,
+    BEDROCK_THINKING_BINDING_CONTROLS_BETA, BedrockAdaptiveEffort, BedrockAuthMode, BedrockConfig,
+    BedrockConverseProvider, BedrockDiscoveryAuth, BedrockDiscoveryClient, BedrockError,
+    BedrockGeoScope, BedrockGuardrailConfig, BedrockGuardrailTrace, BedrockModelCapabilities,
     BedrockPrefixMismatchBehavior, BedrockReasoningApiKind, BedrockReasoningBlockKind,
     BedrockReasoningBlockRecord, BedrockReasoningSummary, BedrockRegionResolveInput,
     BedrockSignedReasoningPayload, BedrockThinkingConfig, BedrockThinkingDisplay,
@@ -1281,6 +1281,10 @@ async fn test_encode_and_parse_full_converse_parity() {
     assert_eq!(
         encoded_pb.body["additionalModelRequestFields"]["thinking"]["block_binding"]["prefix_mismatch_behavior"],
         "drop_block"
+    );
+    assert_eq!(
+        encoded_pb.body["additionalModelRequestFields"]["anthropic_beta"],
+        json!([BEDROCK_THINKING_BINDING_CONTROLS_BETA])
     );
     assert_eq!(
         encoded_pb.body["additionalModelResponseFieldPaths"],

@@ -290,7 +290,7 @@ impl From<BedrockError> for SdkError {
 
 /// Detect Amazon Bedrock context-window overflow rejections without misclassifying throttling or
 /// rate-limit errors.
-fn is_bedrock_context_overflow(status: u16, code: Option<&str>, message: &str) -> bool {
+pub(crate) fn is_bedrock_context_overflow(status: u16, code: Option<&str>, message: &str) -> bool {
     if status == 429
         || code.is_some_and(|raw| {
             raw.eq_ignore_ascii_case("throttlingexception")
@@ -299,25 +299,38 @@ fn is_bedrock_context_overflow(status: u16, code: Option<&str>, message: &str) -
     {
         return false;
     }
-    if !matches!(status, 400 | 413)
-        && !code.is_some_and(|raw| raw.eq_ignore_ascii_case("validationexception"))
+    if !matches!(status, 400 | 413 | 424)
+        && !code.is_some_and(|raw| {
+            raw.eq_ignore_ascii_case("validationexception")
+                || raw.eq_ignore_ascii_case("modelstreamerrorexception")
+                || raw.eq_ignore_ascii_case("modelerrorexception")
+        })
     {
         return false;
     }
     let lower = message.to_ascii_lowercase();
     if lower.contains("per min")
-        || lower.contains("per minute")
+        || lower.contains("per-min")
+        || lower.contains("per sec")
+        || lower.contains("per-sec")
         || lower.contains("rate limit")
         || lower.contains("too many requests")
+        || lower.contains("throttl")
     {
         return false;
     }
     lower.contains("input is too long")
         || lower.contains("prompt is too long")
         || lower.contains("too many tokens")
+        || lower.contains("too many input tokens")
+        || lower.contains("input tokens exceeded")
+        || lower.contains("input tokens exceed")
+        || lower.contains("exceed model maximum")
+        || lower.contains("exceeds model maximum")
         || lower.contains("maximum context length")
         || lower.contains("exceeds the maximum number of tokens")
         || lower.contains("exceeds context")
+        || lower.contains("exceed context")
         || lower.contains("context length exceeded")
         || lower.contains("context_length_exceeded")
         || lower.contains("context window")

@@ -584,194 +584,30 @@ impl ConverseStreamState {
             ProviderFinishReason::ToolCalls | ProviderFinishReason::Stop
         );
 
-        let mut assistant_content: Vec<ContentBlock> = Vec::new();
-        let mut signed_reasoning_records: Vec<BedrockReasoningBlockRecord> = Vec::new();
-        let mut pending_tool_calls: Vec<(ToolCallSpec, String)> = Vec::new();
-        let mut seen_native_tool_ids: HashMap<String, LogicalCallId> = HashMap::new();
-        let mut suppressed_sentinel_tool = false;
-
         // Phase 1: Validate all blocks & enforce RFC-0001 B4 BEFORE emitting any ToolCallProposed!
-        // If Phase 1 rejects a malformed tool call, flush any pending UsageUpdate right before
-        // returning the error so billing usage still reaches the runtime while all valid turns
-        // leave usage delivery to the EventGate + shared classify_turn_completion (`CS-85`).
-        for (block_idx, block) in std::mem::take(&mut self.blocks) {
-            match block {
-                InProgressBlock::Text { text } => {
-                    if !text.is_empty() {
-                        assistant_content.push(ContentBlock::Text { text });
-                    }
+        // If Phase 1 rejects any block (invalid redacted base64, ID exhaustion, or malformed tool
+        // call), flush any pending UsageUpdate once before returning the error so billing usage
+        // still reaches the runtime while valid turns leave usage delivery to EventGate (`CS-85`).
+        let ValidatedTurnBlocks {
+            assistant_content,
+            signed_reasoning_records,
+            pending_tool_calls,
+            suppressed_sentinel_tool,
+        } = match validate_turn_blocks(
+            std::mem::take(&mut self.blocks),
+            options,
+            finish_reason,
+            allow_tool_proposals,
+            call_ids,
+        ) {
+            Ok(validated) => validated,
+            Err(err) => {
+                if let Some(usage) = self.pending_usage.take() {
+                    send_event(event_tx, ProviderEvent::UsageUpdate(usage)).await?;
                 }
-                InProgressBlock::Reasoning {
-                    text,
-                    signature,
-                    redacted_chunks,
-                } => {
-                    let has_redacted = !redacted_chunks.is_empty();
-                    if has_redacted {
-                        let joined_b64 = join_redacted_base64_chunks(&redacted_chunks)?;
-                        signed_reasoning_records.push(BedrockReasoningBlockRecord {
-                            block_index: block_idx,
-                            kind: BedrockReasoningBlockKind::Redacted {
-                                redacted_content: joined_b64.clone(),
-                            },
-                        });
-                        assistant_content.push(ContentBlock::Redacted {
-                            reason: "bedrock_redacted_reasoning".to_owned(),
-                            digest: Some(ContentDigest::sha256_of(joined_b64.as_bytes())),
-                        });
-                    }
-                    if !text.is_empty() || !signature.is_empty() {
-                        let sig_opt = if signature.is_empty() {
-                            None
-                        } else {
-                            if !has_redacted {
-                                signed_reasoning_records.push(BedrockReasoningBlockRecord {
-                                    block_index: block_idx,
-                                    kind: BedrockReasoningBlockKind::SignedText {
-                                        text: text.clone(),
-                                        signature: signature.clone(),
-                                    },
-                                });
-                            }
-                            Some(signature)
-                        };
-                        assistant_content.push(ContentBlock::Reasoning {
-                            text,
-                            signature: sig_opt,
-                        });
-                    }
-                }
-                InProgressBlock::ToolUse {
-                    tool_use_id,
-                    name,
-                    input_json_buf,
-                    stopped,
-                } => {
-                    // When the `__no_tools__` sentinel was injected on this turn, silently drop
-                    // any hallucinated `__no_tools__` toolUse without affecting real user tools.
-                    if options.sentinel_injected && name == BEDROCK_NO_TOOLS_SENTINEL {
-                        suppressed_sentinel_tool = true;
-                        continue;
-                    }
-
-                    // Truncated turn: discard incomplete/truncated tool calls cleanly so callers
-                    // receive truthful `Length` termination instead of malformed-JSON errors or
-                    // fabricated `{}` proposals.
-                    if !allow_tool_proposals {
-                        continue;
-                    }
-
-                    let logical_call_id = call_ids.allocate()?;
-
-                    if name.trim().is_empty() {
-                        if let Some(usage) = self.pending_usage.take() {
-                            send_event(event_tx, ProviderEvent::UsageUpdate(usage)).await?;
-                        }
-                        return Err(BedrockError::MalformedNativeCorrelation {
-                            kind: MalformedCorrelationKind::MissingToolName,
-                            logical_call_ids: vec![logical_call_id],
-                            native_call_id: if tool_use_id.trim().is_empty() {
-                                None
-                            } else {
-                                Some(tool_use_id)
-                            },
-                            detail: format!(
-                                "Bedrock toolUse at contentBlockIndex {block_idx} omitted tool name"
-                            ),
-                        });
-                    }
-
-                    // RFC-0001 B4: Reject empty/whitespace toolUseId fail-closed.
-                    if tool_use_id.trim().is_empty() {
-                        if let Some(usage) = self.pending_usage.take() {
-                            send_event(event_tx, ProviderEvent::UsageUpdate(usage)).await?;
-                        }
-                        return Err(BedrockError::MalformedNativeCorrelation {
-                            kind: MalformedCorrelationKind::MissingOrEmptyToolUseId,
-                            logical_call_ids: vec![logical_call_id],
-                            native_call_id: None,
-                            detail: format!(
-                                "Bedrock toolUse `{}` at contentBlockIndex {block_idx} has missing or empty toolUseId",
-                                scrub_error_label(&name)
-                            ),
-                        });
-                    }
-
-                    // RFC-0001 B4: Reject duplicate toolUseId within the batch fail-closed.
-                    if let Some(&first_logical_id) = seen_native_tool_ids.get(&tool_use_id) {
-                        if let Some(usage) = self.pending_usage.take() {
-                            send_event(event_tx, ProviderEvent::UsageUpdate(usage)).await?;
-                        }
-                        return Err(BedrockError::MalformedNativeCorrelation {
-                            kind: MalformedCorrelationKind::DuplicateToolUseId,
-                            logical_call_ids: vec![first_logical_id, logical_call_id],
-                            native_call_id: Some(tool_use_id.clone()),
-                            detail: format!(
-                                "Bedrock toolUse batch contained duplicate toolUseId `{}`",
-                                scrub_error_label(&tool_use_id)
-                            ),
-                        });
-                    }
-                    seen_native_tool_ids.insert(tool_use_id.clone(), logical_call_id);
-
-                    let provider_call_id = match ProviderCallId::new(tool_use_id) {
-                        Ok(id) => id,
-                        Err(err) => {
-                            if let Some(usage) = self.pending_usage.take() {
-                                send_event(event_tx, ProviderEvent::UsageUpdate(usage)).await?;
-                            }
-                            return Err(BedrockError::from(err));
-                        }
-                    };
-                    let (arguments_json, raw_args) = if input_json_buf.trim().is_empty() {
-                        if !stopped && finish_reason != ProviderFinishReason::ToolCalls {
-                            if let Some(usage) = self.pending_usage.take() {
-                                send_event(event_tx, ProviderEvent::UsageUpdate(usage)).await?;
-                            }
-                            return Err(BedrockError::MalformedResponse(format!(
-                                "toolUse `{}` at contentBlockIndex {block_idx} did not complete before messageStop",
-                                scrub_error_label(&name)
-                            )));
-                        }
-                        (Value::Object(serde_json::Map::new()), "{}".to_owned())
-                    } else {
-                        let parsed: Value = match serde_json::from_str(&input_json_buf) {
-                            Ok(val) => val,
-                            Err(error) => {
-                                if let Some(usage) = self.pending_usage.take() {
-                                    send_event(event_tx, ProviderEvent::UsageUpdate(usage)).await?;
-                                }
-                                return Err(BedrockError::MalformedResponse(format!(
-                                    "invalid JSON toolUse.input for `{}`: {error}",
-                                    scrub_error_label(&name)
-                                )));
-                            }
-                        };
-                        if !parsed.is_object() {
-                            if let Some(usage) = self.pending_usage.take() {
-                                send_event(event_tx, ProviderEvent::UsageUpdate(usage)).await?;
-                            }
-                            return Err(BedrockError::MalformedResponse(format!(
-                                "toolUse.input for `{}` must decode to a JSON object",
-                                scrub_error_label(&name)
-                            )));
-                        }
-                        (parsed, input_json_buf)
-                    };
-
-                    let spec = ToolCallSpec {
-                        logical_call_id,
-                        provider_call_id: Some(provider_call_id),
-                        provider_item_id: None,
-                        execution_owner: ExecutionOwner::Host,
-                        tool_name: name,
-                        arguments_json,
-                    };
-                    assistant_content.push(ContentBlock::ToolCall(spec.clone()));
-                    pending_tool_calls.push((spec, raw_args));
-                }
+                return Err(err);
             }
-        }
+        };
 
         let effective_finish = if suppressed_sentinel_tool
             && pending_tool_calls.is_empty()
@@ -885,4 +721,182 @@ impl ConverseStreamState {
             emitted_any_delta: gate.emitted_any_delta(),
         })
     }
+}
+
+struct ValidatedTurnBlocks {
+    assistant_content: Vec<ContentBlock>,
+    signed_reasoning_records: Vec<BedrockReasoningBlockRecord>,
+    pending_tool_calls: Vec<(ToolCallSpec, String)>,
+    suppressed_sentinel_tool: bool,
+}
+
+fn validate_turn_blocks(
+    blocks: BTreeMap<usize, InProgressBlock>,
+    options: &ParseOptions,
+    finish_reason: ProviderFinishReason,
+    allow_tool_proposals: bool,
+    call_ids: &LogicalCallIdAllocator,
+) -> Result<ValidatedTurnBlocks, BedrockError> {
+    let mut assistant_content: Vec<ContentBlock> = Vec::new();
+    let mut signed_reasoning_records: Vec<BedrockReasoningBlockRecord> = Vec::new();
+    let mut pending_tool_calls: Vec<(ToolCallSpec, String)> = Vec::new();
+    let mut seen_native_tool_ids: HashMap<String, LogicalCallId> = HashMap::new();
+    let mut suppressed_sentinel_tool = false;
+
+    for (block_idx, block) in blocks {
+        match block {
+            InProgressBlock::Text { text } => {
+                if !text.is_empty() {
+                    assistant_content.push(ContentBlock::Text { text });
+                }
+            }
+            InProgressBlock::Reasoning {
+                text,
+                signature,
+                redacted_chunks,
+            } => {
+                let has_redacted = !redacted_chunks.is_empty();
+                if has_redacted {
+                    let joined_b64 = join_redacted_base64_chunks(&redacted_chunks)?;
+                    signed_reasoning_records.push(BedrockReasoningBlockRecord {
+                        block_index: block_idx,
+                        kind: BedrockReasoningBlockKind::Redacted {
+                            redacted_content: joined_b64.clone(),
+                        },
+                    });
+                    assistant_content.push(ContentBlock::Redacted {
+                        reason: "bedrock_redacted_reasoning".to_owned(),
+                        digest: Some(ContentDigest::sha256_of(joined_b64.as_bytes())),
+                    });
+                }
+                if !text.is_empty() || !signature.is_empty() {
+                    let sig_opt = if signature.is_empty() {
+                        None
+                    } else {
+                        if !has_redacted {
+                            signed_reasoning_records.push(BedrockReasoningBlockRecord {
+                                block_index: block_idx,
+                                kind: BedrockReasoningBlockKind::SignedText {
+                                    text: text.clone(),
+                                    signature: signature.clone(),
+                                },
+                            });
+                        }
+                        Some(signature)
+                    };
+                    assistant_content.push(ContentBlock::Reasoning {
+                        text,
+                        signature: sig_opt,
+                    });
+                }
+            }
+            InProgressBlock::ToolUse {
+                tool_use_id,
+                name,
+                input_json_buf,
+                stopped,
+            } => {
+                // When the `__no_tools__` sentinel was injected on this turn, silently drop
+                // any hallucinated `__no_tools__` toolUse without affecting real user tools.
+                if options.sentinel_injected && name == BEDROCK_NO_TOOLS_SENTINEL {
+                    suppressed_sentinel_tool = true;
+                    continue;
+                }
+
+                // Truncated turn: discard incomplete/truncated tool calls cleanly so callers
+                // receive truthful `Length` termination instead of malformed-JSON errors or
+                // fabricated `{}` proposals.
+                if !allow_tool_proposals {
+                    continue;
+                }
+
+                let logical_call_id = call_ids.allocate()?;
+
+                if name.trim().is_empty() {
+                    return Err(BedrockError::MalformedNativeCorrelation {
+                        kind: MalformedCorrelationKind::MissingToolName,
+                        logical_call_ids: vec![logical_call_id],
+                        native_call_id: if tool_use_id.trim().is_empty() {
+                            None
+                        } else {
+                            Some(tool_use_id)
+                        },
+                        detail: format!(
+                            "Bedrock toolUse at contentBlockIndex {block_idx} omitted tool name"
+                        ),
+                    });
+                }
+
+                // RFC-0001 B4: Reject empty/whitespace toolUseId fail-closed.
+                if tool_use_id.trim().is_empty() {
+                    return Err(BedrockError::MalformedNativeCorrelation {
+                        kind: MalformedCorrelationKind::MissingOrEmptyToolUseId,
+                        logical_call_ids: vec![logical_call_id],
+                        native_call_id: None,
+                        detail: format!(
+                            "Bedrock toolUse `{}` at contentBlockIndex {block_idx} has missing or empty toolUseId",
+                            scrub_error_label(&name)
+                        ),
+                    });
+                }
+
+                // RFC-0001 B4: Reject duplicate toolUseId within the batch fail-closed.
+                if let Some(&first_logical_id) = seen_native_tool_ids.get(&tool_use_id) {
+                    return Err(BedrockError::MalformedNativeCorrelation {
+                        kind: MalformedCorrelationKind::DuplicateToolUseId,
+                        logical_call_ids: vec![first_logical_id, logical_call_id],
+                        native_call_id: Some(tool_use_id.clone()),
+                        detail: format!(
+                            "Bedrock toolUse batch contained duplicate toolUseId `{}`",
+                            scrub_error_label(&tool_use_id)
+                        ),
+                    });
+                }
+                seen_native_tool_ids.insert(tool_use_id.clone(), logical_call_id);
+
+                let provider_call_id = ProviderCallId::new(tool_use_id)?;
+                let (arguments_json, raw_args) = if input_json_buf.trim().is_empty() {
+                    if !stopped && finish_reason != ProviderFinishReason::ToolCalls {
+                        return Err(BedrockError::MalformedResponse(format!(
+                            "toolUse `{}` at contentBlockIndex {block_idx} did not complete before messageStop",
+                            scrub_error_label(&name)
+                        )));
+                    }
+                    (Value::Object(serde_json::Map::new()), "{}".to_owned())
+                } else {
+                    let parsed: Value = serde_json::from_str(&input_json_buf).map_err(|error| {
+                        BedrockError::MalformedResponse(format!(
+                            "invalid JSON toolUse.input for `{}`: {error}",
+                            scrub_error_label(&name)
+                        ))
+                    })?;
+                    if !parsed.is_object() {
+                        return Err(BedrockError::MalformedResponse(format!(
+                            "toolUse.input for `{}` must decode to a JSON object",
+                            scrub_error_label(&name)
+                        )));
+                    }
+                    (parsed, input_json_buf)
+                };
+
+                let spec = ToolCallSpec {
+                    logical_call_id,
+                    provider_call_id: Some(provider_call_id),
+                    provider_item_id: None,
+                    execution_owner: ExecutionOwner::Host,
+                    tool_name: name,
+                    arguments_json,
+                };
+                assistant_content.push(ContentBlock::ToolCall(spec.clone()));
+                pending_tool_calls.push((spec, raw_args));
+            }
+        }
+    }
+
+    Ok(ValidatedTurnBlocks {
+        assistant_content,
+        signed_reasoning_records,
+        pending_tool_calls,
+        suppressed_sentinel_tool,
+    })
 }

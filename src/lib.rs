@@ -46,10 +46,11 @@ pub mod sigv4;
 pub use config::{
     AtomicEpochProvider, BEDROCK_CONVERSE_API_FAMILY, BEDROCK_INTERLEAVED_THINKING_BETA,
     BEDROCK_NO_TOOLS_SENTINEL, BEDROCK_REQUEST_METADATA_MAX_ENTRIES,
-    BEDROCK_REQUEST_METADATA_MAX_LEN, BedrockAdaptiveEffort, BedrockAuthMode, BedrockConfig,
-    BedrockGuardrailConfig, BedrockGuardrailTrace, BedrockPrefixMismatchBehavior,
-    BedrockPromptCacheTtl, BedrockReasoningSummary, BedrockThinkingConfig, BedrockThinkingDisplay,
-    BedrockToolChoice, Clock, DEFAULT_BEDROCK_REGION, DEFAULT_COMPAT_CLASS, DEFAULT_ENCODING_REV,
+    BEDROCK_REQUEST_METADATA_MAX_LEN, BEDROCK_THINKING_BINDING_CONTROLS_BETA,
+    BedrockAdaptiveEffort, BedrockAuthMode, BedrockConfig, BedrockGuardrailConfig,
+    BedrockGuardrailTrace, BedrockPrefixMismatchBehavior, BedrockPromptCacheTtl,
+    BedrockReasoningSummary, BedrockThinkingConfig, BedrockThinkingDisplay, BedrockToolChoice,
+    Clock, DEFAULT_BEDROCK_REGION, DEFAULT_COMPAT_CLASS, DEFAULT_ENCODING_REV,
     DEFAULT_MAX_CACHE_CHECKPOINTS, DEFAULT_RETRY_BASE_DELAY_MS, DEFAULT_TIMEOUT_MS, EpochProvider,
     EpochSnapshot, FixedClock, LogicalCallIdAllocator, PROVIDER_MODULE_ID, PROVIDER_VERSION,
     RetryPolicy, StaticEpochProvider, SystemClock, is_bedrock_request_metadata_value,
@@ -73,8 +74,7 @@ pub use encode::{
     ImagePayloadResolver, InMemoryContributionResolver, InMemoryImageBlobResolver,
     InMemoryImagePayloadResolver, MAX_INLINE_IMAGE_BYTES, bedrock_image_format,
     bedrock_service_tier_wire, compute_projection_digest, effective_model, encode_converse_request,
-    encode_converse_request_with_options, encode_tool_outcome, encode_tool_spec,
-    strip_reasoning_content_from_body,
+    encode_converse_request_with_options, encode_tool_spec, strip_reasoning_content_from_body,
 };
 pub use error::{
     BedrockError, MalformedCorrelationKind, bedrock_stream_exception_status, is_retryable_status,

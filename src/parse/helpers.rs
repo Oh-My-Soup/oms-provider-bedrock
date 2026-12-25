@@ -7,8 +7,8 @@ use tokio::sync::mpsc;
 
 use super::UpstreamScrub;
 use crate::error::{
-    BedrockError, bedrock_stream_exception_status, is_retryable_status, scrub_error_label,
-    scrub_error_message,
+    BedrockError, bedrock_stream_exception_status, is_bedrock_context_overflow,
+    is_retryable_status, scrub_error_label, scrub_error_message,
 };
 
 pub(super) fn to_block_index(raw: u64) -> Result<usize, BedrockError> {
@@ -34,11 +34,15 @@ pub(super) fn stream_exception(
     scrub: UpstreamScrub<'_>,
 ) -> BedrockError {
     let status = bedrock_stream_exception_status(code);
+    let scrubbed_code = scrub_error_label(&scrub(code));
+    let scrubbed_message = scrub_error_message(&scrub(message));
+    let context_overflow =
+        is_bedrock_context_overflow(status, Some(scrubbed_code.as_str()), &scrubbed_message);
     BedrockError::StreamException {
-        code: scrub_error_label(&scrub(code)),
+        code: scrubbed_code,
         status,
-        message: scrub_error_message(&scrub(message)),
-        retryable: is_retryable_status(status),
+        message: scrubbed_message,
+        retryable: is_retryable_status(status) && !context_overflow,
     }
 }
 

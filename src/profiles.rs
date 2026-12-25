@@ -415,6 +415,11 @@ pub struct BedrockModelCapabilities {
     pub supports_interleaved_thinking_beta: bool,
     /// Whether Anthropic `output_config.effort` is supported (adaptive Claude 4.6/4.7/Fable 5 only).
     pub supports_output_config_effort: bool,
+    /// Whether the model accepts `"thinking": {"type": "disabled"}` (Claude 3.7–4.8, Opus/Sonnet 5,
+    /// Haiku 5.5). Models that reject `"disabled"` (Claude Opus/Sonnet 5.5+, Fable, Mythos) receive
+    /// only `"output_config": {"effort": "low"}` when thinking effort is `off`.
+    #[serde(default)]
+    pub supports_thinking_disabled: bool,
     /// Whether explicit `cachePoint` blocks are supported.
     pub supports_prompt_caching: bool,
     /// Whether extended `1h` TTL on `cachePoint` is supported.
@@ -444,6 +449,7 @@ impl Default for BedrockModelCapabilities {
             supports_prefix_binding: false,
             supports_interleaved_thinking_beta: false,
             supports_output_config_effort: false,
+            supports_thinking_disabled: false,
             supports_prompt_caching: false,
             supports_extended_cache_ttl_1h: false,
             max_cache_checkpoints: 0,
@@ -485,6 +491,7 @@ impl BedrockModelCapabilities {
                     supports_prefix_binding: true,
                     supports_interleaved_thinking_beta: false,
                     supports_output_config_effort: true,
+                    supports_thinking_disabled: true,
                     supports_prompt_caching: true,
                     supports_extended_cache_ttl_1h: true,
                     max_cache_checkpoints: 4,
@@ -503,6 +510,7 @@ impl BedrockModelCapabilities {
                     supports_prefix_binding: false,
                     supports_interleaved_thinking_beta: true,
                     supports_output_config_effort: false,
+                    supports_thinking_disabled: true,
                     supports_prompt_caching: true,
                     supports_extended_cache_ttl_1h: true,
                     max_cache_checkpoints: 4,
@@ -523,6 +531,7 @@ impl BedrockModelCapabilities {
                     supports_prefix_binding: false,
                     supports_interleaved_thinking_beta: false,
                     supports_output_config_effort: false,
+                    supports_thinking_disabled: true,
                     supports_prompt_caching: true,
                     supports_extended_cache_ttl_1h: false,
                     max_cache_checkpoints: 4,
@@ -541,6 +550,7 @@ impl BedrockModelCapabilities {
                     supports_prefix_binding: false,
                     supports_interleaved_thinking_beta: false,
                     supports_output_config_effort: false,
+                    supports_thinking_disabled: false,
                     supports_prompt_caching: true,
                     supports_extended_cache_ttl_1h: false,
                     max_cache_checkpoints: 4,
@@ -559,6 +569,7 @@ impl BedrockModelCapabilities {
                     supports_prefix_binding: false,
                     supports_interleaved_thinking_beta: false,
                     supports_output_config_effort: false,
+                    supports_thinking_disabled: false,
                     supports_prompt_caching: false,
                     supports_extended_cache_ttl_1h: false,
                     max_cache_checkpoints: 0,
@@ -576,6 +587,7 @@ impl BedrockModelCapabilities {
                 supports_prefix_binding: true,
                 supports_interleaved_thinking_beta: false,
                 supports_output_config_effort: true,
+                supports_thinking_disabled: is_newer_claude_supporting_disabled_thinking(&key),
                 supports_prompt_caching: true,
                 supports_extended_cache_ttl_1h: true,
                 max_cache_checkpoints: 4,
@@ -599,6 +611,7 @@ impl BedrockModelCapabilities {
                 supports_prefix_binding: false,
                 supports_interleaved_thinking_beta: false,
                 supports_output_config_effort: false,
+                supports_thinking_disabled: false,
                 supports_prompt_caching: false,
                 supports_extended_cache_ttl_1h: false,
                 max_cache_checkpoints: 0,
@@ -622,6 +635,7 @@ impl BedrockModelCapabilities {
                 supports_prefix_binding: false,
                 supports_interleaved_thinking_beta: false,
                 supports_output_config_effort: false,
+                supports_thinking_disabled: false,
                 supports_prompt_caching: true,
                 supports_extended_cache_ttl_1h: false,
                 max_cache_checkpoints: 2,
@@ -653,6 +667,7 @@ impl BedrockModelCapabilities {
                 supports_prefix_binding: false,
                 supports_interleaved_thinking_beta: false,
                 supports_output_config_effort: false,
+                supports_thinking_disabled: false,
                 supports_prompt_caching: true,
                 supports_extended_cache_ttl_1h: false,
                 max_cache_checkpoints: 2,
@@ -679,6 +694,7 @@ impl BedrockModelCapabilities {
                 supports_prefix_binding: false,
                 supports_interleaved_thinking_beta: false,
                 supports_output_config_effort: false,
+                supports_thinking_disabled: false,
                 supports_prompt_caching: false,
                 supports_extended_cache_ttl_1h: false,
                 max_cache_checkpoints: 0,
@@ -693,11 +709,11 @@ impl BedrockModelCapabilities {
             };
         }
 
-        // Qwen3 / Mistral Large 3 support Priority & Flex per AWS Bedrock model cards;
-        // unknown and other Converse models omit service tiers by default.
+        // Qwen3 (except `qwen3-coder-next`) and Mistral Large 3 support Priority & Flex per AWS
+        // Bedrock model cards; unknown and other Converse models omit service tiers by default.
         let is_mistral_large_3 =
             key.contains("mistral") && (key.contains("large-3") || key.contains("large3"));
-        let is_qwen3 = key.contains("qwen3");
+        let is_qwen3 = key.contains("qwen3") && !key.contains("qwen3-coder-next");
         let supports_both_tiers = is_mistral_large_3 || is_qwen3;
 
         Self {
@@ -707,6 +723,7 @@ impl BedrockModelCapabilities {
             supports_prefix_binding: false,
             supports_interleaved_thinking_beta: false,
             supports_output_config_effort: false,
+            supports_thinking_disabled: false,
             supports_prompt_caching: false,
             supports_extended_cache_ttl_1h: false,
             max_cache_checkpoints: 0,
@@ -849,4 +866,37 @@ fn is_legacy_claude_pre_3_5(key: &str) -> bool {
             && !key.contains("3.5")
             && !key.contains("3-7")
             && !key.contains("3.7"))
+}
+
+/// Returns `true` for adaptive Claude models newer than 4.6 that still accept
+/// `"thinking": {"type": "disabled"}` (Claude Opus 4.7, 4.8, 5; Sonnet 5; Haiku 5.5).
+/// Claude Opus/Sonnet 5.5+, Fable, Mythos, and future models reject `"disabled"` with HTTP 400.
+fn is_newer_claude_supporting_disabled_thinking(key: &str) -> bool {
+    if key.contains("opus-4-7")
+        || key.contains("opus-4.7")
+        || key.contains("opus-4-8")
+        || key.contains("opus-4.8")
+        || key.contains("opus-5-0")
+        || key.contains("opus-5.0")
+        || key.contains("sonnet-5-0")
+        || key.contains("sonnet-5.0")
+        || key.contains("haiku-5-5")
+        || key.contains("haiku-5.5")
+    {
+        return true;
+    }
+    for prefix in ["claude-opus-5", "claude-sonnet-5"] {
+        if let Some(pos) = key.find(prefix) {
+            let rest = key.get(pos + prefix.len()..).unwrap_or("");
+            let has_date_suffix = rest.starts_with('-')
+                && rest
+                    .get(1..9)
+                    .is_some_and(|digits| digits.bytes().all(|byte| byte.is_ascii_digit()));
+            if rest.is_empty() || rest.starts_with(':') || rest.starts_with("-v") || has_date_suffix
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
