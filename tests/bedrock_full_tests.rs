@@ -1701,6 +1701,7 @@ async fn test_upstream_error_text_is_scrubbed_and_bounded() {
                 body_excerpt: "key [REDACTED] token [REDACTED] other Bearer [REDACTED] end"
                     .to_owned(),
                 retryable: false,
+                retry_after: None,
             }
         );
     }

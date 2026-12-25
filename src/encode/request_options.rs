@@ -8,7 +8,7 @@ use serde_json::{Map, Value, json};
 use crate::{
     config::{BedrockConfig, BedrockPromptCacheTtl, BedrockThinkingConfig},
     error::BedrockError,
-    profiles::{BedrockModelCapabilities, BedrockTopKWire},
+    profiles::{BedrockModelCapabilities, BedrockSamplingCapabilities, BedrockTopKWire},
 };
 
 /// Map a canonical [`ServiceTier`] to the Amazon Bedrock Converse `serviceTier.type` wire token.
@@ -123,30 +123,38 @@ pub(super) fn build_inference_config(
     let stop_sequences: &[String] = sampling.map_or(&[], SamplingParams::stop_sequences);
 
     let thinking_active = is_thinking_active(effective_thinking);
-    if !caps.sampling.supports_temperature
-        || (thinking_active && !caps.sampling.allows_sampling_with_thinking)
-    {
-        temperature = None;
-    }
-    if !caps.sampling.supports_top_p
-        || (thinking_active && !caps.sampling.allows_sampling_with_thinking)
-    {
-        top_p = None;
-    }
-    if caps.sampling.fixed_sampling_only {
-        temperature = temperature.filter(|&temp| (temp - 1.0).abs() <= FLOAT_EPSILON);
-        top_p = top_p.filter(|&nucleus| (nucleus - 0.99).abs() <= FLOAT_EPSILON);
-    }
-    if !caps.sampling.allows_temperature_and_top_p_together
-        && temperature.is_some()
-        && top_p.is_some()
-    {
-        // Prefer the caller's explicit request_options parameter when only top_p was requested;
-        // otherwise keep temperature and omit top_p so Claude models do not reject the body.
-        if req_top_p.is_some() && req_temperature.is_none() {
-            temperature = None;
-        } else {
-            top_p = None;
+    match caps.sampling {
+        BedrockSamplingCapabilities::Unrestricted { .. } => {}
+        BedrockSamplingCapabilities::ClaudeStandard => {
+            if thinking_active {
+                temperature = None;
+                top_p = None;
+            }
+            if temperature.is_some() && top_p.is_some() {
+                // Prefer the caller's explicit request_options parameter when only top_p was
+                // requested; otherwise keep temperature so Claude does not reject the pair.
+                if req_top_p.is_some() && req_temperature.is_none() {
+                    temperature = None;
+                } else {
+                    top_p = None;
+                }
+            }
+        }
+        BedrockSamplingCapabilities::ClaudeFixed => {
+            if thinking_active {
+                temperature = None;
+                top_p = None;
+            } else {
+                temperature = temperature.filter(|&temp| (temp - 1.0).abs() <= FLOAT_EPSILON);
+                top_p = top_p.filter(|&nucleus| (nucleus - 0.99).abs() <= FLOAT_EPSILON);
+                if temperature.is_some() && top_p.is_some() {
+                    if req_top_p.is_some() && req_temperature.is_none() {
+                        temperature = None;
+                    } else {
+                        top_p = None;
+                    }
+                }
+            }
         }
     }
 
@@ -199,13 +207,19 @@ pub(super) fn apply_top_k_field(
     else {
         return;
     };
-    if caps.sampling.fixed_sampling_only
-        || (is_thinking_active(effective_thinking) && !caps.sampling.allows_sampling_with_thinking)
-    {
-        return;
-    }
+    let top_k_wire = match caps.sampling {
+        BedrockSamplingCapabilities::Unrestricted { top_k } => top_k,
+        BedrockSamplingCapabilities::ClaudeStandard => {
+            if is_thinking_active(effective_thinking) {
+                BedrockTopKWire::None
+            } else {
+                BedrockTopKWire::AnthropicTopK
+            }
+        }
+        BedrockSamplingCapabilities::ClaudeFixed => BedrockTopKWire::None,
+    };
 
-    match caps.sampling.top_k_wire {
+    match top_k_wire {
         BedrockTopKWire::None => {}
         BedrockTopKWire::AnthropicTopK => {
             let fields = additional_fields.get_or_insert_with(|| Value::Object(Map::new()));

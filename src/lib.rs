@@ -68,11 +68,11 @@ pub use discovery::{
     parse_foundation_models_json, parse_inference_profiles_json,
 };
 pub use encode::{
-    ContributionResolver, EncodeOptions, EncodedConverseRequest, EncodedImageBlock,
-    ImageBlobResolver, ImageDetail, ImageEncodeError, ImagePayloadLookup, ImagePayloadResolver,
-    InMemoryContributionResolver, InMemoryImageBlobResolver, InMemoryImagePayloadResolver,
-    MAX_INLINE_IMAGE_BYTES, bedrock_image_format, bedrock_service_tier_wire,
-    compute_projection_digest, effective_model, encode_converse_request,
+    BEDROCK_MAX_INLINE_IMAGE_BYTES, ContributionResolver, EncodeOptions, EncodedConverseRequest,
+    EncodedImageBlock, ImageBlobResolver, ImageDetail, ImageEncodeError, ImagePayloadLookup,
+    ImagePayloadResolver, InMemoryContributionResolver, InMemoryImageBlobResolver,
+    InMemoryImagePayloadResolver, MAX_INLINE_IMAGE_BYTES, bedrock_image_format,
+    bedrock_service_tier_wire, compute_projection_digest, effective_model, encode_converse_request,
     encode_converse_request_with_options, encode_tool_outcome, encode_tool_spec,
     strip_reasoning_content_from_body,
 };

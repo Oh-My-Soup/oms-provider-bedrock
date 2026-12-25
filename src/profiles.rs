@@ -361,36 +361,27 @@ pub enum BedrockTopKWire {
 }
 
 /// Sampling parameter constraints for a Bedrock foundation model family.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "public serialized capability record; each flag represents an independent sampling constraint"
-)]
-pub struct BedrockSamplingCapabilities {
-    /// Whether the model accepts `inferenceConfig.temperature`.
-    pub supports_temperature: bool,
-    /// Whether the model accepts `inferenceConfig.topP`.
-    pub supports_top_p: bool,
-    /// Whether `temperature` and `topP` may both be sent in the same request.
-    pub allows_temperature_and_top_p_together: bool,
-    /// Claude 4.7+ / Fable 5 / Claude 5 models that reject `top_k` and only accept fixed
-    /// `temperature == 1.0` or `top_p == 0.99` even without thinking.
-    pub fixed_sampling_only: bool,
-    /// Whether `temperature`, `topP`, and `top_k` may be sent while extended/adaptive thinking is active.
-    pub allows_sampling_with_thinking: bool,
-    /// Wire placement for `top_k` when supported.
-    pub top_k_wire: BedrockTopKWire,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum BedrockSamplingCapabilities {
+    /// Model accepts standard `temperature` and `topP` (including together) plus optional `top_k`.
+    Unrestricted {
+        /// Wire placement for `top_k` when supported.
+        #[serde(default)]
+        top_k: BedrockTopKWire,
+    },
+    /// Claude 3.x–4.6: `temperature` and `topP` are mutually exclusive, neither nor `top_k`
+    /// may be sent while thinking is active, and `top_k` maps to `additionalModelRequestFields.top_k`.
+    ClaudeStandard,
+    /// Claude 4.7+ / Mythos / Fable 5+: rejects `top_k`, omits sampling while thinking is active,
+    /// and only accepts fixed `temperature == 1.0` or `topP == 0.99` (mutually exclusive).
+    ClaudeFixed,
 }
 
 impl Default for BedrockSamplingCapabilities {
     fn default() -> Self {
-        Self {
-            supports_temperature: true,
-            supports_top_p: true,
-            allows_temperature_and_top_p_together: true,
-            fixed_sampling_only: false,
-            allows_sampling_with_thinking: true,
-            top_k_wire: BedrockTopKWire::None,
+        Self::Unrestricted {
+            top_k: BedrockTopKWire::None,
         }
     }
 }
@@ -479,62 +470,14 @@ impl BedrockModelCapabilities {
     pub fn for_model(model_id: &str) -> Self {
         let key = bedrock_foundation_key(model_id);
 
-        // Anthropic Claude & Fable families on Bedrock
+        // Anthropic Claude & Fable families on Bedrock.
+        // Older Claude generations (<= 4.6) are matched explicitly so newer/unlisted Claude models
+        // (4.7, 4.8, 5, 5.5, Mythos, Fable, etc.) default safely to adaptive thinking, prompt
+        // caching, and fixed-only sampling without sending rejected sampling parameters.
+        // Per AWS Bedrock model cards, no Claude model supports Priority or Flex service tiers.
         if key.contains("claude") || key.contains("fable") {
-            let is_claude_4_7_or_fable = key.contains("4-7")
-                || key.contains("4.7")
-                || key.contains("fable-5")
-                || key.contains("fable5")
-                || key.contains("opus-5")
-                || key.contains("sonnet-5");
-            let is_claude_4_6 = key.contains("4-6") || key.contains("4.6");
-            let is_claude_4_5 = key.contains("4-5") || key.contains("4.5");
-            let is_claude_4_0 = key.contains("claude-opus-4")
-                || key.contains("claude-sonnet-4")
-                || key.contains("claude-haiku-4");
-            let is_claude_3_7 = key.contains("3-7") || key.contains("3.7");
-            let is_claude_3_5 = key.contains("3-5") || key.contains("3.5");
-
-            let claude_sampling_standard = BedrockSamplingCapabilities {
-                supports_temperature: true,
-                supports_top_p: true,
-                allows_temperature_and_top_p_together: false,
-                fixed_sampling_only: false,
-                allows_sampling_with_thinking: false,
-                top_k_wire: BedrockTopKWire::AnthropicTopK,
-            };
-            let claude_sampling_fixed = BedrockSamplingCapabilities {
-                supports_temperature: true,
-                supports_top_p: true,
-                allows_temperature_and_top_p_together: false,
-                fixed_sampling_only: true,
-                allows_sampling_with_thinking: false,
-                top_k_wire: BedrockTopKWire::None,
-            };
-            let claude_service_tiers = BedrockServiceTierCapabilities {
-                supports_priority: true,
-                supports_flex: false,
-            };
-
-            if is_claude_4_7_or_fable {
-                return Self {
-                    reasoning_api: BedrockReasoningApiKind::AnthropicAdaptive,
-                    supports_thinking_display: true,
-                    default_thinking_display: Some(BedrockThinkingDisplay::Summarized),
-                    supports_prefix_binding: true,
-                    supports_interleaved_thinking_beta: false,
-                    supports_output_config_effort: true,
-                    supports_prompt_caching: true,
-                    supports_extended_cache_ttl_1h: true,
-                    max_cache_checkpoints: 4,
-                    supports_forced_tool_choice: false,
-                    requires_tool_result_image_hoisting: false,
-                    default_context_window: 200_000,
-                    sampling: claude_sampling_fixed,
-                    service_tiers: claude_service_tiers,
-                };
-            }
-            if is_claude_4_6 {
+            let no_service_tiers = BedrockServiceTierCapabilities::default();
+            if key.contains("4-6") || key.contains("4.6") {
                 return Self {
                     reasoning_api: BedrockReasoningApiKind::AnthropicAdaptive,
                     supports_thinking_display: false,
@@ -548,11 +491,11 @@ impl BedrockModelCapabilities {
                     supports_forced_tool_choice: true,
                     requires_tool_result_image_hoisting: false,
                     default_context_window: 200_000,
-                    sampling: claude_sampling_standard,
-                    service_tiers: claude_service_tiers,
+                    sampling: BedrockSamplingCapabilities::ClaudeStandard,
+                    service_tiers: no_service_tiers,
                 };
             }
-            if is_claude_4_5 || is_claude_4_0 {
+            if is_claude_4_0_to_4_5(&key) {
                 return Self {
                     reasoning_api: BedrockReasoningApiKind::AnthropicFixedBudget,
                     supports_thinking_display: false,
@@ -566,11 +509,11 @@ impl BedrockModelCapabilities {
                     supports_forced_tool_choice: true,
                     requires_tool_result_image_hoisting: false,
                     default_context_window: 200_000,
-                    sampling: claude_sampling_standard,
-                    service_tiers: claude_service_tiers,
+                    sampling: BedrockSamplingCapabilities::ClaudeStandard,
+                    service_tiers: no_service_tiers,
                 };
             }
-            if is_claude_3_7 {
+            if key.contains("3-7") || key.contains("3.7") {
                 // Claude 3.7 supports fixed-budget extended thinking, but does NOT support
                 // the Claude 4 interleaved-thinking beta or adaptive `output_config.effort`.
                 return Self {
@@ -586,38 +529,69 @@ impl BedrockModelCapabilities {
                     supports_forced_tool_choice: true,
                     requires_tool_result_image_hoisting: false,
                     default_context_window: 200_000,
-                    sampling: claude_sampling_standard,
-                    service_tiers: claude_service_tiers,
+                    sampling: BedrockSamplingCapabilities::ClaudeStandard,
+                    service_tiers: no_service_tiers,
+                };
+            }
+            if key.contains("3-5") || key.contains("3.5") {
+                return Self {
+                    reasoning_api: BedrockReasoningApiKind::None,
+                    supports_thinking_display: false,
+                    default_thinking_display: None,
+                    supports_prefix_binding: false,
+                    supports_interleaved_thinking_beta: false,
+                    supports_output_config_effort: false,
+                    supports_prompt_caching: true,
+                    supports_extended_cache_ttl_1h: false,
+                    max_cache_checkpoints: 4,
+                    supports_forced_tool_choice: true,
+                    requires_tool_result_image_hoisting: false,
+                    default_context_window: 200_000,
+                    sampling: BedrockSamplingCapabilities::ClaudeStandard,
+                    service_tiers: no_service_tiers,
+                };
+            }
+            if is_legacy_claude_pre_3_5(&key) {
+                return Self {
+                    reasoning_api: BedrockReasoningApiKind::None,
+                    supports_thinking_display: false,
+                    default_thinking_display: None,
+                    supports_prefix_binding: false,
+                    supports_interleaved_thinking_beta: false,
+                    supports_output_config_effort: false,
+                    supports_prompt_caching: false,
+                    supports_extended_cache_ttl_1h: false,
+                    max_cache_checkpoints: 0,
+                    supports_forced_tool_choice: true,
+                    requires_tool_result_image_hoisting: false,
+                    default_context_window: 200_000,
+                    sampling: BedrockSamplingCapabilities::ClaudeStandard,
+                    service_tiers: no_service_tiers,
                 };
             }
             return Self {
-                reasoning_api: BedrockReasoningApiKind::None,
-                supports_thinking_display: false,
-                default_thinking_display: None,
-                supports_prefix_binding: false,
+                reasoning_api: BedrockReasoningApiKind::AnthropicAdaptive,
+                supports_thinking_display: true,
+                default_thinking_display: Some(BedrockThinkingDisplay::Summarized),
+                supports_prefix_binding: true,
                 supports_interleaved_thinking_beta: false,
-                supports_output_config_effort: false,
-                supports_prompt_caching: is_claude_3_5,
-                supports_extended_cache_ttl_1h: false,
-                max_cache_checkpoints: if is_claude_3_5 { 4 } else { 0 },
-                supports_forced_tool_choice: true,
+                supports_output_config_effort: true,
+                supports_prompt_caching: true,
+                supports_extended_cache_ttl_1h: true,
+                max_cache_checkpoints: 4,
+                supports_forced_tool_choice: false,
                 requires_tool_result_image_hoisting: false,
                 default_context_window: 200_000,
-                sampling: claude_sampling_standard,
-                service_tiers: BedrockServiceTierCapabilities {
-                    supports_priority: false,
-                    supports_flex: false,
-                },
+                sampling: BedrockSamplingCapabilities::ClaudeFixed,
+                service_tiers: no_service_tiers,
             };
         }
 
-        // OpenAI GPT-5 / GPT-OSS hosted on Amazon Bedrock
+        // OpenAI GPT-5 / GPT-OSS hosted on Amazon Bedrock.
+        // Per AWS Bedrock model cards, only `gpt-oss` supports Priority and Flex tiers.
         if key.starts_with("openai.") || key.contains("gpt-5") || key.contains("gpt-oss") {
-            let context_window = if key.contains("gpt-oss") {
-                128_000
-            } else {
-                256_000
-            };
+            let is_gpt_oss = key.contains("gpt-oss");
+            let context_window = if is_gpt_oss { 128_000 } else { 256_000 };
             return Self {
                 reasoning_api: BedrockReasoningApiKind::OpenAiReasoningEffort,
                 supports_thinking_display: false,
@@ -633,13 +607,13 @@ impl BedrockModelCapabilities {
                 default_context_window: context_window,
                 sampling: BedrockSamplingCapabilities::default(),
                 service_tiers: BedrockServiceTierCapabilities {
-                    supports_priority: true,
-                    supports_flex: true,
+                    supports_priority: is_gpt_oss,
+                    supports_flex: is_gpt_oss,
                 },
             };
         }
 
-        // Amazon Ergo
+        // Amazon Ergo (model card lists Flex only, not Priority).
         if key.contains("ergo") {
             return Self {
                 reasoning_api: BedrockReasoningApiKind::AmazonErgoReasoningEffort,
@@ -656,19 +630,22 @@ impl BedrockModelCapabilities {
                 default_context_window: 256_000,
                 sampling: BedrockSamplingCapabilities::default(),
                 service_tiers: BedrockServiceTierCapabilities {
-                    supports_priority: true,
+                    supports_priority: false,
                     supports_flex: true,
                 },
             };
         }
 
-        // Amazon Nova family (Nova Micro = 128K; Lite/Pro/Premier/Nova 2 = 300K)
+        // Amazon Nova family (Nova Micro = 128K; Lite/Pro/Premier/Nova 2 = 300K).
+        // Per AWS Bedrock model cards, Nova Pro and Nova 2 Lite support Priority & Flex;
+        // Nova Lite v1 and Nova Micro support neither.
         if key.contains("amazon.nova") || key.contains("nova-") {
             let context_window = if key.contains("nova-micro") {
                 128_000
             } else {
                 300_000
             };
+            let supports_tiers = key.contains("nova-pro") || key.contains("nova-2-lite");
             return Self {
                 reasoning_api: BedrockReasoningApiKind::AmazonNovaTextOnly,
                 supports_thinking_display: false,
@@ -682,19 +659,19 @@ impl BedrockModelCapabilities {
                 supports_forced_tool_choice: true,
                 requires_tool_result_image_hoisting: true,
                 default_context_window: context_window,
-                sampling: BedrockSamplingCapabilities {
-                    top_k_wire: BedrockTopKWire::AmazonNovaInferenceTopK,
-                    ..BedrockSamplingCapabilities::default()
+                sampling: BedrockSamplingCapabilities::Unrestricted {
+                    top_k: BedrockTopKWire::AmazonNovaInferenceTopK,
                 },
                 service_tiers: BedrockServiceTierCapabilities {
-                    supports_priority: true,
-                    supports_flex: true,
+                    supports_priority: supports_tiers,
+                    supports_flex: supports_tiers,
                 },
             };
         }
 
-        // DeepSeek R1 / V3 on Bedrock
+        // DeepSeek R1 / V3 on Bedrock (V3.2 supports Priority & Flex).
         if key.contains("deepseek") {
+            let is_v3_2 = key.contains("v3.2") || key.contains("v3-2");
             return Self {
                 reasoning_api: BedrockReasoningApiKind::None,
                 supports_thinking_display: false,
@@ -709,11 +686,20 @@ impl BedrockModelCapabilities {
                 requires_tool_result_image_hoisting: true,
                 default_context_window: 128_000,
                 sampling: BedrockSamplingCapabilities::default(),
-                service_tiers: BedrockServiceTierCapabilities::default(),
+                service_tiers: BedrockServiceTierCapabilities {
+                    supports_priority: is_v3_2,
+                    supports_flex: is_v3_2,
+                },
             };
         }
 
-        // Qwen / Llama / Mistral / generic Converse models
+        // Qwen3 / Mistral Large 3 support Priority & Flex per AWS Bedrock model cards;
+        // unknown and other Converse models omit service tiers by default.
+        let is_mistral_large_3 =
+            key.contains("mistral") && (key.contains("large-3") || key.contains("large3"));
+        let is_qwen3 = key.contains("qwen3");
+        let supports_both_tiers = is_mistral_large_3 || is_qwen3;
+
         Self {
             reasoning_api: BedrockReasoningApiKind::None,
             supports_thinking_display: false,
@@ -728,7 +714,10 @@ impl BedrockModelCapabilities {
             requires_tool_result_image_hoisting: true,
             default_context_window: 128_000,
             sampling: BedrockSamplingCapabilities::default(),
-            service_tiers: BedrockServiceTierCapabilities::default(),
+            service_tiers: BedrockServiceTierCapabilities {
+                supports_priority: supports_both_tiers,
+                supports_flex: supports_both_tiers,
+            },
         }
     }
 
@@ -822,4 +811,42 @@ impl BedrockModelCapabilities {
             },
         }
     }
+}
+
+/// Returns `true` for legacy Claude 4.0, 4.1, and 4.5 foundation keys (excluding 4.6+).
+fn is_claude_4_0_to_4_5(key: &str) -> bool {
+    if key.contains("4-5")
+        || key.contains("4.5")
+        || key.contains("4-1")
+        || key.contains("4.1")
+        || key.contains("4-0")
+        || key.contains("4.0")
+    {
+        return true;
+    }
+    for prefix in ["claude-opus-4", "claude-sonnet-4", "claude-haiku-4"] {
+        if let Some(pos) = key.find(prefix) {
+            let rest = key.get(pos + prefix.len()..).unwrap_or("");
+            if rest.is_empty()
+                || rest.starts_with(':')
+                || rest.starts_with("-v")
+                || rest.starts_with("-202")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` for pre-3.5 legacy Claude models (Claude Instant, Claude 2, Claude 3.0).
+fn is_legacy_claude_pre_3_5(key: &str) -> bool {
+    key.contains("claude-instant")
+        || key.contains("claude-v")
+        || key.contains("claude-2")
+        || (key.contains("claude-3-")
+            && !key.contains("3-5")
+            && !key.contains("3.5")
+            && !key.contains("3-7")
+            && !key.contains("3.7"))
 }

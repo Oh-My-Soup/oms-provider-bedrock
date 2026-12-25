@@ -1,7 +1,7 @@
 //! Error definitions and in-stream exception HTTP status mapping for
 //! `oms-provider-bedrock` (RFC-0001 v5 §4.4 Slot 1, R9–R11, R19, B4, B5).
 
-use std::{cmp::Reverse, fmt};
+use std::{cmp::Reverse, fmt, time::Duration};
 
 use oms_contracts::{ContractError, LogicalCallId};
 use oms_provider_support::{
@@ -106,6 +106,7 @@ pub enum BedrockError {
         provider_code: Option<String>,
         body_excerpt: String,
         retryable: bool,
+        retry_after: Option<Duration>,
     },
 
     /// AWS credential chain resolution failure (env, web identity, profile, SSO, STS, ECS, `IMDSv2`).
@@ -236,14 +237,90 @@ impl From<BedrockError> for SdkError {
             BedrockError::Broker(sdk_err) => sdk_err,
             BedrockError::Contract(contract_err) => Self::Contract(contract_err),
             BedrockError::InvalidConfig(msg) => Self::InvalidArgument(msg),
+            BedrockError::HttpStatus {
+                status,
+                ref provider_code,
+                ref body_excerpt,
+                retryable,
+                retry_after,
+            } => {
+                let context_overflow =
+                    is_bedrock_context_overflow(status, provider_code.as_deref(), body_excerpt);
+                Self::ProviderRejected {
+                    status,
+                    retryable: retryable && !context_overflow,
+                    retry_after,
+                    context_overflow,
+                    message: err.to_string(),
+                }
+            }
+            BedrockError::StreamException {
+                ref code,
+                status,
+                ref message,
+                retryable,
+            } => {
+                let context_overflow =
+                    is_bedrock_context_overflow(status, Some(code.as_str()), message);
+                Self::ProviderRejected {
+                    status,
+                    retryable: retryable && !context_overflow,
+                    retry_after: None,
+                    context_overflow,
+                    message: err.to_string(),
+                }
+            }
             BedrockError::ImageEncode(err) => Self::InvalidArgument(err.to_string()),
             BedrockError::CredentialResolution(msg) => Self::CapabilityDenied(msg),
             BedrockError::StreamReceiverClosed => {
                 Self::Cancelled("provider event receiver dropped".to_owned())
             }
-            other => Self::Internal(other.to_string()),
+            BedrockError::MalformedNativeCorrelation { .. }
+            | BedrockError::EventStreamFrame(_)
+            | BedrockError::IncompleteStream(_)
+            | BedrockError::SigV4(_)
+            | BedrockError::MalformedResponse(_)
+            | BedrockError::ReplayIntegrityError(_)
+            | BedrockError::UnresolvedContribution(_)
+            | BedrockError::IdOverflow(_)
+            | BedrockError::Json(_) => Self::Internal(err.to_string()),
         }
     }
+}
+
+/// Detect Amazon Bedrock context-window overflow rejections without misclassifying throttling or
+/// rate-limit errors.
+fn is_bedrock_context_overflow(status: u16, code: Option<&str>, message: &str) -> bool {
+    if status == 429
+        || code.is_some_and(|raw| {
+            raw.eq_ignore_ascii_case("throttlingexception")
+                || raw.eq_ignore_ascii_case("modelnotreadyexception")
+        })
+    {
+        return false;
+    }
+    if !matches!(status, 400 | 413)
+        && !code.is_some_and(|raw| raw.eq_ignore_ascii_case("validationexception"))
+    {
+        return false;
+    }
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("per min")
+        || lower.contains("per minute")
+        || lower.contains("rate limit")
+        || lower.contains("too many requests")
+    {
+        return false;
+    }
+    lower.contains("input is too long")
+        || lower.contains("prompt is too long")
+        || lower.contains("too many tokens")
+        || lower.contains("maximum context length")
+        || lower.contains("exceeds the maximum number of tokens")
+        || lower.contains("exceeds context")
+        || lower.contains("context length exceeded")
+        || lower.contains("context_length_exceeded")
+        || lower.contains("context window")
 }
 
 /// Replace every complete copy of `secrets` in `text`, longest first so that a secret

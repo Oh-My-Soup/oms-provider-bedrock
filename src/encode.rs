@@ -50,9 +50,9 @@ mod tool_results;
 
 use media::{ActiveImageResolver, encode_image_ref_block};
 pub use media::{
-    EncodedImageBlock, ImageBlobResolver, ImageDetail, ImageEncodeError, ImagePayloadLookup,
-    ImagePayloadResolver, InMemoryImageBlobResolver, InMemoryImagePayloadResolver,
-    MAX_INLINE_IMAGE_BYTES, bedrock_image_format,
+    BEDROCK_MAX_INLINE_IMAGE_BYTES, EncodedImageBlock, ImageBlobResolver, ImageDetail,
+    ImageEncodeError, ImagePayloadLookup, ImagePayloadResolver, InMemoryImageBlobResolver,
+    InMemoryImagePayloadResolver, MAX_INLINE_IMAGE_BYTES, bedrock_image_format,
 };
 pub use request_options::bedrock_service_tier_wire;
 use request_options::{

@@ -53,7 +53,7 @@ use crate::{
 const MAX_HTTP_RECOVERY_ITERATIONS: usize = 3;
 
 struct TurnRecoveryState {
-    encoded: EncodedConverseRequest,
+    encoded: Arc<EncodedConverseRequest>,
     auth_refreshed: bool,
     prefix_binding_retried: bool,
 }
@@ -377,7 +377,7 @@ impl BedrockConverseProvider {
         let epochs = self.epoch_provider.current_epochs();
 
         let recovery = AsyncMutex::new(TurnRecoveryState {
-            encoded,
+            encoded: Arc::new(encoded),
             auth_refreshed: false,
             prefix_binding_retried: false,
         });
@@ -429,7 +429,7 @@ impl BedrockConverseProvider {
         for _ in 0..MAX_HTTP_RECOVERY_ITERATIONS {
             let current_encoded = {
                 let guard = recovery.lock().await;
-                guard.encoded.clone()
+                Arc::clone(&guard.encoded)
             };
 
             let mut http_stream = match self.execute_encoded_stream(&current_encoded, epochs).await
@@ -472,6 +472,7 @@ impl BedrockConverseProvider {
                     provider_code,
                     body_excerpt,
                     retryable: http_outcome.is_retryable(),
+                    retry_after: http_outcome.retry_after(),
                 };
 
                 // 1. Dynamic AWS credential refresh on 401/403 (single transparent retry).
@@ -509,8 +510,10 @@ impl BedrockConverseProvider {
                         if removed_any {
                             match serde_json::to_vec(&stripped_body) {
                                 Ok(bytes) => {
-                                    guard.encoded.body_bytes = bytes;
-                                    guard.encoded.body = stripped_body;
+                                    let mut updated = (*guard.encoded).clone();
+                                    updated.body_bytes = bytes;
+                                    updated.body = stripped_body;
+                                    guard.encoded = Arc::new(updated);
                                     guard.prefix_binding_retried = true;
                                     continue;
                                 }
@@ -575,7 +578,7 @@ impl BedrockConverseProvider {
                             BedrockError::StreamException {
                                 retryable: true,
                                 ..
-                            }
+                            } | BedrockError::IncompleteStream(_)
                         ) =>
                 {
                     let retry_after =

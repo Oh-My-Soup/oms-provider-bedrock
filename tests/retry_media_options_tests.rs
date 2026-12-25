@@ -32,11 +32,13 @@ use oms_contracts::{
     SessionId, ToolCallSpec, ToolOutcome, ToolOutput, ToolResultBlock, TurnId,
 };
 use oms_provider_bedrock::{
-    AwsBrokerSecretEntry, AwsCredentials, BedrockAdaptiveEffort, BedrockAuthMode, BedrockConfig,
-    BedrockConverseProvider, BedrockError, BedrockPromptCacheTtl, BedrockThinkingConfig,
-    EncodeOptions, FixedClock, ImageEncodeError, ImagePayloadLookup, ImagePayloadResolver,
-    InMemoryImagePayloadResolver, RetryPolicy, ScopedAwsCredentialBroker, bedrock_image_format,
-    bedrock_service_tier_wire, encode_converse_request_with_options, encode_eventstream_exception,
+    AwsBrokerSecretEntry, AwsCredentials, BEDROCK_MAX_INLINE_IMAGE_BYTES, BedrockAdaptiveEffort,
+    BedrockAuthMode, BedrockConfig, BedrockConverseProvider, BedrockError,
+    BedrockModelCapabilities, BedrockPromptCacheTtl, BedrockReasoningApiKind,
+    BedrockSamplingCapabilities, BedrockThinkingConfig, EncodeOptions, FixedClock,
+    ImageEncodeError, ImagePayloadLookup, ImagePayloadResolver, InMemoryImagePayloadResolver,
+    RetryPolicy, ScopedAwsCredentialBroker, bedrock_image_format, bedrock_service_tier_wire,
+    encode_converse_request_with_options, encode_eventstream_exception,
     encode_eventstream_json_event, is_retryable_status, resolve_bedrock_converse_endpoint,
 };
 use oms_sdk::{Provider, SdkError};
@@ -1047,7 +1049,34 @@ async fn multimodal_image_ref_degrades_unresolvable_images_to_placeholder_and_fa
         );
     }
 
-    // Oversized image degrades to text placeholder without failing the session.
+    // Oversized image (> Bedrock 3.75 MB limit) degrades to text placeholder without failing.
+    let over_bedrock_limit_bytes = vec![0x89u8; BEDROCK_MAX_INLINE_IMAGE_BYTES + 1];
+    let over_bedrock_ref =
+        BlobRef::from_sha256_digest(&ContentDigest::sha256_of(&over_bedrock_limit_bytes));
+    let mut bedrock_limit_resolver = InMemoryImagePayloadResolver::new();
+    bedrock_limit_resolver.insert(over_bedrock_ref.clone(), over_bedrock_limit_bytes);
+    let over_bedrock_encoded = encode_converse_request_with_options(
+        &config,
+        &build_plan(
+            CLAUDE_MODEL,
+            vec![user_message(
+                1,
+                1,
+                vec![ContentBlock::ImageRef {
+                    blob_ref: over_bedrock_ref.clone(),
+                    media_type: "image/png".to_owned(),
+                }],
+            )],
+        ),
+        &EncodeOptions::new().with_image_payload_resolver(&bedrock_limit_resolver),
+    )
+    .unwrap();
+    assert_eq!(
+        over_bedrock_encoded.body["messages"][0]["content"][0],
+        json!({ "text": format!("[image: image/png ({over_bedrock_ref})]") })
+    );
+
+    // Oversized stub resolver also degrades cleanly to text placeholder.
     let oversized_plan = build_plan(
         CLAUDE_MODEL,
         vec![user_message(
@@ -1243,8 +1272,9 @@ async fn stream_turn_with_options_maps_sampling_service_tier_and_cache_retention
         }],
     )];
 
-    // 1. Claude turn with adaptive thinking: sampling overrides are omitted to avoid 400 errors,
-    //    while maxTokens, stopSequences, Fast tier, and Persistent 1h cache are applied.
+    // 1. Claude turn with adaptive thinking: sampling overrides and unsupported serviceTier
+    //    (Claude has no Priority/Flex tier on Bedrock) are omitted, while maxTokens,
+    //    stopSequences, and Persistent 1h cache are applied.
     let claude_options = ModelRequestOptions::new()
         .with_service_tier(ServiceTier::Fast)
         .with_cache_retention(CacheRetention::Persistent)
@@ -1271,7 +1301,7 @@ async fn stream_turn_with_options_maps_sampling_service_tier_and_cache_retention
     .await
     .unwrap();
 
-    // 2. Amazon Nova turn via ProviderRequestEnvelope: Slow tier + Persistent degrades to 5m TTL
+    // 2. Amazon Nova Pro turn via ProviderRequestEnvelope: Slow tier + Persistent degrades to 5m TTL
     //    (Nova does not support 1h cache TTL) + topK in Nova shape.
     let nova_options = ModelRequestOptions::new()
         .with_service_tier(ServiceTier::Slow)
@@ -1286,7 +1316,7 @@ async fn stream_turn_with_options_maps_sampling_service_tier_and_cache_retention
         .await
         .unwrap();
 
-    // 3. OpenAI on Bedrock turn: top_k omitted cleanly so upstream does not reject unknown field.
+    // 3. OpenAI gpt-oss on Bedrock turn: supports Priority & Flex, omits unsupported top_k.
     let openai_options = ModelRequestOptions::new()
         .with_service_tier(ServiceTier::UltraFast)
         .with_sampling(SamplingParams::new().with_top_k(50).unwrap())
@@ -1294,7 +1324,7 @@ async fn stream_turn_with_options_maps_sampling_service_tier_and_cache_retention
     let (tx_openai, _rx_openai) = mpsc::channel(16);
     Provider::stream_turn_with_options(
         &provider,
-        build_plan("openai.gpt-5-v1:0", base_messages.clone()).with_options(openai_options),
+        build_plan("openai.gpt-oss-120b-1:0", base_messages.clone()).with_options(openai_options),
         tx_openai,
     )
     .await
@@ -1316,7 +1346,8 @@ async fn stream_turn_with_options_maps_sampling_service_tier_and_cache_retention
     let bodies = captured_bodies.lock().unwrap();
     assert_eq!(bodies.len(), 4);
 
-    // Verify Request 1 (Claude with adaptive thinking: sampling omitted, maxTokens/stopSequences/tier/1h cache kept)
+    // Verify Request 1 (Claude with adaptive thinking: sampling & unsupported serviceTier omitted,
+    // maxTokens/stopSequences/1h cache kept)
     assert_eq!(bodies[0]["inferenceConfig"]["maxTokens"], 1024);
     assert!(bodies[0]["inferenceConfig"].get("temperature").is_none());
     assert!(bodies[0]["inferenceConfig"].get("topP").is_none());
@@ -1324,7 +1355,7 @@ async fn stream_turn_with_options_maps_sampling_service_tier_and_cache_retention
         bodies[0]["inferenceConfig"]["stopSequences"],
         json!(["END", "STOP"])
     );
-    assert_eq!(bodies[0]["serviceTier"], json!({ "type": "priority" }));
+    assert!(bodies[0].get("serviceTier").is_none());
     assert!(
         bodies[0]["additionalModelRequestFields"]
             .get("top_k")
@@ -1343,7 +1374,7 @@ async fn stream_turn_with_options_maps_sampling_service_tier_and_cache_retention
         json!({ "cachePoint": { "type": "default", "ttl": "1h" } })
     );
 
-    // Verify Request 2 (Nova with Slow + Persistent degraded to default 5m cachePoint + topK)
+    // Verify Request 2 (Nova Pro with Slow + Persistent degraded to default 5m cachePoint + topK)
     assert_eq!(bodies[1]["serviceTier"], json!({ "type": "flex" }));
     assert_eq!(bodies[1]["inferenceConfig"]["maxTokens"], 4096);
     assert_eq!(
@@ -1355,7 +1386,7 @@ async fn stream_turn_with_options_maps_sampling_service_tier_and_cache_retention
         json!({ "cachePoint": { "type": "default" } })
     );
 
-    // Verify Request 3 (OpenAI on Bedrock: UltraFast -> priority, top_k omitted)
+    // Verify Request 3 (OpenAI gpt-oss on Bedrock: UltraFast -> priority, top_k omitted)
     assert_eq!(bodies[2]["serviceTier"], json!({ "type": "priority" }));
     assert!(
         bodies[2]["additionalModelRequestFields"]
@@ -1431,9 +1462,11 @@ fn capability_aware_options_omit_unsupported_sampling_cache_and_service_tiers_an
         32
     );
 
-    // 2. Claude Opus 5 / Claude 4.7+ (fixed-only sampling, no top_k, no flex tier).
-    let opus5_opts = ModelRequestOptions::new()
-        .with_service_tier(ServiceTier::Slow)
+    // 2. Claude Opus 4.8, Claude Haiku 5.5, Claude Mythos, and Claude Opus 5 all default safely
+    //    to adaptive thinking, prompt caching, fixed-only sampling, and no service tiers.
+    let fixed_claude_opts = ModelRequestOptions::new()
+        .with_service_tier(ServiceTier::Fast)
+        .with_cache_retention(CacheRetention::Persistent)
         .with_sampling(
             SamplingParams::new()
                 .with_temperature(0.4)
@@ -1444,39 +1477,116 @@ fn capability_aware_options_omit_unsupported_sampling_cache_and_service_tiers_an
                 .unwrap(),
         )
         .unwrap();
-    let opus5_encoded = encode_converse_request_with_options(
-        &base_config,
-        &build_plan(
-            "us.anthropic.claude-opus-5-20260601-v1:0",
-            plan_messages.clone(),
-        ),
-        &EncodeOptions::new().with_request_options(&opus5_opts),
-    )
-    .unwrap();
-    assert!(opus5_encoded.body.get("serviceTier").is_none());
-    assert!(
-        opus5_encoded
-            .body
-            .get("inferenceConfig")
-            .and_then(|cfg| cfg.get("temperature"))
-            .is_none()
-    );
-    assert!(
-        opus5_encoded
-            .body
-            .get("inferenceConfig")
-            .and_then(|cfg| cfg.get("topP"))
-            .is_none()
-    );
-    assert!(
-        opus5_encoded
-            .body
-            .get("additionalModelRequestFields")
-            .and_then(|fields| fields.get("top_k"))
-            .is_none()
-    );
+    for newer_claude in [
+        "us.anthropic.claude-opus-4-8-v1:0",
+        "us.anthropic.claude-haiku-5-5-v1:0",
+        "anthropic.claude-mythos-preview",
+        "us.anthropic.claude-opus-5-20260601-v1:0",
+    ] {
+        let caps = BedrockModelCapabilities::for_model(newer_claude);
+        assert_eq!(
+            caps.reasoning_api,
+            BedrockReasoningApiKind::AnthropicAdaptive
+        );
+        assert_eq!(caps.sampling, BedrockSamplingCapabilities::ClaudeFixed);
+        assert!(caps.supports_prompt_caching);
+        assert!(caps.supports_extended_cache_ttl_1h);
+        assert!(!caps.service_tiers.supports_priority);
+        assert!(!caps.service_tiers.supports_flex);
 
-    // 3. Llama (no prompt caching, no priority/flex tiers) omits cachePoint and serviceTier.
+        let encoded = encode_converse_request_with_options(
+            &base_config,
+            &build_plan(newer_claude, plan_messages.clone()),
+            &EncodeOptions::new().with_request_options(&fixed_claude_opts),
+        )
+        .unwrap();
+        assert!(encoded.body.get("serviceTier").is_none(), "{newer_claude}");
+        assert!(
+            encoded
+                .body
+                .get("inferenceConfig")
+                .and_then(|cfg| cfg.get("temperature"))
+                .is_none(),
+            "{newer_claude}"
+        );
+        assert!(
+            encoded
+                .body
+                .get("inferenceConfig")
+                .and_then(|cfg| cfg.get("topP"))
+                .is_none(),
+            "{newer_claude}"
+        );
+        assert!(
+            encoded
+                .body
+                .get("additionalModelRequestFields")
+                .and_then(|fields| fields.get("top_k"))
+                .is_none(),
+            "{newer_claude}"
+        );
+        assert_eq!(
+            encoded.body["system"][1],
+            json!({ "cachePoint": { "type": "default", "ttl": "1h" } }),
+            "{newer_claude}"
+        );
+    }
+
+    // 3. AWS Bedrock model-card service tier matrix (priority vs flex).
+    for (model_id, expect_priority, expect_flex) in [
+        (CLAUDE_MODEL, false, false),
+        ("us.anthropic.claude-opus-4-6-v1", false, false),
+        ("openai.gpt-5.4-v1:0", false, false),
+        ("openai.gpt-oss-120b-1:0", true, true),
+        ("amazon.nova-pro-v1:0", true, true),
+        ("amazon.nova-2-lite-v1:0", true, true),
+        ("amazon.nova-lite-v1:0", false, false),
+        ("amazon.nova-micro-v1:0", false, false),
+        ("amazon.ergo-v1:0", false, true),
+        ("deepseek.v3.2", true, true),
+        ("deepseek.r1-v1:0", false, false),
+        ("mistral.mistral-large-3-675b-instruct", true, true),
+        ("qwen.qwen3-32b-v1:0", true, true),
+        ("meta.llama3-3-70b-instruct-v1:0", false, false),
+        ("custom.unknown-model-v1:0", false, false),
+    ] {
+        let fast_encoded = encode_converse_request_with_options(
+            &base_config,
+            &build_plan(model_id, plan_messages.clone()),
+            &EncodeOptions::new().with_request_options(
+                &ModelRequestOptions::new().with_service_tier(ServiceTier::Fast),
+            ),
+        )
+        .unwrap();
+        let slow_encoded = encode_converse_request_with_options(
+            &base_config,
+            &build_plan(model_id, plan_messages.clone()),
+            &EncodeOptions::new().with_request_options(
+                &ModelRequestOptions::new().with_service_tier(ServiceTier::Slow),
+            ),
+        )
+        .unwrap();
+        if expect_priority {
+            assert_eq!(
+                fast_encoded.body["serviceTier"],
+                json!({ "type": "priority" }),
+                "{model_id}"
+            );
+        } else {
+            assert!(fast_encoded.body.get("serviceTier").is_none(), "{model_id}");
+        }
+        if expect_flex {
+            assert_eq!(
+                slow_encoded.body["serviceTier"],
+                json!({ "type": "flex" }),
+                "{model_id}"
+            );
+        } else {
+            assert!(slow_encoded.body.get("serviceTier").is_none(), "{model_id}");
+        }
+    }
+
+    // 4. Llama (no prompt caching, no priority/flex tiers) omits cachePoint and serviceTier.
     let llama_opts = ModelRequestOptions::new()
         .with_service_tier(ServiceTier::Fast)
         .with_cache_retention(CacheRetention::Persistent);
@@ -1701,6 +1811,12 @@ fn retry_policy_config_serialization_and_provider_builder_preserve_bounds() {
         legacy_retry_cfg.effective_retry_policy().base_delay(),
         Duration::from_millis(125)
     );
+    assert_eq!(
+        legacy_retry_cfg
+            .effective_retry_policy()
+            .empty_completion_retries(),
+        0
+    );
 
     let explicit_policy = RetryPolicy::new(
         99,
@@ -1719,4 +1835,232 @@ fn retry_policy_config_serialization_and_provider_builder_preserve_bounds() {
     let roundtripped: BedrockConfig = serde_json::from_str(&serialized).unwrap();
     assert_eq!(roundtripped, configured);
     assert_eq!(roundtripped.effective_retry_policy(), explicit_policy);
+}
+
+#[tokio::test]
+async fn provider_stream_turn_surfaces_http_and_stream_rejections_as_structured_provider_rejected()
+{
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+
+    let throttle_frame =
+        encode_eventstream_exception("throttlingException", "stream throttled").unwrap();
+    let overflow_frame = encode_eventstream_exception(
+        "validationException",
+        "Input is too long for requested model.",
+    )
+    .unwrap();
+
+    let server = tokio::spawn(async move {
+        let http_429_body = r#"{"__type":"ThrottlingException","message":"slow"}"#;
+        let http_400_body = r#"{"__type":"ValidationException","message":"Input is too long for requested model."}"#;
+        let replies: Vec<Vec<u8>> = vec![
+            format!(
+                "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 30\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{http_429_body}",
+                http_429_body.len()
+            )
+            .into_bytes(),
+            format!(
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{http_400_body}",
+                http_400_body.len()
+            )
+            .into_bytes(),
+            [
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.amazon.eventstream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    throttle_frame.len()
+                )
+                .into_bytes(),
+                throttle_frame,
+            ]
+            .concat(),
+            [
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.amazon.eventstream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    overflow_frame.len()
+                )
+                .into_bytes(),
+                overflow_frame,
+            ]
+            .concat(),
+        ];
+        for reply in replies {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = read_http_request(&mut socket).await;
+            socket.write_all(&reply).await.unwrap();
+            let _ = socket.shutdown().await;
+        }
+    });
+
+    let (broker, config) = bearer_broker_and_config(
+        &base_url,
+        CLAUDE_MODEL,
+        "bedrock-rejected-bearer",
+        "secret-rejected-tok",
+    );
+    let provider = BedrockConverseProvider::new_with_bearer(
+        config.with_retry_policy(RetryPolicy::no_retry()),
+        broker,
+    )
+    .unwrap();
+    let plan = build_plan(
+        CLAUDE_MODEL,
+        vec![user_message(
+            1,
+            1,
+            vec![ContentBlock::Text {
+                text: "check rejected mapping".to_owned(),
+            }],
+        )],
+    );
+
+    // 1. HTTP 429 with Retry-After -> retryable ProviderRejected with retry_after.
+    let (tx, _rx) = mpsc::channel(8);
+    match Provider::stream_turn(&provider, plan.clone(), tx)
+        .await
+        .unwrap_err()
+    {
+        SdkError::ProviderRejected {
+            status,
+            retryable,
+            retry_after,
+            context_overflow,
+            ..
+        } => {
+            assert_eq!(status, 429);
+            assert!(retryable);
+            assert_eq!(retry_after, Some(Duration::from_secs(30)));
+            assert!(!context_overflow);
+        }
+        other => panic!("expected ProviderRejected for 429, got {other:?}"),
+    }
+
+    // 2. HTTP 400 with "Input is too long for requested model." -> context_overflow=true.
+    let (tx, _rx) = mpsc::channel(8);
+    match Provider::stream_turn(&provider, plan.clone(), tx)
+        .await
+        .unwrap_err()
+    {
+        SdkError::ProviderRejected {
+            status,
+            retryable,
+            retry_after,
+            context_overflow,
+            ..
+        } => {
+            assert_eq!(status, 400);
+            assert!(!retryable);
+            assert_eq!(retry_after, None);
+            assert!(context_overflow);
+        }
+        other => panic!("expected ProviderRejected for HTTP overflow, got {other:?}"),
+    }
+
+    // 3. In-stream throttlingException -> retryable ProviderRejected (429).
+    let (tx, _rx) = mpsc::channel(8);
+    match Provider::stream_turn(&provider, plan.clone(), tx)
+        .await
+        .unwrap_err()
+    {
+        SdkError::ProviderRejected {
+            status,
+            retryable,
+            retry_after,
+            context_overflow,
+            ..
+        } => {
+            assert_eq!(status, 429);
+            assert!(retryable);
+            assert_eq!(retry_after, None);
+            assert!(!context_overflow);
+        }
+        other => panic!("expected ProviderRejected for stream throttle, got {other:?}"),
+    }
+
+    // 4. In-stream validationException with input-too-long -> context_overflow=true.
+    let (tx, _rx) = mpsc::channel(8);
+    match Provider::stream_turn(&provider, plan, tx)
+        .await
+        .unwrap_err()
+    {
+        SdkError::ProviderRejected {
+            status,
+            retryable,
+            retry_after,
+            context_overflow,
+            ..
+        } => {
+            assert_eq!(status, 400);
+            assert!(!retryable);
+            assert_eq!(retry_after, None);
+            assert!(context_overflow);
+        }
+        other => panic!("expected ProviderRejected for stream overflow, got {other:?}"),
+    }
+
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn pre_delta_incomplete_stream_retries_consistently_with_is_retryable() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&hits);
+
+    let truncated =
+        encode_eventstream_json_event("messageStart", &json!({ "role": "assistant" })).unwrap();
+    let ok_wire = text_converse_stream("Recovered after pre-delta EOF");
+
+    let server = tokio::spawn(async move {
+        for (req_id, payload) in [("req-eof-1", truncated), ("req-eof-2", ok_wire)] {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            hits_srv.fetch_add(1, Ordering::SeqCst);
+            let _ = read_http_request(&mut socket).await;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.amazon.eventstream\r\nx-amzn-requestid: {req_id}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                payload.len()
+            );
+            socket.write_all(head.as_bytes()).await.unwrap();
+            socket.write_all(&payload).await.unwrap();
+            let _ = socket.shutdown().await;
+        }
+    });
+
+    let (broker, config) = bearer_broker_and_config(
+        &base_url,
+        CLAUDE_MODEL,
+        "bedrock-eof-bearer",
+        "secret-eof-tok",
+    );
+    let provider = BedrockConverseProvider::new_with_bearer(
+        config.with_max_retries(2).with_retry_base_delay_ms(5),
+        broker,
+    )
+    .unwrap();
+    let plan = build_plan(
+        CLAUDE_MODEL,
+        vec![user_message(
+            1,
+            1,
+            vec![ContentBlock::Text {
+                text: "retry pre-delta eof".to_owned(),
+            }],
+        )],
+    );
+
+    let (tx, rx) = mpsc::channel(16);
+    let result = provider.stream_turn_typed(plan, tx).await.unwrap();
+    let events = drain_events(rx).await;
+    server.await.unwrap();
+
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    assert_eq!(result.finish_reason, ProviderFinishReason::Stop);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|ev| matches!(ev, ProviderEvent::RequestAcknowledged { .. }))
+            .count(),
+        1
+    );
 }

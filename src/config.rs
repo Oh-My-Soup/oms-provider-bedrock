@@ -772,6 +772,7 @@ impl BedrockConfig {
             RetryPolicy::default()
                 .with_max_attempts(self.max_retries.saturating_add(1))
                 .with_base_delay(Duration::from_millis(self.retry_base_delay_ms))
+                .with_empty_completion_retries(0)
         }
     }
 

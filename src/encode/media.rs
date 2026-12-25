@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use oms_contracts::BlobRef;
 use oms_provider_support::media::{
-    AllowedImageMime, resolve_and_encode_image_ref, validate_image_media_type,
+    AllowedImageMime, resolve_and_encode_image_ref_with_limit, validate_image_media_type,
 };
 pub use oms_provider_support::media::{
     EncodedImageBlock, ImageDetail, ImageEncodeError, ImagePayloadLookup, ImagePayloadResolver,
@@ -14,6 +14,11 @@ pub use oms_provider_support::media::{
 use serde_json::Value;
 
 use crate::error::BedrockError;
+
+/// Maximum raw byte size for an inline Amazon Bedrock Converse image (`3.75 MB`), keeping
+/// base64-encoded image payloads within both the Bedrock Converse 3.75 MB raw limit and
+/// Anthropic-on-Bedrock's 5 MB encoded image limit.
+pub const BEDROCK_MAX_INLINE_IMAGE_BYTES: usize = 3_750_000;
 
 /// Optional legacy resolver loading raw image bytes for [`oms_contracts::ContentBlock::ImageRef`]
 /// attachments.
@@ -92,7 +97,8 @@ pub fn bedrock_image_format(media_type: &str) -> Option<&'static str> {
 }
 
 /// Resolve and encode an [`oms_contracts::ContentBlock::ImageRef`] into a native Bedrock Converse
-/// `image` block via [`resolve_and_encode_image_ref`].
+/// `image` block via [`resolve_and_encode_image_ref_with_limit`] bounded to
+/// [`BEDROCK_MAX_INLINE_IMAGE_BYTES`].
 ///
 /// Returns `Ok(None)` so callers emit an explicit text placeholder when no resolver is configured,
 /// when the media type is unsupported, or when the payload is missing, empty, or exceeds the size
@@ -105,12 +111,22 @@ pub(super) fn encode_image_ref_block(
 ) -> Result<Option<Value>, BedrockError> {
     let normalized_media_type = normalize_bedrock_media_type(media_type);
     let encoded_result = match resolver {
-        ActiveImageResolver::Payload(payload_resolver) => {
-            resolve_and_encode_image_ref(blob_ref, normalized_media_type, payload_resolver, None)
-        }
+        ActiveImageResolver::Payload(payload_resolver) => resolve_and_encode_image_ref_with_limit(
+            blob_ref,
+            normalized_media_type,
+            payload_resolver,
+            BEDROCK_MAX_INLINE_IMAGE_BYTES,
+            None,
+        ),
         ActiveImageResolver::Legacy(legacy_resolver) => {
             let adapter = LegacyImageBlobAdapter(legacy_resolver);
-            resolve_and_encode_image_ref(blob_ref, normalized_media_type, &adapter, None)
+            resolve_and_encode_image_ref_with_limit(
+                blob_ref,
+                normalized_media_type,
+                &adapter,
+                BEDROCK_MAX_INLINE_IMAGE_BYTES,
+                None,
+            )
         }
         ActiveImageResolver::None => return Ok(None),
     };

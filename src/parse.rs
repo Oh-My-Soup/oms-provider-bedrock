@@ -590,28 +590,10 @@ impl ConverseStreamState {
         let mut seen_native_tool_ids: HashMap<String, LogicalCallId> = HashMap::new();
         let mut suppressed_sentinel_tool = false;
 
-        // Flush pending UsageUpdate directly BEFORE Phase 1 tool-call validation unless this
-        // response is a candidate benign empty completion that the retry loop may discard.
-        // RequestAcknowledged was already forwarded immediately on `messageStart`, so malformed
-        // tool calls still deliver both acknowledgement and usage to the runtime.
-        let has_candidate_tool_use = self.blocks.values().any(|block| {
-            matches!(
-                block,
-                InProgressBlock::ToolUse { name, .. }
-                    if !(options.sentinel_injected && name == BEDROCK_NO_TOOLS_SENTINEL)
-            )
-        });
-        if gate.emitted_any_delta()
-            || has_candidate_tool_use
-            || finish_reason != ProviderFinishReason::Stop
-            || self.usage.output_tokens > 1
-        {
-            if let Some(usage) = self.pending_usage.take() {
-                send_event(event_tx, ProviderEvent::UsageUpdate(usage)).await?;
-            }
-        }
-
         // Phase 1: Validate all blocks & enforce RFC-0001 B4 BEFORE emitting any ToolCallProposed!
+        // If Phase 1 rejects a malformed tool call, flush any pending UsageUpdate right before
+        // returning the error so billing usage still reaches the runtime while all valid turns
+        // leave usage delivery to the EventGate + shared classify_turn_completion (`CS-85`).
         for (block_idx, block) in std::mem::take(&mut self.blocks) {
             match block {
                 InProgressBlock::Text { text } => {
@@ -682,6 +664,9 @@ impl ConverseStreamState {
                     let logical_call_id = call_ids.allocate()?;
 
                     if name.trim().is_empty() {
+                        if let Some(usage) = self.pending_usage.take() {
+                            send_event(event_tx, ProviderEvent::UsageUpdate(usage)).await?;
+                        }
                         return Err(BedrockError::MalformedNativeCorrelation {
                             kind: MalformedCorrelationKind::MissingToolName,
                             logical_call_ids: vec![logical_call_id],
@@ -698,6 +683,9 @@ impl ConverseStreamState {
 
                     // RFC-0001 B4: Reject empty/whitespace toolUseId fail-closed.
                     if tool_use_id.trim().is_empty() {
+                        if let Some(usage) = self.pending_usage.take() {
+                            send_event(event_tx, ProviderEvent::UsageUpdate(usage)).await?;
+                        }
                         return Err(BedrockError::MalformedNativeCorrelation {
                             kind: MalformedCorrelationKind::MissingOrEmptyToolUseId,
                             logical_call_ids: vec![logical_call_id],
@@ -711,6 +699,9 @@ impl ConverseStreamState {
 
                     // RFC-0001 B4: Reject duplicate toolUseId within the batch fail-closed.
                     if let Some(&first_logical_id) = seen_native_tool_ids.get(&tool_use_id) {
+                        if let Some(usage) = self.pending_usage.take() {
+                            send_event(event_tx, ProviderEvent::UsageUpdate(usage)).await?;
+                        }
                         return Err(BedrockError::MalformedNativeCorrelation {
                             kind: MalformedCorrelationKind::DuplicateToolUseId,
                             logical_call_ids: vec![first_logical_id, logical_call_id],
@@ -723,9 +714,20 @@ impl ConverseStreamState {
                     }
                     seen_native_tool_ids.insert(tool_use_id.clone(), logical_call_id);
 
-                    let provider_call_id = ProviderCallId::new(tool_use_id)?;
+                    let provider_call_id = match ProviderCallId::new(tool_use_id) {
+                        Ok(id) => id,
+                        Err(err) => {
+                            if let Some(usage) = self.pending_usage.take() {
+                                send_event(event_tx, ProviderEvent::UsageUpdate(usage)).await?;
+                            }
+                            return Err(BedrockError::from(err));
+                        }
+                    };
                     let (arguments_json, raw_args) = if input_json_buf.trim().is_empty() {
                         if !stopped && finish_reason != ProviderFinishReason::ToolCalls {
+                            if let Some(usage) = self.pending_usage.take() {
+                                send_event(event_tx, ProviderEvent::UsageUpdate(usage)).await?;
+                            }
                             return Err(BedrockError::MalformedResponse(format!(
                                 "toolUse `{}` at contentBlockIndex {block_idx} did not complete before messageStop",
                                 scrub_error_label(&name)
@@ -733,14 +735,22 @@ impl ConverseStreamState {
                         }
                         (Value::Object(serde_json::Map::new()), "{}".to_owned())
                     } else {
-                        let parsed: Value =
-                            serde_json::from_str(&input_json_buf).map_err(|error| {
-                                BedrockError::MalformedResponse(format!(
+                        let parsed: Value = match serde_json::from_str(&input_json_buf) {
+                            Ok(val) => val,
+                            Err(error) => {
+                                if let Some(usage) = self.pending_usage.take() {
+                                    send_event(event_tx, ProviderEvent::UsageUpdate(usage)).await?;
+                                }
+                                return Err(BedrockError::MalformedResponse(format!(
                                     "invalid JSON toolUse.input for `{}`: {error}",
                                     scrub_error_label(&name)
-                                ))
-                            })?;
+                                )));
+                            }
+                        };
                         if !parsed.is_object() {
+                            if let Some(usage) = self.pending_usage.take() {
+                                send_event(event_tx, ProviderEvent::UsageUpdate(usage)).await?;
+                            }
                             return Err(BedrockError::MalformedResponse(format!(
                                 "toolUse.input for `{}` must decode to a JSON object",
                                 scrub_error_label(&name)
