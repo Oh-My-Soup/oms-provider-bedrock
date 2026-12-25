@@ -1,13 +1,14 @@
-//! Mapping of Wave 0 [`ModelRequestOptions`] (`ServiceTier`, `CacheRetention`, `SamplingParams`)
+//! Mapping of [`ModelRequestOptions`] (`ServiceTier`, `CacheRetention`, `SamplingParams`)
 //! onto Amazon Bedrock Converse Stream wire fields (`inferenceConfig`, `serviceTier`, `cachePoint`,
-//! and model-specific `additionalModelRequestFields`).
+//! and model-specific `additionalModelRequestFields`) guarded by [`BedrockModelCapabilities`].
 
 use oms_contracts::{CacheRetention, ModelRequestOptions, SamplingParams, ServiceTier};
 use serde_json::{Map, Value, json};
 
 use crate::{
-    config::{BedrockConfig, BedrockPromptCacheTtl},
-    profiles::bedrock_foundation_key,
+    config::{BedrockConfig, BedrockPromptCacheTtl, BedrockThinkingConfig},
+    error::BedrockError,
+    profiles::{BedrockModelCapabilities, BedrockTopKWire},
 };
 
 /// Map a canonical [`ServiceTier`] to the Amazon Bedrock Converse `serviceTier.type` wire token.
@@ -29,11 +30,12 @@ pub(super) struct EffectiveCacheSettings {
 
 pub(super) fn resolve_cache_settings(
     config: &BedrockConfig,
+    caps: &BedrockModelCapabilities,
     request_options: Option<&ModelRequestOptions>,
 ) -> EffectiveCacheSettings {
     let retention = request_options.map_or(CacheRetention::Default, |opts| opts.cache_retention);
     let fallback_budget = if config.max_cache_checkpoints == 0 {
-        2
+        caps.max_cache_checkpoints.max(2)
     } else {
         config.max_cache_checkpoints
     };
@@ -47,32 +49,106 @@ pub(super) fn resolve_cache_settings(
             },
             ttl: config.cache_ttl,
         },
-        CacheRetention::Ephemeral => EffectiveCacheSettings {
-            enabled: true,
-            budget: fallback_budget,
-            ttl: Some(BedrockPromptCacheTtl::Default5m),
-        },
-        CacheRetention::Persistent => EffectiveCacheSettings {
-            enabled: true,
-            budget: fallback_budget,
-            ttl: Some(BedrockPromptCacheTtl::Extended1h),
-        },
+        CacheRetention::Ephemeral | CacheRetention::Persistent => {
+            if !caps.supports_prompt_caching && !config.force_prompt_caching {
+                return EffectiveCacheSettings {
+                    enabled: false,
+                    budget: 0,
+                    ttl: None,
+                };
+            }
+            let ttl = match retention {
+                CacheRetention::Persistent if caps.supports_extended_cache_ttl_1h => {
+                    Some(BedrockPromptCacheTtl::Extended1h)
+                }
+                _ => Some(BedrockPromptCacheTtl::Default5m),
+            };
+            EffectiveCacheSettings {
+                enabled: true,
+                budget: fallback_budget,
+                ttl,
+            }
+        }
     }
+}
+
+pub(super) fn is_thinking_active(thinking: Option<&BedrockThinkingConfig>) -> bool {
+    matches!(
+        thinking,
+        Some(
+            BedrockThinkingConfig::Enabled { .. }
+                | BedrockThinkingConfig::Adaptive { .. }
+                | BedrockThinkingConfig::ReasoningEffort { .. }
+        )
+    )
 }
 
 pub(super) fn build_inference_config(
     config: &BedrockConfig,
+    caps: &BedrockModelCapabilities,
+    effective_thinking: Option<&BedrockThinkingConfig>,
+    plan_has_tools: bool,
     request_options: Option<&ModelRequestOptions>,
-) -> Option<Value> {
+) -> Result<Option<Value>, BedrockError> {
+    const FLOAT_EPSILON: f64 = 1e-6;
+
     let sampling = request_options.and_then(|opts| opts.sampling.as_ref());
     let max_tokens = sampling
         .and_then(SamplingParams::max_output_tokens)
         .or(config.max_tokens);
-    let temperature = sampling
-        .and_then(SamplingParams::temperature)
-        .or(config.temperature);
-    let top_p = sampling.and_then(SamplingParams::top_p).or(config.top_p);
+
+    // AWS Bedrock requires `maxTokens > thinking.budget_tokens` for fixed-budget thinking
+    // unless interleaved thinking is enabled with tools.
+    if let Some(BedrockThinkingConfig::Enabled {
+        budget_tokens,
+        interleaved,
+        ..
+    }) = effective_thinking
+    {
+        if !(*interleaved && plan_has_tools) {
+            if let Some(tokens) = max_tokens {
+                if tokens <= *budget_tokens {
+                    return Err(BedrockError::InvalidConfig(format!(
+                        "effective `maxTokens` ({tokens}) must exceed `thinking.budget_tokens` ({budget_tokens})"
+                    )));
+                }
+            }
+        }
+    }
+
+    let req_temperature = sampling.and_then(SamplingParams::temperature);
+    let req_top_p = sampling.and_then(SamplingParams::top_p);
+    let mut temperature = req_temperature.or(config.temperature);
+    let mut top_p = req_top_p.or(config.top_p);
     let stop_sequences: &[String] = sampling.map_or(&[], SamplingParams::stop_sequences);
+
+    let thinking_active = is_thinking_active(effective_thinking);
+    if !caps.sampling.supports_temperature
+        || (thinking_active && !caps.sampling.allows_sampling_with_thinking)
+    {
+        temperature = None;
+    }
+    if !caps.sampling.supports_top_p
+        || (thinking_active && !caps.sampling.allows_sampling_with_thinking)
+    {
+        top_p = None;
+    }
+    if caps.sampling.fixed_sampling_only {
+        temperature = temperature.filter(|&temp| (temp - 1.0).abs() <= FLOAT_EPSILON);
+        top_p = top_p.filter(|&nucleus| (nucleus - 0.99).abs() <= FLOAT_EPSILON);
+    }
+    if !caps.sampling.allows_temperature_and_top_p_together
+        && temperature.is_some()
+        && top_p.is_some()
+    {
+        // Prefer the caller's explicit request_options parameter when only top_p was requested;
+        // otherwise keep temperature and omit top_p so Claude models do not reject the body.
+        if req_top_p.is_some() && req_temperature.is_none() {
+            temperature = None;
+        } else {
+            top_p = None;
+        }
+    }
 
     let mut inference = Map::new();
     if let Some(tokens) = max_tokens {
@@ -87,11 +163,12 @@ pub(super) fn build_inference_config(
     if !stop_sequences.is_empty() {
         inference.insert("stopSequences".to_owned(), json!(stop_sequences));
     }
-    (!inference.is_empty()).then_some(Value::Object(inference))
+    Ok((!inference.is_empty()).then_some(Value::Object(inference)))
 }
 
 pub(super) fn apply_service_tier(
     config: &BedrockConfig,
+    caps: &BedrockModelCapabilities,
     request_options: Option<&ModelRequestOptions>,
     root: &mut Map<String, Value>,
 ) {
@@ -100,16 +177,19 @@ pub(super) fn apply_service_tier(
         .filter(|tier| *tier != ServiceTier::Default)
         .or(config.service_tier)
         .unwrap_or(ServiceTier::Default);
+    if !caps.supports_service_tier(effective_tier) {
+        return;
+    }
     if let Some(wire_tier) = bedrock_service_tier_wire(effective_tier) {
         root.insert("serviceTier".to_owned(), json!({ "type": wire_tier }));
     }
 }
 
-/// Apply `SamplingParams::top_k` into `additionalModelRequestFields` for model families whose
-/// Bedrock Converse schema supports top-k sampling (Anthropic Claude/Fable `top_k` and Amazon
-/// Nova `inferenceConfig.topK`).
+/// Apply `SamplingParams::top_k` into `additionalModelRequestFields` when supported by `caps`
+/// and permitted under the active thinking configuration.
 pub(super) fn apply_top_k_field(
-    model_id: &str,
+    caps: &BedrockModelCapabilities,
+    effective_thinking: Option<&BedrockThinkingConfig>,
     request_options: Option<&ModelRequestOptions>,
     additional_fields: &mut Option<Value>,
 ) {
@@ -119,25 +199,30 @@ pub(super) fn apply_top_k_field(
     else {
         return;
     };
-    let key = bedrock_foundation_key(model_id);
-    let is_anthropic = key.contains("claude") || key.contains("fable");
-    let is_nova = key.contains("amazon.nova") || key.contains("nova-");
-    if !is_anthropic && !is_nova {
+    if caps.sampling.fixed_sampling_only
+        || (is_thinking_active(effective_thinking) && !caps.sampling.allows_sampling_with_thinking)
+    {
         return;
     }
 
-    let fields = additional_fields.get_or_insert_with(|| Value::Object(Map::new()));
-    let Some(map) = fields.as_object_mut() else {
-        return;
-    };
-    if is_anthropic {
-        map.insert("top_k".to_owned(), json!(top_k));
-    } else {
-        let entry = map
-            .entry("inferenceConfig".to_owned())
-            .or_insert_with(|| Value::Object(Map::new()));
-        if let Some(inf_map) = entry.as_object_mut() {
-            inf_map.insert("topK".to_owned(), json!(top_k));
+    match caps.sampling.top_k_wire {
+        BedrockTopKWire::None => {}
+        BedrockTopKWire::AnthropicTopK => {
+            let fields = additional_fields.get_or_insert_with(|| Value::Object(Map::new()));
+            if let Some(map) = fields.as_object_mut() {
+                map.insert("top_k".to_owned(), json!(top_k));
+            }
+        }
+        BedrockTopKWire::AmazonNovaInferenceTopK => {
+            let fields = additional_fields.get_or_insert_with(|| Value::Object(Map::new()));
+            if let Some(map) = fields.as_object_mut() {
+                let entry = map
+                    .entry("inferenceConfig".to_owned())
+                    .or_insert_with(|| Value::Object(Map::new()));
+                if let Some(inf_map) = entry.as_object_mut() {
+                    inf_map.insert("topK".to_owned(), json!(top_k));
+                }
+            }
         }
     }
 }

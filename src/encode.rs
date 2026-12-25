@@ -396,6 +396,7 @@ pub fn encode_converse_request_with_options(
     }
     let active_image_resolver = opts.active_image_resolver();
     let model = effective_model(config, plan).to_owned();
+    let model_caps = crate::profiles::BedrockModelCapabilities::for_model(&model);
     let endpoint_url = config.endpoint_url_for_model(&model)?;
     let compat_key = config.compatibility_key_for_model(&model);
 
@@ -709,7 +710,7 @@ pub fn encode_converse_request_with_options(
 
     // Apply prompt cache checkpoints, capped by budget: the final user message, the end of the
     // history that the next turn repeats, then system.
-    let cache = resolve_cache_settings(config, opts.request_options);
+    let cache = resolve_cache_settings(config, &model_caps, opts.request_options);
     let mut cache_budget = cache.budget;
     if cache.enabled && cache_budget > 0 {
         if let Some(last_msg) = wire_messages.last_mut() {
@@ -802,11 +803,17 @@ pub fn encode_converse_request_with_options(
         root.insert("system".to_owned(), Value::Array(system_blocks));
     }
 
-    if let Some(inference) = build_inference_config(config, opts.request_options) {
+    if let Some(inference) = build_inference_config(
+        config,
+        &model_caps,
+        effective_thinking.as_ref(),
+        !plan.tools.is_empty(),
+        opts.request_options,
+    )? {
         root.insert("inferenceConfig".to_owned(), inference);
     }
 
-    apply_service_tier(config, opts.request_options, &mut root);
+    apply_service_tier(config, &model_caps, opts.request_options, &mut root);
 
     if let Some(tc) = tool_config_val {
         root.insert("toolConfig".to_owned(), tc);
@@ -842,7 +849,12 @@ pub fn encode_converse_request_with_options(
         config.prefix_mismatch_behavior,
         config.supports_output_config_effort,
     );
-    apply_top_k_field(&model, opts.request_options, &mut extra_fields);
+    apply_top_k_field(
+        &model_caps,
+        effective_thinking.as_ref(),
+        opts.request_options,
+        &mut extra_fields,
+    );
     if let Some(extra) = extra_fields {
         root.insert("additionalModelRequestFields".to_owned(), extra);
     }

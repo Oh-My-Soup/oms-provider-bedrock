@@ -5,6 +5,7 @@
 //! Mirrors upstream `oh-my-soup/packages/catalog/src/provider-models/bedrock-profiles.ts`
 //! and `amazon-bedrock.ts` region routing rules in pure Rust (`#![forbid(unsafe_code)]`).
 
+use oms_contracts::ServiceTier;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -345,8 +346,67 @@ pub enum BedrockReasoningApiKind {
     AmazonNovaTextOnly,
 }
 
+/// Wire placement for `SamplingParams::top_k` inside Bedrock Converse
+/// `additionalModelRequestFields`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BedrockTopKWire {
+    /// Model does not accept `top_k`.
+    #[default]
+    None,
+    /// Anthropic Claude wire field (`additionalModelRequestFields.top_k`).
+    AnthropicTopK,
+    /// Amazon Nova wire field (`additionalModelRequestFields.inferenceConfig.topK`).
+    AmazonNovaInferenceTopK,
+}
+
+/// Sampling parameter constraints for a Bedrock foundation model family.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "public serialized capability record; each flag represents an independent sampling constraint"
+)]
+pub struct BedrockSamplingCapabilities {
+    /// Whether the model accepts `inferenceConfig.temperature`.
+    pub supports_temperature: bool,
+    /// Whether the model accepts `inferenceConfig.topP`.
+    pub supports_top_p: bool,
+    /// Whether `temperature` and `topP` may both be sent in the same request.
+    pub allows_temperature_and_top_p_together: bool,
+    /// Claude 4.7+ / Fable 5 / Claude 5 models that reject `top_k` and only accept fixed
+    /// `temperature == 1.0` or `top_p == 0.99` even without thinking.
+    pub fixed_sampling_only: bool,
+    /// Whether `temperature`, `topP`, and `top_k` may be sent while extended/adaptive thinking is active.
+    pub allows_sampling_with_thinking: bool,
+    /// Wire placement for `top_k` when supported.
+    pub top_k_wire: BedrockTopKWire,
+}
+
+impl Default for BedrockSamplingCapabilities {
+    fn default() -> Self {
+        Self {
+            supports_temperature: true,
+            supports_top_p: true,
+            allows_temperature_and_top_p_together: true,
+            fixed_sampling_only: false,
+            allows_sampling_with_thinking: true,
+            top_k_wire: BedrockTopKWire::None,
+        }
+    }
+}
+
+/// Supported Amazon Bedrock Converse `serviceTier` values for a model family.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BedrockServiceTierCapabilities {
+    /// Whether `serviceTier: {"type": "priority"}` is accepted.
+    pub supports_priority: bool,
+    /// Whether `serviceTier: {"type": "flex"}` is accepted.
+    pub supports_flex: bool,
+}
+
 /// Per-model capability profile driving request encoding, thinking configuration,
-/// prompt caching, tool-choice conflict resolution, and image hoisting on Amazon Bedrock.
+/// prompt caching, tool-choice conflict resolution, sampling, service tiers, and image hoisting
+/// on Amazon Bedrock.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[expect(
     clippy::struct_excessive_bools,
@@ -376,6 +436,12 @@ pub struct BedrockModelCapabilities {
     pub requires_tool_result_image_hoisting: bool,
     /// Nominal default context window in tokens.
     pub default_context_window: u64,
+    /// Model-specific sampling parameter constraints.
+    #[serde(default)]
+    pub sampling: BedrockSamplingCapabilities,
+    /// Model-specific Bedrock `serviceTier` support (`priority` / `flex`).
+    #[serde(default)]
+    pub service_tiers: BedrockServiceTierCapabilities,
 }
 
 impl Default for BedrockModelCapabilities {
@@ -393,11 +459,22 @@ impl Default for BedrockModelCapabilities {
             supports_forced_tool_choice: true,
             requires_tool_result_image_hoisting: false,
             default_context_window: 128_000,
+            sampling: BedrockSamplingCapabilities::default(),
+            service_tiers: BedrockServiceTierCapabilities::default(),
         }
     }
 }
 
 impl BedrockModelCapabilities {
+    /// Returns `true` when this model accepts the non-default Bedrock `serviceTier` mapped from `tier`.
+    pub const fn supports_service_tier(&self, tier: ServiceTier) -> bool {
+        match tier {
+            ServiceTier::Default => true,
+            ServiceTier::Fast | ServiceTier::UltraFast => self.service_tiers.supports_priority,
+            ServiceTier::Slow => self.service_tiers.supports_flex,
+        }
+    }
+
     /// Derive [`BedrockModelCapabilities`] from a Bedrock model ID, inference profile ID, or ARN.
     pub fn for_model(model_id: &str) -> Self {
         let key = bedrock_foundation_key(model_id);
@@ -418,6 +495,27 @@ impl BedrockModelCapabilities {
             let is_claude_3_7 = key.contains("3-7") || key.contains("3.7");
             let is_claude_3_5 = key.contains("3-5") || key.contains("3.5");
 
+            let claude_sampling_standard = BedrockSamplingCapabilities {
+                supports_temperature: true,
+                supports_top_p: true,
+                allows_temperature_and_top_p_together: false,
+                fixed_sampling_only: false,
+                allows_sampling_with_thinking: false,
+                top_k_wire: BedrockTopKWire::AnthropicTopK,
+            };
+            let claude_sampling_fixed = BedrockSamplingCapabilities {
+                supports_temperature: true,
+                supports_top_p: true,
+                allows_temperature_and_top_p_together: false,
+                fixed_sampling_only: true,
+                allows_sampling_with_thinking: false,
+                top_k_wire: BedrockTopKWire::None,
+            };
+            let claude_service_tiers = BedrockServiceTierCapabilities {
+                supports_priority: true,
+                supports_flex: false,
+            };
+
             if is_claude_4_7_or_fable {
                 return Self {
                     reasoning_api: BedrockReasoningApiKind::AnthropicAdaptive,
@@ -432,6 +530,8 @@ impl BedrockModelCapabilities {
                     supports_forced_tool_choice: false,
                     requires_tool_result_image_hoisting: false,
                     default_context_window: 200_000,
+                    sampling: claude_sampling_fixed,
+                    service_tiers: claude_service_tiers,
                 };
             }
             if is_claude_4_6 {
@@ -448,6 +548,8 @@ impl BedrockModelCapabilities {
                     supports_forced_tool_choice: true,
                     requires_tool_result_image_hoisting: false,
                     default_context_window: 200_000,
+                    sampling: claude_sampling_standard,
+                    service_tiers: claude_service_tiers,
                 };
             }
             if is_claude_4_5 || is_claude_4_0 {
@@ -464,6 +566,8 @@ impl BedrockModelCapabilities {
                     supports_forced_tool_choice: true,
                     requires_tool_result_image_hoisting: false,
                     default_context_window: 200_000,
+                    sampling: claude_sampling_standard,
+                    service_tiers: claude_service_tiers,
                 };
             }
             if is_claude_3_7 {
@@ -482,6 +586,8 @@ impl BedrockModelCapabilities {
                     supports_forced_tool_choice: true,
                     requires_tool_result_image_hoisting: false,
                     default_context_window: 200_000,
+                    sampling: claude_sampling_standard,
+                    service_tiers: claude_service_tiers,
                 };
             }
             return Self {
@@ -497,6 +603,11 @@ impl BedrockModelCapabilities {
                 supports_forced_tool_choice: true,
                 requires_tool_result_image_hoisting: false,
                 default_context_window: 200_000,
+                sampling: claude_sampling_standard,
+                service_tiers: BedrockServiceTierCapabilities {
+                    supports_priority: false,
+                    supports_flex: false,
+                },
             };
         }
 
@@ -520,6 +631,11 @@ impl BedrockModelCapabilities {
                 supports_forced_tool_choice: true,
                 requires_tool_result_image_hoisting: true,
                 default_context_window: context_window,
+                sampling: BedrockSamplingCapabilities::default(),
+                service_tiers: BedrockServiceTierCapabilities {
+                    supports_priority: true,
+                    supports_flex: true,
+                },
             };
         }
 
@@ -538,6 +654,11 @@ impl BedrockModelCapabilities {
                 supports_forced_tool_choice: true,
                 requires_tool_result_image_hoisting: true,
                 default_context_window: 256_000,
+                sampling: BedrockSamplingCapabilities::default(),
+                service_tiers: BedrockServiceTierCapabilities {
+                    supports_priority: true,
+                    supports_flex: true,
+                },
             };
         }
 
@@ -561,6 +682,14 @@ impl BedrockModelCapabilities {
                 supports_forced_tool_choice: true,
                 requires_tool_result_image_hoisting: true,
                 default_context_window: context_window,
+                sampling: BedrockSamplingCapabilities {
+                    top_k_wire: BedrockTopKWire::AmazonNovaInferenceTopK,
+                    ..BedrockSamplingCapabilities::default()
+                },
+                service_tiers: BedrockServiceTierCapabilities {
+                    supports_priority: true,
+                    supports_flex: true,
+                },
             };
         }
 
@@ -579,6 +708,8 @@ impl BedrockModelCapabilities {
                 supports_forced_tool_choice: false,
                 requires_tool_result_image_hoisting: true,
                 default_context_window: 128_000,
+                sampling: BedrockSamplingCapabilities::default(),
+                service_tiers: BedrockServiceTierCapabilities::default(),
             };
         }
 
@@ -596,6 +727,8 @@ impl BedrockModelCapabilities {
             supports_forced_tool_choice: true,
             requires_tool_result_image_hoisting: true,
             default_context_window: 128_000,
+            sampling: BedrockSamplingCapabilities::default(),
+            service_tiers: BedrockServiceTierCapabilities::default(),
         }
     }
 

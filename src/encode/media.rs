@@ -74,10 +74,19 @@ pub(super) enum ActiveImageResolver<'a> {
     None,
 }
 
-/// Map a canonical raster MIME media type (`image/png`, `image/jpeg`, `image/webp`, `image/gif`)
-/// to a Bedrock Converse `image.format` string.
+fn normalize_bedrock_media_type(media_type: &str) -> &str {
+    let trimmed = media_type.trim();
+    if trimmed.eq_ignore_ascii_case("image/jpg") {
+        "image/jpeg"
+    } else {
+        trimmed
+    }
+}
+
+/// Map a canonical raster MIME media type (`image/png`, `image/jpeg`, `image/jpg`, `image/webp`,
+/// `image/gif`) to a Bedrock Converse `image.format` string.
 pub fn bedrock_image_format(media_type: &str) -> Option<&'static str> {
-    validate_image_media_type(media_type)
+    validate_image_media_type(normalize_bedrock_media_type(media_type))
         .ok()
         .map(AllowedImageMime::short_format)
 }
@@ -85,29 +94,37 @@ pub fn bedrock_image_format(media_type: &str) -> Option<&'static str> {
 /// Resolve and encode an [`oms_contracts::ContentBlock::ImageRef`] into a native Bedrock Converse
 /// `image` block via [`resolve_and_encode_image_ref`].
 ///
-/// Fails closed with [`BedrockError::ImageEncode`] on invalid MIME types (even without a
-/// resolver), empty or oversized payloads, missing blobs when a resolver is configured, or
-/// SHA-256 content digest mismatches. Returns `Ok(None)` **only** when no resolver is configured
-/// and `media_type` is allowlisted, so callers can emit an explicit text placeholder.
+/// Returns `Ok(None)` so callers emit an explicit text placeholder when no resolver is configured,
+/// when the media type is unsupported, or when the payload is missing, empty, or exceeds the size
+/// limit — preventing historical images from blocking subsequent turns of a session. SHA-256
+/// content digest mismatches still fail closed with [`BedrockError::ImageEncode`].
 pub(super) fn encode_image_ref_block(
     blob_ref: &BlobRef,
     media_type: &str,
     resolver: ActiveImageResolver<'_>,
 ) -> Result<Option<Value>, BedrockError> {
-    match resolver {
+    let normalized_media_type = normalize_bedrock_media_type(media_type);
+    let encoded_result = match resolver {
         ActiveImageResolver::Payload(payload_resolver) => {
-            let encoded =
-                resolve_and_encode_image_ref(blob_ref, media_type, payload_resolver, None)?;
-            Ok(Some(encoded.to_bedrock_image_block()))
+            resolve_and_encode_image_ref(blob_ref, normalized_media_type, payload_resolver, None)
         }
         ActiveImageResolver::Legacy(legacy_resolver) => {
             let adapter = LegacyImageBlobAdapter(legacy_resolver);
-            let encoded = resolve_and_encode_image_ref(blob_ref, media_type, &adapter, None)?;
-            Ok(Some(encoded.to_bedrock_image_block()))
+            resolve_and_encode_image_ref(blob_ref, normalized_media_type, &adapter, None)
         }
-        ActiveImageResolver::None => {
-            let _ = validate_image_media_type(media_type)?;
-            Ok(None)
-        }
+        ActiveImageResolver::None => return Ok(None),
+    };
+    match encoded_result {
+        Ok(encoded) => Ok(Some(encoded.to_bedrock_image_block())),
+        Err(ImageEncodeError::DigestMismatch(mismatch)) => Err(BedrockError::ImageEncode(
+            ImageEncodeError::DigestMismatch(mismatch),
+        )),
+        Err(
+            ImageEncodeError::MissingPayload { .. }
+            | ImageEncodeError::EmptyPayload { .. }
+            | ImageEncodeError::PayloadTooLarge { .. }
+            | ImageEncodeError::UnsupportedMediaType { .. }
+            | ImageEncodeError::NotContentAddressed { .. },
+        ) => Ok(None),
     }
 }

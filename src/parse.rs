@@ -6,11 +6,12 @@
 //! using [`crate::bedrock_stream_exception_status`], enforces RFC-0001 B4 `toolUseId` uniqueness
 //! BEFORE emitting `ToolCallProposed` or `Completed`, tracks `contentBlockStop` so truncated
 //! `max_tokens` tool calls never fail with bogus JSON errors or fabricate empty `{}` proposals,
-//! returns no content for refusals and guardrail stops, defers `RequestAcknowledged` until the
-//! first committed frame so retries never duplicate acknowledgments, suppresses `__no_tools__` sentinel tool calls when injected, supports
-//! dual-form summary+redacted reasoning, parses `input_transformations`, tracks
-//! `cacheWriteInputTokens`, and persists verbatim signed `reasoningContent` into durable
-//! `ReplayAttachment`s.
+//! returns no content for refusals and guardrail stops, routes lifecycle events through the
+//! shared [`oms_provider_support::retry::EventGate`] so the first `RequestAcknowledged` arrives
+//! immediately while retries never duplicate acknowledgments or terminal events, suppresses
+//! `__no_tools__` sentinel tool calls when injected, supports dual-form summary+redacted
+//! reasoning, parses `input_transformations`, tracks `cacheWriteInputTokens`, and persists
+//! verbatim signed `reasoningContent` into durable `ReplayAttachment`s.
 
 mod helpers;
 
@@ -21,7 +22,7 @@ use oms_contracts::{
     PROVIDER_ATTACHMENT_VERSION, ProviderCallId, ProviderEvent, ProviderFinishReason,
     ReplayAttachment, ReplayCompatibilityKey, ReplayMode, TokenUsage, ToolCallSpec, TurnId,
 };
-use oms_provider_support::retry::has_visible_assistant_content;
+use oms_provider_support::retry::EventGate;
 use oms_sdk::SdkError;
 use serde_json::Value;
 use tokio::sync::mpsc;
@@ -72,13 +73,6 @@ pub struct ParseStreamOutcome {
 
 /// Removes the active credentials from upstream error text before it is truncated.
 pub(crate) type UpstreamScrub<'a> = &'a (dyn Fn(&str) -> String + Send + Sync);
-
-/// Internal parse outcome pairing [`ParseStreamOutcome`] with any terminal events deferred so
-/// benign empty-completion retries never emit duplicate `RequestAcknowledged`/`UsageUpdate`/`Completed`.
-pub(crate) struct ParsedStreamInternal {
-    pub outcome: ParseStreamOutcome,
-    pub deferred_events: Vec<ProviderEvent>,
-}
 
 enum InProgressBlock {
     Text {
@@ -177,18 +171,18 @@ where
 {
     let mut decoder = EventStreamDecoder::new();
     let mut state = ConverseStreamState::default();
+    let mut gate = EventGate::passthrough(event_tx);
     for chunk in chunks {
         for frame in decoder.push(chunk)? {
             state
-                .handle_frame(frame, ctx, event_tx, &str::to_owned)
+                .handle_frame(frame, ctx, &mut gate, &str::to_owned)
                 .await?;
         }
     }
     check_stream_end(&mut decoder)?;
     state
-        .finalize(ctx, options, call_ids, replay_store, event_tx, false)
+        .finalize(ctx, options, call_ids, replay_store, event_tx, &mut gate)
         .await
-        .map(|parsed| parsed.outcome)
 }
 
 /// Incrementally parse live HTTP response chunks arriving from an async
@@ -203,38 +197,38 @@ pub async fn parse_converse_stream_receiver(
     event_tx: &mpsc::Sender<ProviderEvent>,
     emitted_any_observable: &mut bool,
 ) -> Result<ParseStreamOutcome, BedrockError> {
-    parse_converse_stream_receiver_internal(
+    let mut gate = EventGate::passthrough(event_tx);
+    let outcome = parse_converse_stream_receiver_gated(
         chunks,
         ctx,
         options,
         call_ids,
         replay_store,
         event_tx,
-        emitted_any_observable,
-        false,
+        &mut gate,
         &str::to_owned,
     )
-    .await
-    .map(|parsed| parsed.outcome)
+    .await;
+    *emitted_any_observable = gate.emitted_any_delta();
+    outcome
 }
 
-/// [`parse_converse_stream_receiver`] with upstream error scrubbing and optional deferral of
-/// terminal events on benign empty completions so pre-delta retries emit zero duplicates.
+/// [`parse_converse_stream_receiver`] routed through a caller-supplied [`EventGate`] with
+/// upstream error scrubbing so pre-delta retries emit zero duplicate lifecycle events.
 #[expect(
     clippy::too_many_arguments,
-    reason = "the public signature of `parse_converse_stream_receiver` plus deferral and scrubber hooks"
+    reason = "the public signature of `parse_converse_stream_receiver` plus shared EventGate and scrubber hooks"
 )]
-pub(crate) async fn parse_converse_stream_receiver_internal(
+pub(crate) async fn parse_converse_stream_receiver_gated(
     mut chunks: mpsc::Receiver<Result<Vec<u8>, SdkError>>,
     ctx: &ParseContext,
     options: &ParseOptions,
     call_ids: &LogicalCallIdAllocator,
     replay_store: Option<&dyn ReplayPayloadStore>,
     event_tx: &mpsc::Sender<ProviderEvent>,
-    emitted_any_observable: &mut bool,
-    defer_empty_completion_events: bool,
+    gate: &mut EventGate<'_>,
     scrub: UpstreamScrub<'_>,
-) -> Result<ParsedStreamInternal, BedrockError> {
+) -> Result<ParseStreamOutcome, BedrockError> {
     let mut decoder = EventStreamDecoder::new();
     let mut state = ConverseStreamState::default();
 
@@ -242,27 +236,14 @@ pub(crate) async fn parse_converse_stream_receiver_internal(
         let chunk = chunk_res.map_err(BedrockError::Broker)?;
         let frames = decoder.push(&chunk)?;
         for frame in frames {
-            let res = state.handle_frame(frame, ctx, event_tx, scrub).await;
-            *emitted_any_observable = state.emitted_any_observable;
-            res?;
+            state.handle_frame(frame, ctx, gate, scrub).await?;
         }
     }
     check_stream_end(&mut decoder)?;
 
-    let parsed = state
-        .finalize(
-            ctx,
-            options,
-            call_ids,
-            replay_store,
-            event_tx,
-            defer_empty_completion_events,
-        )
-        .await;
-    if let Ok(done) = &parsed {
-        *emitted_any_observable = done.outcome.emitted_any_delta;
-    }
-    parsed
+    state
+        .finalize(ctx, options, call_ids, replay_store, event_tx, gate)
+        .await
 }
 
 /// Report a stream that was cut off inside a frame like one that was cut off between two frames.
@@ -275,14 +256,8 @@ fn check_stream_end(decoder: &mut EventStreamDecoder) -> Result<(), BedrockError
 #[derive(Default)]
 struct ConverseStreamState {
     acknowledged: bool,
-    /// Buffered `RequestAcknowledged` held until the first committed content/usage/stop
-    /// event so a `messageStart` immediately followed by a retryable exception or benign empty
-    /// completion never emits duplicate acknowledgments across retries.
-    pending_ack: Option<ProviderEvent>,
-    /// Buffered `UsageUpdate` held until output commits when no deltas have been emitted yet.
+    /// Buffered `UsageUpdate` held until output commits or non-empty finalization begins.
     pending_usage: Option<TokenUsage>,
-    /// `true` once ANY externally observable [`ProviderEvent`] has been sent to `event_tx`.
-    emitted_any_observable: bool,
     saw_message_stop: bool,
     stop_reason: Option<String>,
     input_transformations: Option<Value>,
@@ -295,44 +270,11 @@ struct ConverseStreamState {
 }
 
 impl ConverseStreamState {
-    async fn flush_pending_ack(
-        &mut self,
-        event_tx: &mpsc::Sender<ProviderEvent>,
-    ) -> Result<(), BedrockError> {
-        if let Some(ack) = self.pending_ack.take() {
-            self.emitted_any_observable = true;
-            send_event(event_tx, ack).await?;
-        }
-        Ok(())
-    }
-
-    async fn flush_pending_ack_and_usage(
-        &mut self,
-        event_tx: &mpsc::Sender<ProviderEvent>,
-    ) -> Result<(), BedrockError> {
-        self.flush_pending_ack(event_tx).await?;
-        if let Some(usage) = self.pending_usage.take() {
-            self.emitted_any_observable = true;
-            send_event(event_tx, ProviderEvent::UsageUpdate(usage)).await?;
-        }
-        Ok(())
-    }
-
-    async fn emit_observable(
-        &mut self,
-        event_tx: &mpsc::Sender<ProviderEvent>,
-        event: ProviderEvent,
-    ) -> Result<(), BedrockError> {
-        self.flush_pending_ack(event_tx).await?;
-        self.emitted_any_observable = true;
-        send_event(event_tx, event).await
-    }
-
     async fn handle_frame(
         &mut self,
         frame: EventStreamMessage,
         ctx: &ParseContext,
-        event_tx: &mpsc::Sender<ProviderEvent>,
+        gate: &mut EventGate<'_>,
         scrub: UpstreamScrub<'_>,
     ) -> Result<(), BedrockError> {
         let message_type = frame.message_type().unwrap_or("");
@@ -385,10 +327,11 @@ impl ConverseStreamState {
                 }
                 if !self.acknowledged {
                     self.acknowledged = true;
-                    self.pending_ack = Some(ProviderEvent::RequestAcknowledged {
+                    gate.send(ProviderEvent::RequestAcknowledged {
                         response_id: ctx.response_id.clone(),
                         acknowledged_at_unix_ms: ctx.now_unix_ms,
-                    });
+                    })
+                    .await?;
                 }
             }
             "contentBlockStart" => {
@@ -452,12 +395,9 @@ impl ConverseStreamState {
                         buf.push_str(text);
                     }
                     if !text.is_empty() {
-                        self.emit_observable(
-                            event_tx,
-                            ProviderEvent::TextDelta {
-                                delta: text.to_owned(),
-                            },
-                        )
+                        gate.send(ProviderEvent::TextDelta {
+                            delta: text.to_owned(),
+                        })
                         .await?;
                     }
                 } else if let Some(tu) = delta.get("toolUse").and_then(Value::as_object) {
@@ -501,11 +441,8 @@ impl ConverseStreamState {
                         }
                     }
                     if let Some(delta_text) = reasoning_delta_to_emit {
-                        self.emit_observable(
-                            event_tx,
-                            ProviderEvent::ReasoningDelta { delta: delta_text },
-                        )
-                        .await?;
+                        gate.send(ProviderEvent::ReasoningDelta { delta: delta_text })
+                            .await?;
                     }
                 }
             }
@@ -552,9 +489,8 @@ impl ConverseStreamState {
                         .uncached_input_tokens
                         .saturating_add(self.usage.cached_input_tokens)
                         .saturating_add(self.cache_write_input_tokens);
-                    if self.emitted_any_observable {
-                        self.emit_observable(event_tx, ProviderEvent::UsageUpdate(self.usage))
-                            .await?;
+                    if gate.emitted_any_delta() {
+                        gate.send(ProviderEvent::UsageUpdate(self.usage)).await?;
                     } else {
                         self.pending_usage = Some(self.usage);
                     }
@@ -587,8 +523,8 @@ impl ConverseStreamState {
         call_ids: &LogicalCallIdAllocator,
         replay_store: Option<&dyn ReplayPayloadStore>,
         event_tx: &mpsc::Sender<ProviderEvent>,
-        defer_empty_completion_events: bool,
-    ) -> Result<ParsedStreamInternal, BedrockError> {
+        gate: &mut EventGate<'_>,
+    ) -> Result<ParseStreamOutcome, BedrockError> {
         if !self.saw_message_stop {
             return Err(BedrockError::IncompleteStream(
                 "Bedrock stream closed before a terminal messageStop event was received".to_owned(),
@@ -600,7 +536,9 @@ impl ConverseStreamState {
             finish_reason,
             ProviderFinishReason::ContentFilter | ProviderFinishReason::Refusal
         ) {
-            self.flush_pending_ack_and_usage(event_tx).await?;
+            if let Some(usage) = self.pending_usage.take() {
+                gate.send(ProviderEvent::UsageUpdate(usage)).await?;
+            }
             let reason = self.stop_reason.as_deref().unwrap_or("content_filtered");
             let summary = if finish_reason == ProviderFinishReason::Refusal {
                 "The model refused to answer"
@@ -611,13 +549,10 @@ impl ConverseStreamState {
                 Some(note) => format!("{summary} ({reason}): {note}"),
                 None => format!("{summary} ({reason})"),
             };
-            self.emit_observable(
-                event_tx,
-                ProviderEvent::RefusalDiagnostic {
-                    message: detail,
-                    provider_code: Some(reason.to_owned()),
-                },
-            )
+            gate.send(ProviderEvent::RefusalDiagnostic {
+                message: detail,
+                provider_code: Some(reason.to_owned()),
+            })
             .await?;
 
             // Blocked or refused output never becomes an assistant turn, so it is not replayed
@@ -631,15 +566,12 @@ impl ConverseStreamState {
                 replay_attachments: Vec::new(),
                 continuation: None,
             };
-            send_event(event_tx, ProviderEvent::Completed(result.clone())).await?;
-            return Ok(ParsedStreamInternal {
-                outcome: ParseStreamOutcome {
-                    turn_result: result,
-                    cache_write_input_tokens: self.cache_write_input_tokens,
-                    input_transformations: self.input_transformations,
-                    emitted_any_delta: true,
-                },
-                deferred_events: Vec::new(),
+            gate.send(ProviderEvent::Completed(result.clone())).await?;
+            return Ok(ParseStreamOutcome {
+                turn_result: result,
+                cache_write_input_tokens: self.cache_write_input_tokens,
+                input_transformations: self.input_transformations,
+                emitted_any_delta: gate.emitted_any_delta(),
             });
         }
 
@@ -657,6 +589,27 @@ impl ConverseStreamState {
         let mut pending_tool_calls: Vec<(ToolCallSpec, String)> = Vec::new();
         let mut seen_native_tool_ids: HashMap<String, LogicalCallId> = HashMap::new();
         let mut suppressed_sentinel_tool = false;
+
+        // Flush pending UsageUpdate directly BEFORE Phase 1 tool-call validation unless this
+        // response is a candidate benign empty completion that the retry loop may discard.
+        // RequestAcknowledged was already forwarded immediately on `messageStart`, so malformed
+        // tool calls still deliver both acknowledgement and usage to the runtime.
+        let has_candidate_tool_use = self.blocks.values().any(|block| {
+            matches!(
+                block,
+                InProgressBlock::ToolUse { name, .. }
+                    if !(options.sentinel_injected && name == BEDROCK_NO_TOOLS_SENTINEL)
+            )
+        });
+        if gate.emitted_any_delta()
+            || has_candidate_tool_use
+            || finish_reason != ProviderFinishReason::Stop
+            || self.usage.output_tokens > 1
+        {
+            if let Some(usage) = self.pending_usage.take() {
+                send_event(event_tx, ProviderEvent::UsageUpdate(usage)).await?;
+            }
+        }
 
         // Phase 1: Validate all blocks & enforce RFC-0001 B4 BEFORE emitting any ToolCallProposed!
         for (block_idx, block) in std::mem::take(&mut self.blocks) {
@@ -821,53 +774,14 @@ impl ConverseStreamState {
             finish_reason
         };
 
-        // When empty-completion retries are active and no output/tool/reasoning attachment was
-        // produced, defer terminal events so a discarded empty attempt leaks zero duplicate events.
-        if defer_empty_completion_events
-            && !self.emitted_any_observable
-            && pending_tool_calls.is_empty()
-            && signed_reasoning_records.is_empty()
-            && effective_finish == ProviderFinishReason::Stop
-            && self.usage.output_tokens <= 1
-        {
-            let candidate = oms_contracts::ProviderTurnResult {
-                response_id: ctx.response_id.clone(),
-                assistant_content: assistant_content.clone(),
-                tool_calls: Vec::new(),
-                finish_reason: effective_finish,
-                usage: self.usage,
-                replay_attachments: Vec::new(),
-                continuation: None,
-            };
-            if !has_visible_assistant_content(&candidate) {
-                let mut deferred_events = Vec::with_capacity(3);
-                if let Some(ack) = self.pending_ack.take() {
-                    deferred_events.push(ack);
-                }
-                if let Some(usage) = self.pending_usage.take() {
-                    deferred_events.push(ProviderEvent::UsageUpdate(usage));
-                }
-                deferred_events.push(ProviderEvent::Completed(candidate.clone()));
-                return Ok(ParsedStreamInternal {
-                    outcome: ParseStreamOutcome {
-                        turn_result: candidate,
-                        cache_write_input_tokens: self.cache_write_input_tokens,
-                        input_transformations: self.input_transformations,
-                        emitted_any_delta: false,
-                    },
-                    deferred_events,
-                });
-            }
+        if let Some(usage) = self.pending_usage.take() {
+            gate.send(ProviderEvent::UsageUpdate(usage)).await?;
         }
-
-        self.flush_pending_ack_and_usage(event_tx).await?;
 
         // Phase 2: All B4 checks succeeded — emit ToolCallProposed + ToolCallArgumentsDelta.
         let mut tool_calls = Vec::with_capacity(pending_tool_calls.len());
         let mut correlations = Vec::with_capacity(pending_tool_calls.len());
-        let mut emitted_any_observable = self.emitted_any_observable;
         for (spec, raw_args) in pending_tool_calls {
-            emitted_any_observable = true;
             let logical_id = spec.logical_call_id;
             if let Some(ref pid) = spec.provider_call_id {
                 correlations.push(BedrockCallCorrelation {
@@ -877,14 +791,12 @@ impl ConverseStreamState {
                     tool_name: spec.tool_name.clone(),
                 });
             }
-            send_event(event_tx, ProviderEvent::ToolCallProposed(spec.clone())).await?;
-            send_event(
-                event_tx,
-                ProviderEvent::ToolCallArgumentsDelta {
-                    logical_call_id: logical_id,
-                    delta_json: raw_args,
-                },
-            )
+            gate.send(ProviderEvent::ToolCallProposed(spec.clone()))
+                .await?;
+            gate.send(ProviderEvent::ToolCallArgumentsDelta {
+                logical_call_id: logical_id,
+                delta_json: raw_args,
+            })
             .await?;
             tool_calls.push(spec);
         }
@@ -915,12 +827,8 @@ impl ConverseStreamState {
                 payload_ref,
                 replay_mode: ReplayMode::SignedBlock,
             };
-            emitted_any_observable = true;
-            send_event(
-                event_tx,
-                ProviderEvent::ReplayAttachmentProduced(attachment.clone()),
-            )
-            .await?;
+            gate.send(ProviderEvent::ReplayAttachmentProduced(attachment.clone()))
+                .await?;
             replay_attachments.push(attachment);
         }
 
@@ -944,12 +852,8 @@ impl ConverseStreamState {
                 payload_ref,
                 replay_mode: ReplayMode::CorrelationMetadata,
             };
-            emitted_any_observable = true;
-            send_event(
-                event_tx,
-                ProviderEvent::ReplayAttachmentProduced(attachment.clone()),
-            )
-            .await?;
+            gate.send(ProviderEvent::ReplayAttachmentProduced(attachment.clone()))
+                .await?;
             replay_attachments.push(attachment);
         }
 
@@ -963,15 +867,12 @@ impl ConverseStreamState {
             continuation: None,
         };
 
-        send_event(event_tx, ProviderEvent::Completed(result.clone())).await?;
-        Ok(ParsedStreamInternal {
-            outcome: ParseStreamOutcome {
-                turn_result: result,
-                cache_write_input_tokens: self.cache_write_input_tokens,
-                input_transformations: self.input_transformations,
-                emitted_any_delta: emitted_any_observable,
-            },
-            deferred_events: Vec::new(),
+        gate.send(ProviderEvent::Completed(result.clone())).await?;
+        Ok(ParseStreamOutcome {
+            turn_result: result,
+            cache_write_input_tokens: self.cache_write_input_tokens,
+            input_transformations: self.input_transformations,
+            emitted_any_delta: gate.emitted_any_delta(),
         })
     }
 }

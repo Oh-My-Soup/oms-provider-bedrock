@@ -6,7 +6,8 @@ use std::{cmp::Reverse, fmt};
 use oms_contracts::{ContractError, LogicalCallId};
 use oms_provider_support::{
     ImageEncodeError, LogicalCallIdsExhausted, REDACTED_CREDENTIAL, ReplayDigestMismatch,
-    UnresolvedContribution, WireCallIdConflict, retry::is_retryable_http_status,
+    UnresolvedContribution, WireCallIdConflict,
+    retry::{StreamReceiverClosed, is_retryable_http_status},
 };
 use oms_sdk::SdkError;
 use thiserror::Error;
@@ -220,6 +221,12 @@ impl From<WireCallIdConflict> for BedrockError {
 impl From<ReplayDigestMismatch> for BedrockError {
     fn from(error: ReplayDigestMismatch) -> Self {
         Self::ReplayIntegrityError(error.to_string())
+    }
+}
+
+impl From<StreamReceiverClosed> for BedrockError {
+    fn from(_: StreamReceiverClosed) -> Self {
+        Self::StreamReceiverClosed
     }
 }
 

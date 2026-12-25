@@ -1388,7 +1388,8 @@ async fn test_7_b5_http_302_redirect_rejected_fail_closed_and_debug_redacted() {
     let http_broker = Arc::new(
         ScopedHttpCredentialBroker::new(LiveEpochFence::initial())
             .unwrap()
-            .with_redactor(redactor),
+            .with_redactor(redactor)
+            .unwrap(),
     );
     http_broker
         .register_secret(

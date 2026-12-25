@@ -1,13 +1,15 @@
-//! Wave 1A `[P0-01]` parity regression suite for `oms-provider-bedrock`:
+//! Regression suite for `oms-provider-bedrock` pre-delta retries, multimodal image encoding,
+//! and capability-aware `ModelRequestOptions`:
 //! - Shared pre-delta transient HTTP retries (`408`/`424`/`429`/`500`/`502`/`503`/`504`/`529`)
 //!   with `Retry-After` / `retry-after-ms` honoring and `x-should-retry` / zero-quota guards
 //! - Strict post-delta no-retry invariant (`R9`, `R13`) and brokered `RedirectPolicy::DenyAll` (`R19`)
-//! - Safe benign empty-completion retry via `evaluate_empty_completion_retry` with zero duplicate
-//!   downstream events
-//! - Real multimodal `ImageRef` native Bedrock Converse wire encoding via `ImagePayloadResolver`
-//!   plus fail-closed invalid-MIME, oversized, missing, empty, and digest-mismatch rejection
-//! - Wave 0 `ModelRequestOptions` (`ServiceTier`, `CacheRetention`, `SamplingParams`) through
-//!   `Provider::stream_turn_with_options` and `ProviderRequestEnvelope`.
+//! - Safe benign empty-completion retry with zero duplicate downstream events, plus prompt
+//!   `RequestAcknowledged` and `UsageUpdate` delivery on malformed tool-call responses
+//! - Real multimodal `ImageRef` native Bedrock Converse wire encoding (`image/png`, `image/jpeg`,
+//!   `image/jpg`, `image/webp`, `image/gif`) with text placeholder fallback for unresolvable
+//!   images and fail-closed SHA-256 digest mismatch rejection
+//! - Capability-aware `ModelRequestOptions` (`ServiceTier`, `CacheRetention`, `SamplingParams`)
+//!   through `Provider::stream_turn_with_options` and `ProviderRequestEnvelope`.
 
 #![forbid(unsafe_code)]
 #![allow(clippy::let_underscore_must_use, reason = "test code")]
@@ -33,10 +35,9 @@ use oms_provider_bedrock::{
     AwsBrokerSecretEntry, AwsCredentials, BedrockAdaptiveEffort, BedrockAuthMode, BedrockConfig,
     BedrockConverseProvider, BedrockError, BedrockPromptCacheTtl, BedrockThinkingConfig,
     EncodeOptions, FixedClock, ImageEncodeError, ImagePayloadLookup, ImagePayloadResolver,
-    InMemoryImagePayloadResolver, MAX_INLINE_IMAGE_BYTES, RetryPolicy, ScopedAwsCredentialBroker,
-    bedrock_image_format, bedrock_service_tier_wire, encode_converse_request_with_options,
-    encode_eventstream_exception, encode_eventstream_json_event, is_retryable_status,
-    resolve_bedrock_converse_endpoint,
+    InMemoryImagePayloadResolver, RetryPolicy, ScopedAwsCredentialBroker, bedrock_image_format,
+    bedrock_service_tier_wire, encode_converse_request_with_options, encode_eventstream_exception,
+    encode_eventstream_json_event, is_retryable_status, resolve_bedrock_converse_endpoint,
 };
 use oms_sdk::{Provider, SdkError};
 use oms_security_runtime::{
@@ -131,8 +132,8 @@ fn build_plan(model: &str, messages: Vec<CanonicalMessage>) -> ProviderRequestPl
         projection_constraints: None,
         cache_routing_key: None,
         prefix_fingerprint: None,
-        authorization_domain: AuthorizationDomain::new("domain-wave1a").unwrap(),
-        plan_digest: ContentDigest::sha256_of(b"wave1a-plan"),
+        authorization_domain: AuthorizationDomain::new("domain-bedrock-tests").unwrap(),
+        plan_digest: ContentDigest::sha256_of(b"bedrock-test-plan"),
     }
 }
 
@@ -214,7 +215,7 @@ fn bearer_broker_and_config(
     let config = BedrockConfig::new(
         "us-east-1",
         model_id,
-        ProviderAccountAffinity::new("acct-wave1a").unwrap(),
+        ProviderAccountAffinity::new("acct-bedrock-tests").unwrap(),
         BedrockAuthMode::BearerToken {
             secret_handle: handle,
         },
@@ -265,8 +266,8 @@ async fn pre_delta_transient_http_statuses_retry_with_retry_after_and_preserve_b
     let (broker, config) = bearer_broker_and_config(
         &base_url,
         CLAUDE_MODEL,
-        "wave1a-retry-bearer",
-        "secret-wave1a-tok",
+        "bedrock-retry-bearer",
+        "secret-bedrock-tok",
     );
     assert_eq!(config.redirect_policy, RedirectPolicy::DenyAll);
 
@@ -329,7 +330,7 @@ async fn pre_delta_transient_http_statuses_retry_with_retry_after_and_preserve_b
         for request in requests.iter() {
             assert_eq!(
                 request.headers.get("authorization").map(String::as_str),
-                Some("Bearer secret-wave1a-tok")
+                Some("Bearer secret-bedrock-tok")
             );
         }
     }
@@ -354,7 +355,7 @@ async fn pre_delta_transient_http_statuses_retry_with_retry_after_and_preserve_b
     let (redirect_broker, redirect_cfg) = bearer_broker_and_config(
         &redirect_base,
         CLAUDE_MODEL,
-        "wave1a-redirect-bearer",
+        "bedrock-redirect-bearer",
         "secret-redirect-tok",
     );
     let redirect_provider = BedrockConverseProvider::new_with_bearer(
@@ -411,7 +412,7 @@ async fn non_retryable_rate_limit_headers_stop_retries_immediately() {
     let (broker, config) = bearer_broker_and_config(
         &base_url,
         CLAUDE_MODEL,
-        "wave1a-noretry-hdr",
+        "bedrock-noretry-hdr",
         "secret-noretry-tok",
     );
     let policy = RetryPolicy::default()
@@ -514,7 +515,7 @@ async fn mid_stream_retryable_failure_never_retries_after_delta_emitted() {
     let (broker, config) = bearer_broker_and_config(
         &base_url,
         CLAUDE_MODEL,
-        "wave1a-postdelta-bearer",
+        "bedrock-postdelta-bearer",
         "secret-postdelta-tok",
     );
     let policy = RetryPolicy::default()
@@ -605,7 +606,7 @@ async fn benign_empty_completion_retries_without_duplicating_events_and_respects
     let (broker, config) = bearer_broker_and_config(
         &base_url,
         CLAUDE_MODEL,
-        "wave1a-empty-bearer",
+        "bedrock-empty-bearer",
         "secret-empty-tok",
     );
     let policy = RetryPolicy::default()
@@ -724,7 +725,7 @@ async fn multimodal_image_ref_encodes_native_bedrock_blocks_over_wire_and_hoists
     assert_eq!(bedrock_image_format("image/webp"), Some("webp"));
     assert_eq!(bedrock_image_format("image/gif"), Some("gif"));
     assert_eq!(bedrock_image_format("image/svg+xml"), None);
-    assert_eq!(bedrock_image_format("image/jpg"), None);
+    assert_eq!(bedrock_image_format("image/jpg"), Some("jpeg"));
 
     let png_bytes = b"\x89PNG\r\n\x1a\npayload".to_vec();
     let jpeg_bytes = b"\xff\xd8\xff\xe0jpeg".to_vec();
@@ -772,7 +773,7 @@ async fn multimodal_image_ref_encodes_native_bedrock_blocks_over_wire_and_hoists
     let (broker, config) = bearer_broker_and_config(
         &base_url,
         CLAUDE_MODEL,
-        "wave1a-img-bearer",
+        "bedrock-img-bearer",
         "secret-img-tok",
     );
     let provider =
@@ -957,7 +958,7 @@ impl ImagePayloadResolver for OversizedStubResolver {
 }
 
 #[tokio::test]
-async fn multimodal_image_ref_rejects_invalid_mime_oversized_missing_empty_and_tampered_digest_fail_closed()
+async fn multimodal_image_ref_degrades_unresolvable_images_to_placeholder_and_fails_closed_on_tampered_digest()
  {
     let config = BedrockConfig::new(
         "us-east-1",
@@ -970,7 +971,7 @@ async fn multimodal_image_ref_rejects_invalid_mime_oversized_missing_empty_and_t
 
     let sample_bytes = b"valid-bytes".to_vec();
     let valid_ref = BlobRef::from_sha256_digest(&ContentDigest::sha256_of(&sample_bytes));
-    let empty_ref = BlobRef::new("blob:empty").unwrap();
+    let empty_ref = BlobRef::from_sha256_digest(&ContentDigest::sha256_of(b""));
     let missing_ref = BlobRef::new("blob:missing").unwrap();
     let tampered_ref = BlobRef::new(
         "blob:sha256:0000000000000000000000000000000000000000000000000000000000000000",
@@ -980,12 +981,39 @@ async fn multimodal_image_ref_rejects_invalid_mime_oversized_missing_empty_and_t
     let mut resolver = InMemoryImagePayloadResolver::new();
     resolver.insert(valid_ref.clone(), sample_bytes.clone());
     resolver.insert(empty_ref.clone(), Vec::new());
-    resolver.insert(tampered_ref.clone(), sample_bytes);
+    resolver.insert(tampered_ref.clone(), sample_bytes.clone());
 
-    // Invalid MIME types rejected fail-closed BOTH with and without a resolver.
+    // `image/jpg` is accepted as canonical JPEG wire format.
+    let jpg_encoded = encode_converse_request_with_options(
+        &config,
+        &build_plan(
+            CLAUDE_MODEL,
+            vec![user_message(
+                1,
+                1,
+                vec![ContentBlock::ImageRef {
+                    blob_ref: valid_ref.clone(),
+                    media_type: "image/jpg".to_owned(),
+                }],
+            )],
+        ),
+        &EncodeOptions::new().with_image_payload_resolver(&resolver),
+    )
+    .unwrap();
+    assert_eq!(
+        jpg_encoded.body["messages"][0]["content"][0],
+        json!({
+            "image": {
+                "format": "jpeg",
+                "source": { "bytes": base64::engine::general_purpose::STANDARD.encode(&sample_bytes) }
+            }
+        })
+    );
+
+    // Unsupported MIME types degrade to explicit text placeholder BOTH with and without a resolver.
     for bad_mime in [
         "image/svg+xml",
-        "image/jpg",
+        "image/bmp",
         "text/html",
         "image/png\r\nX-Inject: 1",
     ] {
@@ -1000,59 +1028,50 @@ async fn multimodal_image_ref_rejects_invalid_mime_oversized_missing_empty_and_t
                 }],
             )],
         );
-        let with_res_err = encode_converse_request_with_options(
+        let expected_placeholder = json!({ "text": format!("[image: {bad_mime} ({valid_ref})]") });
+        let with_res = encode_converse_request_with_options(
             &config,
             &plan,
             &EncodeOptions::new().with_image_payload_resolver(&resolver),
         )
-        .unwrap_err();
-        assert!(
-            matches!(
-                with_res_err,
-                BedrockError::ImageEncode(ImageEncodeError::UnsupportedMediaType { .. })
-            ),
-            "expected UnsupportedMediaType with resolver for {bad_mime}, got {with_res_err:?}"
+        .unwrap();
+        assert_eq!(
+            with_res.body["messages"][0]["content"][0],
+            expected_placeholder
         );
-        let without_res_err =
-            encode_converse_request_with_options(&config, &plan, &EncodeOptions::new())
-                .unwrap_err();
-        assert!(
-            matches!(
-                without_res_err,
-                BedrockError::ImageEncode(ImageEncodeError::UnsupportedMediaType { .. })
-            ),
-            "expected UnsupportedMediaType without resolver for {bad_mime}, got {without_res_err:?}"
+        let without_res =
+            encode_converse_request_with_options(&config, &plan, &EncodeOptions::new()).unwrap();
+        assert_eq!(
+            without_res.body["messages"][0]["content"][0],
+            expected_placeholder
         );
     }
 
-    // Oversized image rejected fail-closed before encoding.
+    // Oversized image degrades to text placeholder without failing the session.
     let oversized_plan = build_plan(
         CLAUDE_MODEL,
         vec![user_message(
             1,
             1,
             vec![ContentBlock::ImageRef {
-                blob_ref: valid_ref,
+                blob_ref: valid_ref.clone(),
                 media_type: "image/png".to_owned(),
             }],
         )],
     );
-    let oversized_err = encode_converse_request_with_options(
+    let oversized_encoded = encode_converse_request_with_options(
         &config,
         &oversized_plan,
         &EncodeOptions::new().with_image_payload_resolver(&OversizedStubResolver),
     )
-    .unwrap_err();
-    assert!(matches!(
-        oversized_err,
-        BedrockError::ImageEncode(ImageEncodeError::PayloadTooLarge {
-            byte_len,
-            max_bytes: MAX_INLINE_IMAGE_BYTES,
-        }) if byte_len == MAX_INLINE_IMAGE_BYTES + 1
-    ));
+    .unwrap();
+    assert_eq!(
+        oversized_encoded.body["messages"][0]["content"][0],
+        json!({ "text": format!("[image: image/png ({valid_ref})]") })
+    );
 
-    // Empty payload rejected fail-closed.
-    let empty_err = encode_converse_request_with_options(
+    // Empty payload degrades to text placeholder.
+    let empty_encoded = encode_converse_request_with_options(
         &config,
         &build_plan(
             CLAUDE_MODEL,
@@ -1060,21 +1079,21 @@ async fn multimodal_image_ref_rejects_invalid_mime_oversized_missing_empty_and_t
                 1,
                 1,
                 vec![ContentBlock::ImageRef {
-                    blob_ref: empty_ref,
+                    blob_ref: empty_ref.clone(),
                     media_type: "image/png".to_owned(),
                 }],
             )],
         ),
         &EncodeOptions::new().with_image_payload_resolver(&resolver),
     )
-    .unwrap_err();
-    assert!(matches!(
-        empty_err,
-        BedrockError::ImageEncode(ImageEncodeError::EmptyPayload { .. })
-    ));
+    .unwrap();
+    assert_eq!(
+        empty_encoded.body["messages"][0]["content"][0],
+        json!({ "text": format!("[image: image/png ({empty_ref})]") })
+    );
 
-    // Missing payload rejected fail-closed when resolver is attached.
-    let missing_err = encode_converse_request_with_options(
+    // Missing payload degrades to text placeholder when resolver is attached.
+    let missing_encoded = encode_converse_request_with_options(
         &config,
         &build_plan(
             CLAUDE_MODEL,
@@ -1082,33 +1101,34 @@ async fn multimodal_image_ref_rejects_invalid_mime_oversized_missing_empty_and_t
                 1,
                 1,
                 vec![ContentBlock::ImageRef {
-                    blob_ref: missing_ref,
+                    blob_ref: missing_ref.clone(),
                     media_type: "image/png".to_owned(),
                 }],
             )],
         ),
         &EncodeOptions::new().with_image_payload_resolver(&resolver),
     )
-    .unwrap_err();
-    assert!(matches!(
-        missing_err,
-        BedrockError::ImageEncode(ImageEncodeError::MissingPayload { .. })
-    ));
+    .unwrap();
+    assert_eq!(
+        missing_encoded.body["messages"][0]["content"][0],
+        json!({ "text": format!("[image: image/png ({missing_ref})]") })
+    );
 
-    // Tampered SHA-256 content digest rejected fail-closed.
+    // Tampered SHA-256 content digest MUST stay fail-closed.
+    let tampered_plan = build_plan(
+        CLAUDE_MODEL,
+        vec![user_message(
+            1,
+            1,
+            vec![ContentBlock::ImageRef {
+                blob_ref: tampered_ref,
+                media_type: "image/png".to_owned(),
+            }],
+        )],
+    );
     let digest_err = encode_converse_request_with_options(
         &config,
-        &build_plan(
-            CLAUDE_MODEL,
-            vec![user_message(
-                1,
-                1,
-                vec![ContentBlock::ImageRef {
-                    blob_ref: tampered_ref,
-                    media_type: "image/png".to_owned(),
-                }],
-            )],
-        ),
+        &tampered_plan,
         &EncodeOptions::new().with_image_payload_resolver(&resolver),
     )
     .unwrap_err();
@@ -1117,20 +1137,20 @@ async fn multimodal_image_ref_rejects_invalid_mime_oversized_missing_empty_and_t
         BedrockError::ImageEncode(ImageEncodeError::DigestMismatch(_))
     ));
 
-    // Provider::stream_turn surfaces ImageEncode as SdkError::InvalidArgument without hitting HTTP.
+    // Provider::stream_turn surfaces DigestMismatch as SdkError::InvalidArgument without hitting HTTP.
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base_url = format!("http://{}", listener.local_addr().unwrap());
     let (broker, live_cfg) = bearer_broker_and_config(
         &base_url,
         CLAUDE_MODEL,
-        "wave1a-img-fail-bearer",
+        "bedrock-img-fail-bearer",
         "secret-img-fail",
     );
     let provider = BedrockConverseProvider::new_with_bearer(live_cfg, broker)
         .unwrap()
-        .with_image_payload_resolver(Arc::new(OversizedStubResolver));
+        .with_image_payload_resolver(Arc::new(resolver));
     let (tx_fail, _rx_fail) = mpsc::channel(4);
-    let sdk_err = Provider::stream_turn(&provider, oversized_plan, tx_fail)
+    let sdk_err = Provider::stream_turn(&provider, tampered_plan, tx_fail)
         .await
         .unwrap_err();
     assert!(matches!(sdk_err, SdkError::InvalidArgument(_)));
@@ -1177,7 +1197,7 @@ async fn stream_turn_with_options_maps_sampling_service_tier_and_cache_retention
     let claude_ep =
         resolve_bedrock_converse_endpoint("us-east-1", CLAUDE_MODEL, Some(&base_url)).unwrap();
     let origin = canonical_origin(&Url::parse(&claude_ep).unwrap()).unwrap();
-    let sigv4_handle = SecretHandleId::new("wave1a-opts-sigv4").unwrap();
+    let sigv4_handle = SecretHandleId::new("bedrock-opts-sigv4").unwrap();
     let aws_broker = Arc::new(
         ScopedAwsCredentialBroker::with_scoped_http_broker(LiveEpochFence::initial()).unwrap(),
     );
@@ -1185,7 +1205,7 @@ async fn stream_turn_with_options_maps_sampling_service_tier_and_cache_retention
         .register_credentials(
             AwsBrokerSecretEntry::new(
                 sigv4_handle.clone(),
-                AwsCredentials::new("AKIAWAVE1ATEST000001", "wave1a-secret-key", None),
+                AwsCredentials::new("AKIABEDROCKTEST00001", "bedrock-secret-key", None),
                 vec![origin],
                 vec!["/model/".to_owned()],
             )
@@ -1223,7 +1243,8 @@ async fn stream_turn_with_options_maps_sampling_service_tier_and_cache_retention
         }],
     )];
 
-    // 1. Claude turn via Provider::stream_turn_with_options: full SamplingParams + Fast + Persistent.
+    // 1. Claude turn with adaptive thinking: sampling overrides are omitted to avoid 400 errors,
+    //    while maxTokens, stopSequences, Fast tier, and Persistent 1h cache are applied.
     let claude_options = ModelRequestOptions::new()
         .with_service_tier(ServiceTier::Fast)
         .with_cache_retention(CacheRetention::Persistent)
@@ -1244,17 +1265,17 @@ async fn stream_turn_with_options_maps_sampling_service_tier_and_cache_retention
     let (tx_claude, _rx_claude) = mpsc::channel(16);
     Provider::stream_turn_with_options(
         &provider,
-        build_plan(CLAUDE_MODEL, base_messages.clone()),
-        claude_options,
+        build_plan(CLAUDE_MODEL, base_messages.clone()).with_options(claude_options),
         tx_claude,
     )
     .await
     .unwrap();
 
-    // 2. Amazon Nova turn via ProviderRequestEnvelope: Slow tier + Ephemeral cache + topK in Nova shape.
+    // 2. Amazon Nova turn via ProviderRequestEnvelope: Slow tier + Persistent degrades to 5m TTL
+    //    (Nova does not support 1h cache TTL) + topK in Nova shape.
     let nova_options = ModelRequestOptions::new()
         .with_service_tier(ServiceTier::Slow)
-        .with_cache_retention(CacheRetention::Ephemeral)
+        .with_cache_retention(CacheRetention::Persistent)
         .with_sampling(SamplingParams::new().with_top_k(25).unwrap())
         .unwrap();
     let nova_envelope =
@@ -1273,14 +1294,14 @@ async fn stream_turn_with_options_maps_sampling_service_tier_and_cache_retention
     let (tx_openai, _rx_openai) = mpsc::channel(16);
     Provider::stream_turn_with_options(
         &provider,
-        build_plan("openai.gpt-5-v1:0", base_messages.clone()),
-        openai_options,
+        build_plan("openai.gpt-5-v1:0", base_messages.clone()).with_options(openai_options),
         tx_openai,
     )
     .await
     .unwrap();
 
-    // 4. Backwards-compatible Provider::stream_turn uses config defaults and omits serviceTier.
+    // 4. Backwards-compatible Provider::stream_turn uses config defaults and omits serviceTier
+    //    and thinking-incompatible sampling fields.
     let (tx_default, _rx_default) = mpsc::channel(16);
     Provider::stream_turn(
         &provider,
@@ -1295,16 +1316,20 @@ async fn stream_turn_with_options_maps_sampling_service_tier_and_cache_retention
     let bodies = captured_bodies.lock().unwrap();
     assert_eq!(bodies.len(), 4);
 
-    // Verify Request 1 (Claude with options)
+    // Verify Request 1 (Claude with adaptive thinking: sampling omitted, maxTokens/stopSequences/tier/1h cache kept)
     assert_eq!(bodies[0]["inferenceConfig"]["maxTokens"], 1024);
-    assert_eq!(bodies[0]["inferenceConfig"]["temperature"], 0.35);
-    assert_eq!(bodies[0]["inferenceConfig"]["topP"], 0.85);
+    assert!(bodies[0]["inferenceConfig"].get("temperature").is_none());
+    assert!(bodies[0]["inferenceConfig"].get("topP").is_none());
     assert_eq!(
         bodies[0]["inferenceConfig"]["stopSequences"],
         json!(["END", "STOP"])
     );
     assert_eq!(bodies[0]["serviceTier"], json!({ "type": "priority" }));
-    assert_eq!(bodies[0]["additionalModelRequestFields"]["top_k"], 40);
+    assert!(
+        bodies[0]["additionalModelRequestFields"]
+            .get("top_k")
+            .is_none()
+    );
     assert_eq!(
         bodies[0]["additionalModelRequestFields"]["thinking"]["type"],
         "adaptive"
@@ -1318,7 +1343,7 @@ async fn stream_turn_with_options_maps_sampling_service_tier_and_cache_retention
         json!({ "cachePoint": { "type": "default", "ttl": "1h" } })
     );
 
-    // Verify Request 2 (Nova with Slow + Ephemeral + topK)
+    // Verify Request 2 (Nova with Slow + Persistent degraded to default 5m cachePoint + topK)
     assert_eq!(bodies[1]["serviceTier"], json!({ "type": "flex" }));
     assert_eq!(bodies[1]["inferenceConfig"]["maxTokens"], 4096);
     assert_eq!(
@@ -1343,10 +1368,10 @@ async fn stream_turn_with_options_maps_sampling_service_tier_and_cache_retention
             .is_none()
     );
 
-    // Verify Request 4 (Backwards-compatible stream_turn)
+    // Verify Request 4 (Backwards-compatible stream_turn with adaptive thinking)
     assert_eq!(bodies[3]["inferenceConfig"]["maxTokens"], 4096);
-    assert_eq!(bodies[3]["inferenceConfig"]["temperature"], 0.9);
-    assert_eq!(bodies[3]["inferenceConfig"]["topP"], 0.95);
+    assert!(bodies[3]["inferenceConfig"].get("temperature").is_none());
+    assert!(bodies[3]["inferenceConfig"].get("topP").is_none());
     assert!(bodies[3]["inferenceConfig"].get("stopSequences").is_none());
     assert!(bodies[3].get("serviceTier").is_none());
     assert!(
@@ -1354,6 +1379,302 @@ async fn stream_turn_with_options_maps_sampling_service_tier_and_cache_retention
             .get("top_k")
             .is_none()
     );
+}
+
+#[test]
+fn capability_aware_options_omit_unsupported_sampling_cache_and_service_tiers_and_reject_invalid_budget()
+ {
+    let base_config = BedrockConfig::new(
+        "us-east-1",
+        CLAUDE_MODEL,
+        ProviderAccountAffinity::new("acct-caps").unwrap(),
+        BedrockAuthMode::BearerToken {
+            secret_handle: SecretHandleId::new("caps-handle").unwrap(),
+        },
+    )
+    .with_system_override("System prompt.");
+    let plan_messages = vec![user_message(
+        1,
+        1,
+        vec![ContentBlock::Text {
+            text: "Test capability filtering".to_owned(),
+        }],
+    )];
+
+    // 1. Claude Sonnet 4.5 without thinking: setting both temperature and top_p keeps only
+    //    temperature so Bedrock does not reject the pair, while allowing top_k.
+    let both_sampling = ModelRequestOptions::new()
+        .with_sampling(
+            SamplingParams::new()
+                .with_temperature(0.4)
+                .unwrap()
+                .with_top_p(0.85)
+                .unwrap()
+                .with_top_k(32)
+                .unwrap(),
+        )
+        .unwrap();
+    let claude_no_think = encode_converse_request_with_options(
+        &base_config,
+        &build_plan(CLAUDE_MODEL, plan_messages.clone()),
+        &EncodeOptions::new().with_request_options(&both_sampling),
+    )
+    .unwrap();
+    assert_eq!(claude_no_think.body["inferenceConfig"]["temperature"], 0.4);
+    assert!(
+        claude_no_think.body["inferenceConfig"]
+            .get("topP")
+            .is_none()
+    );
+    assert_eq!(
+        claude_no_think.body["additionalModelRequestFields"]["top_k"],
+        32
+    );
+
+    // 2. Claude Opus 5 / Claude 4.7+ (fixed-only sampling, no top_k, no flex tier).
+    let opus5_opts = ModelRequestOptions::new()
+        .with_service_tier(ServiceTier::Slow)
+        .with_sampling(
+            SamplingParams::new()
+                .with_temperature(0.4)
+                .unwrap()
+                .with_top_p(0.85)
+                .unwrap()
+                .with_top_k(20)
+                .unwrap(),
+        )
+        .unwrap();
+    let opus5_encoded = encode_converse_request_with_options(
+        &base_config,
+        &build_plan(
+            "us.anthropic.claude-opus-5-20260601-v1:0",
+            plan_messages.clone(),
+        ),
+        &EncodeOptions::new().with_request_options(&opus5_opts),
+    )
+    .unwrap();
+    assert!(opus5_encoded.body.get("serviceTier").is_none());
+    assert!(
+        opus5_encoded
+            .body
+            .get("inferenceConfig")
+            .and_then(|cfg| cfg.get("temperature"))
+            .is_none()
+    );
+    assert!(
+        opus5_encoded
+            .body
+            .get("inferenceConfig")
+            .and_then(|cfg| cfg.get("topP"))
+            .is_none()
+    );
+    assert!(
+        opus5_encoded
+            .body
+            .get("additionalModelRequestFields")
+            .and_then(|fields| fields.get("top_k"))
+            .is_none()
+    );
+
+    // 3. Llama (no prompt caching, no priority/flex tiers) omits cachePoint and serviceTier.
+    let llama_opts = ModelRequestOptions::new()
+        .with_service_tier(ServiceTier::Fast)
+        .with_cache_retention(CacheRetention::Persistent);
+    let llama_encoded = encode_converse_request_with_options(
+        &base_config,
+        &build_plan("meta.llama3-3-70b-instruct-v1:0", plan_messages.clone()),
+        &EncodeOptions::new().with_request_options(&llama_opts),
+    )
+    .unwrap();
+    assert!(llama_encoded.body.get("serviceTier").is_none());
+    assert_eq!(llama_encoded.body["system"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        llama_encoded.body["messages"][0]["content"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // 4. Fixed-budget thinking rejects max_output_tokens <= budget_tokens without interleaved+tools.
+    let thinking_cfg =
+        base_config
+            .clone()
+            .with_max_tokens(16_384)
+            .with_thinking(BedrockThinkingConfig::Enabled {
+                budget_tokens: 8_192,
+                interleaved: false,
+                display: None,
+            });
+    let small_max_opts = ModelRequestOptions::new()
+        .with_sampling(SamplingParams::new().with_max_output_tokens(1024).unwrap())
+        .unwrap();
+    let budget_err = encode_converse_request_with_options(
+        &thinking_cfg,
+        &build_plan(CLAUDE_MODEL, plan_messages),
+        &EncodeOptions::new().with_request_options(&small_max_opts),
+    )
+    .unwrap_err();
+    assert!(matches!(budget_err, BedrockError::InvalidConfig(_)));
+}
+
+#[tokio::test]
+async fn malformed_tool_call_response_still_delivers_request_acknowledged_and_usage_update() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+
+    let mut dup_tool_wire = Vec::new();
+    dup_tool_wire.extend(
+        encode_eventstream_json_event("messageStart", &json!({ "role": "assistant" })).unwrap(),
+    );
+    dup_tool_wire.extend(
+        encode_eventstream_json_event(
+            "contentBlockStart",
+            &json!({
+                "contentBlockIndex": 0,
+                "start": { "toolUse": { "toolUseId": "tu_dup", "name": "lookup" } }
+            }),
+        )
+        .unwrap(),
+    );
+    dup_tool_wire.extend(
+        encode_eventstream_json_event(
+            "contentBlockStart",
+            &json!({
+                "contentBlockIndex": 1,
+                "start": { "toolUse": { "toolUseId": "tu_dup", "name": "lookup" } }
+            }),
+        )
+        .unwrap(),
+    );
+    dup_tool_wire.extend(
+        encode_eventstream_json_event("messageStop", &json!({ "stopReason": "tool_use" })).unwrap(),
+    );
+    dup_tool_wire.extend(
+        encode_eventstream_json_event(
+            "metadata",
+            &json!({ "usage": { "inputTokens": 21, "outputTokens": 9 } }),
+        )
+        .unwrap(),
+    );
+
+    let mut bad_json_wire = Vec::new();
+    bad_json_wire.extend(
+        encode_eventstream_json_event("messageStart", &json!({ "role": "assistant" })).unwrap(),
+    );
+    bad_json_wire.extend(
+        encode_eventstream_json_event(
+            "contentBlockStart",
+            &json!({
+                "contentBlockIndex": 0,
+                "start": { "toolUse": { "toolUseId": "tu_broken", "name": "lookup" } }
+            }),
+        )
+        .unwrap(),
+    );
+    bad_json_wire.extend(
+        encode_eventstream_json_event(
+            "contentBlockDelta",
+            &json!({
+                "contentBlockIndex": 0,
+                "delta": { "toolUse": { "input": "{not-json" } }
+            }),
+        )
+        .unwrap(),
+    );
+    bad_json_wire.extend(
+        encode_eventstream_json_event("messageStop", &json!({ "stopReason": "tool_use" })).unwrap(),
+    );
+    bad_json_wire.extend(
+        encode_eventstream_json_event(
+            "metadata",
+            &json!({ "usage": { "inputTokens": 18, "outputTokens": 7 } }),
+        )
+        .unwrap(),
+    );
+
+    let server = tokio::spawn(async move {
+        for (req_id, payload) in [
+            ("req-dup-tool", dup_tool_wire),
+            ("req-bad-json", bad_json_wire),
+        ] {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = read_http_request(&mut socket).await;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.amazon.eventstream\r\nx-amzn-requestid: {req_id}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                payload.len()
+            );
+            socket.write_all(head.as_bytes()).await.unwrap();
+            socket.write_all(&payload).await.unwrap();
+            let _ = socket.shutdown().await;
+        }
+    });
+
+    let (broker, config) = bearer_broker_and_config(
+        &base_url,
+        CLAUDE_MODEL,
+        "bedrock-invalid-tool-bearer",
+        "secret-invalid-tool-tok",
+    );
+    let policy = RetryPolicy::default()
+        .with_max_attempts(3)
+        .with_empty_completion_retries(1);
+    let provider =
+        BedrockConverseProvider::new_with_bearer(config.with_retry_policy(policy), broker).unwrap();
+    let plan = build_plan(
+        CLAUDE_MODEL,
+        vec![user_message(
+            1,
+            1,
+            vec![ContentBlock::Text {
+                text: "call tool".to_owned(),
+            }],
+        )],
+    );
+
+    // Case 1: Duplicate toolUseId fails B4 AFTER delivering RequestAcknowledged and UsageUpdate.
+    let (tx_dup, rx_dup) = mpsc::channel(16);
+    let err_dup = provider
+        .stream_turn_typed(plan.clone(), tx_dup)
+        .await
+        .unwrap_err();
+    let events_dup = drain_events(rx_dup).await;
+    assert!(matches!(
+        err_dup,
+        BedrockError::MalformedNativeCorrelation { .. }
+    ));
+    assert!(events_dup.iter().any(|event| matches!(
+        event,
+        ProviderEvent::RequestAcknowledged { response_id: Some(id), .. } if id == "req-dup-tool"
+    )));
+    assert!(events_dup.iter().any(|event| matches!(
+        event,
+        ProviderEvent::UsageUpdate(usage) if usage.input_tokens == 21 && usage.output_tokens == 9
+    )));
+    assert!(!events_dup.iter().any(|event| matches!(
+        event,
+        ProviderEvent::ToolCallProposed(_) | ProviderEvent::Completed(_)
+    )));
+
+    // Case 2: Malformed JSON tool arguments fails AFTER delivering RequestAcknowledged and UsageUpdate.
+    let (tx_bad, rx_bad) = mpsc::channel(16);
+    let err_bad = provider.stream_turn_typed(plan, tx_bad).await.unwrap_err();
+    let events_bad = drain_events(rx_bad).await;
+    assert!(matches!(err_bad, BedrockError::MalformedResponse(_)));
+    assert!(events_bad.iter().any(|event| matches!(
+        event,
+        ProviderEvent::RequestAcknowledged { response_id: Some(id), .. } if id == "req-bad-json"
+    )));
+    assert!(events_bad.iter().any(|event| matches!(
+        event,
+        ProviderEvent::UsageUpdate(usage) if usage.input_tokens == 18 && usage.output_tokens == 7
+    )));
+    assert!(!events_bad.iter().any(|event| matches!(
+        event,
+        ProviderEvent::ToolCallProposed(_) | ProviderEvent::Completed(_)
+    )));
+
+    server.await.unwrap();
 }
 
 #[test]

@@ -2900,6 +2900,6 @@ async fn test_interleaved_reasoning_order_truncated_tool_live_stream_and_no_dup_
 
     assert_eq!(res.finish_reason, ProviderFinishReason::Stop);
     assert_eq!(deltas, vec!["live-1 ", "live-2"]);
-    // ONLY 1 RequestAcknowledged (from attempt 1), NEVER duplicated from retried attempt 0!
-    assert_eq!(ack_ids, vec![Some("req-attempt-1".to_owned())]);
+    // ONLY 1 RequestAcknowledged (emitted promptly on attempt 0; deduplicated on retried attempt 1)!
+    assert_eq!(ack_ids, vec![Some("req-attempt-0".to_owned())]);
 }
