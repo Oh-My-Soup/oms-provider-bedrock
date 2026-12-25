@@ -129,7 +129,9 @@ fn reject_unsupported_sampling(
         BedrockSamplingCapabilities::ClaudeStandard => {
             !thinking_active && sampling.temperature().is_none()
         }
-        BedrockSamplingCapabilities::ClaudeFixed => is_close(value, 0.99),
+        BedrockSamplingCapabilities::ClaudeFixed => {
+            is_close(value, 0.99) && sampling.temperature().is_none()
+        }
     };
 
     let mut refused = Vec::new();

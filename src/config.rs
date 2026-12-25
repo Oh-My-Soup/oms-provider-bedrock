@@ -78,12 +78,32 @@ fn is_aws_regional_bedrock_host(host: &str) -> bool {
     is_region_name(region)
 }
 
+/// Whether a query parameter with this name can hold a credential.
+///
+/// The end of the name decides, because gateways choose their own prefix. This covers `api_key`,
+/// `access_token` and the `X-Amz-*` parameters of a presigned URL.
+fn is_credential_query_param(name: &str) -> bool {
+    let name = name.trim().to_ascii_lowercase();
+    [
+        "key",
+        "token",
+        "signature",
+        "credential",
+        "secret",
+        "password",
+        "authorization",
+    ]
+    .iter()
+    .any(|suffix| name.ends_with(suffix))
+}
+
 /// Build the Amazon Bedrock Converse Stream endpoint URL:
 /// - Default: `https://bedrock-runtime.{region}.amazonaws.com/model/{url_encoded_model_id}/converse-stream`
 ///   (using `.amazonaws.com.cn` for `cn-*` partitions)
 /// - Custom `base_url`: preserved verbatim (origin, path prefix, and query for VPC endpoints
 ///   or gateways), except AWS's own regional `bedrock-runtime.<region>.amazonaws.com` host
-///   which is re-pointed to `region` so signing and routing agree.
+///   which is re-pointed to `region` so signing and routing agree. Userinfo and credentials in the
+///   query are errors, because the endpoint is stored in [`ReplayCompatibilityKey`].
 pub fn resolve_bedrock_converse_endpoint(
     region: &str,
     model_id: &str,
@@ -128,6 +148,15 @@ pub fn resolve_bedrock_converse_endpoint(
     if !base.username().is_empty() || base.password().is_some() {
         return Err(BedrockError::InvalidConfig(
             "Bedrock base_url must not contain embedded userinfo".to_owned(),
+        ));
+    }
+    if base
+        .query_pairs()
+        .any(|(name, _)| is_credential_query_param(&name))
+    {
+        return Err(BedrockError::InvalidConfig(
+            "Bedrock base_url must not contain credentials in the query; use a secret handle"
+                .to_owned(),
         ));
     }
 

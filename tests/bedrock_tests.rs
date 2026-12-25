@@ -179,6 +179,32 @@ async fn drain_events(mut rx: mpsc::Receiver<ProviderEvent>) -> Vec<ProviderEven
 // ============================================================================
 
 #[test]
+fn credentials_in_the_query_of_the_base_url_are_refused() {
+    let resolve = |query: &str| {
+        let base_url = format!("https://gateway.example/bedrock?{query}");
+        resolve_bedrock_converse_endpoint("us-east-1", "model", Some(&base_url))
+    };
+
+    for name in [
+        "key",
+        "api_key",
+        "access%5Ftoken",
+        "X-Amz-Security-Token",
+        "X-Amz-Signature",
+        "X-Amz-Credential",
+    ] {
+        let error = resolve(&format!("tenant=one&{name}=hunter2")).unwrap_err();
+        assert!(matches!(error, BedrockError::InvalidConfig(_)), "{name}");
+        assert!(!error.to_string().contains("hunter2"), "{error}");
+    }
+
+    assert_eq!(
+        resolve("tenant=one").unwrap(),
+        "https://gateway.example/bedrock/model/model/converse-stream?tenant=one"
+    );
+}
+
+#[test]
 fn test_1_official_aws_sigv4_vectors_and_header_sanitization() {
     // 2015-08-30T12:36:00Z
     let ts: u64 = 1_440_938_160;

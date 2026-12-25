@@ -25,7 +25,7 @@ Setting `AWS_PROFILE` or `AWS_DEFAULT_PROFILE` moves that profile ahead of 1 and
 | Variable | Purpose |
 | --- | --- |
 | `AWS_REGION` or `AWS_DEFAULT_REGION` | Optional. Region. A region in an AWS endpoint URL or model ARN wins. Otherwise geo-prefixed model IDs stay within their geography |
-| `AWS_BEDROCK_ENDPOINT` or `BEDROCK_BASE_URL` | Optional. Custom endpoint URL |
+| `AWS_BEDROCK_ENDPOINT` or `BEDROCK_BASE_URL` | Optional. Custom endpoint URL. A URL with credentials in it is refused |
 | `BEDROCK_GUARDRAIL_ID`, `BEDROCK_GUARDRAIL_VERSION`, `BEDROCK_GUARDRAIL_TRACE` | Optional. Apply a guardrail |
 | `AWS_BEDROCK_FORCE_CACHE` | Optional. `1` or `true` forces prompt caching |
 

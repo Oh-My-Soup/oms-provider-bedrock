@@ -1823,6 +1823,13 @@ fn requested_sampling_that_the_model_does_not_accept_is_refused() {
             json!({ "temperature": 0.0, "top_p": 0.9, "top_k": 5 }),
             "sampling.temperature, sampling.top_p, sampling.top_k",
         ),
+        // Each value alone is accepted, but the model rejects the pair.
+        (
+            fixed_model,
+            None,
+            json!({ "temperature": 1.0, "top_p": 0.99 }),
+            "sampling.top_p",
+        ),
         (
             openai_model,
             None,
